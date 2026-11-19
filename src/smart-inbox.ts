@@ -1,0 +1,1519 @@
+import { randomUUID } from 'node:crypto';
+import {
+  extractMessageIds,
+  parseEmailAddress,
+  parseEmailAddressList,
+  parseRawEmail,
+  type MoxClientPort,
+  type MoxSendResult,
+  type ParsedEmailAddress,
+} from './mox-adapter.js';
+
+export class SmartInboxError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(code: string, message: string, statusCode = 400) {
+    super(message);
+    this.name = 'SmartInboxError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export const MAIL_CATEGORIES = ['PRIMARY', 'SOCIAL', 'PROMOTIONS', 'UPDATES', 'FORUMS'] as const;
+export type MailCategory = (typeof MAIL_CATEGORIES)[number];
+
+export type InboxFocus = 'FOCUSED' | 'OTHER';
+
+export const MAIL_FOLDERS = [
+  'INBOX',
+  'SENT',
+  'DRAFTS',
+  'SNOOZED',
+  'ARCHIVE',
+  'TRASH',
+  'SPAM',
+  'SCHEDULED',
+] as const;
+export type MailFolder = (typeof MAIL_FOLDERS)[number];
+
+export function isValidMailCategory(value: unknown): value is MailCategory {
+  return typeof value === 'string' && (MAIL_CATEGORIES as readonly string[]).includes(value);
+}
+
+export function isValidMailFolder(value: unknown): value is MailFolder {
+  return typeof value === 'string' && (MAIL_FOLDERS as readonly string[]).includes(value);
+}
+
+export function focusForCategory(category: MailCategory): InboxFocus {
+  return category === 'PRIMARY' ? 'FOCUSED' : 'OTHER';
+}
+
+export interface PhishingSignal {
+  code: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  description: string;
+  evidence?: string;
+}
+
+export interface PhishingScanReport {
+  riskScore: number;
+  verdict: 'SAFE' | 'SUSPICIOUS' | 'PHISHING';
+  signals: PhishingSignal[];
+  suspiciousLinks: string[];
+  scannedAt: string;
+}
+
+export interface PhishingScanInput {
+  from?: ParsedEmailAddress | null;
+  replyTo?: ParsedEmailAddress[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  attachments?: Array<{ filename: string; contentType?: string }>;
+}
+
+const URL_RE = /https?:\/\/[^\s<>"'()]+/gi;
+const HTML_ANCHOR_RE = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
+const IPV4_HOST_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const SHORTENER_HOSTS = new Set([
+  'bit.ly',
+  'tinyurl.com',
+  't.co',
+  'cutt.ly',
+  'rb.gy',
+  'ow.ly',
+  'is.gd',
+  'shorturl.at',
+  'rebrand.ly',
+]);
+const HIGH_RISK_TLDS = new Set(['tk', 'ml', 'ga', 'cf', 'gq', 'top', 'xyz', 'click', 'zip', 'mov', 'work', 'ru']);
+const AUTH_PATH_RE = /\/(?:login|signin|sign-in|verify|verification|account|password|reset|wallet|billing|kyc|update|secure|auth)\b/i;
+const URGENT_LURE_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /verify\s+your\s+account/i, label: 'verify your account' },
+  { re: /account\s+(?:has\s+been\s+|will\s+be\s+)?(?:suspended|locked|disabled|terminated)/i, label: 'account suspension threat' },
+  { re: /urgent\s+action\s+required/i, label: 'urgent action required' },
+  { re: /confirm\s+your\s+(?:password|identity|credentials|pin)/i, label: 'credential confirmation request' },
+  { re: /(?:update|verify)\s+your\s+(?:payment|billing|card)\s+(?:immediately|now|within)/i, label: 'urgent payment lure' },
+  { re: /wire\s+transfer|gift\s+card\s+codes?/i, label: 'financial transfer lure' },
+  { re: /within\s+(?:24|12|48)\s+hours\s+to\s+avoid/i, label: 'countdown threat' },
+  { re: /click\s+(?:here|below)\s+(?:immediately|now)\s+to\s+(?:restore|unlock|verify)/i, label: 'urgent click lure' },
+];
+const BRAND_TYPOSQUAT_RE = /(?:quantmai1|quantma1l|paypa1|payp4l|micros0ft|m1crosoft|g00gle|goog1e|app1e|amaz0n|netf1ix|faceb00k|secure-?login-?verify)/i;
+const DANGEROUS_EXT_RE = /\.(?:exe|scr|bat|cmd|ps1|vbs|vbe|js|jse|hta|iso|img|lnk|msi|com|pif)$/i;
+const DOUBLE_EXT_RE = /\.(?:pdf|doc|docx|xls|xlsx|jpg|png|txt)\.(?:exe|scr|js|vbs|bat|ps1|hta|zip)$/i;
+
+function extractRegistrableDomain(hostname: string): string {
+  const clean = hostname.toLowerCase().replace(/\.$/, '');
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (/^(?:co|com|org|net|gov|ac|edu)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+function extractDomainFromEmailAddress(email: string | undefined): string | null {
+  if (!email) return null;
+  const idx = email.lastIndexOf('@');
+  if (idx === -1) return null;
+  return email.slice(idx + 1).trim().toLowerCase() || null;
+}
+
+/**
+ * Deterministic phishing & suspicious-link scanner analyzing links, HTML href/text spoofing,
+ * IP literals, punycode homographs, brand typosquats, display-name spoofing, urgent credential lures,
+ * Reply-To mismatches, and dangerous attachments.
+ */
+export function scanEmailForPhishing(input: PhishingScanInput): PhishingScanReport {
+  const signals: PhishingSignal[] = [];
+  const suspiciousLinks = new Set<string>();
+  const addedCodes = new Set<string>();
+  let riskScore = 0;
+
+  const addSignal = (signal: PhishingSignal, points: number, allowDuplicate = false): void => {
+    if (!allowDuplicate && addedCodes.has(signal.code)) return;
+    addedCodes.add(signal.code);
+    signals.push(signal);
+    riskScore = Math.min(100, riskScore + points);
+  };
+
+  const combinedText = `${input.subject}\n${input.body}`;
+  let hasUrgentLure = false;
+  for (const pattern of URGENT_LURE_PATTERNS) {
+    if (pattern.re.test(combinedText)) {
+      hasUrgentLure = true;
+      addSignal(
+        {
+          code: 'URGENT_CREDENTIAL_LURE',
+          severity: 'medium',
+          description: `Message contains social-engineering urgency/credential language (${pattern.label}).`,
+          evidence: pattern.label,
+        },
+        25,
+      );
+      break;
+    }
+  }
+
+  // Check display-name email spoofing: e.g. "alerts@quantmail.in" <scammer@evil.com>
+  if (input.from?.name && input.from.address) {
+    const embeddedEmail = /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(input.from.name)?.[1]?.toLowerCase();
+    if (embeddedEmail && embeddedEmail !== input.from.address.toLowerCase()) {
+      addSignal(
+        {
+          code: 'DISPLAY_NAME_EMAIL_SPOOF',
+          severity: 'high',
+          description: `Display name embeds address '${embeddedEmail}' that mismatches actual sender '${input.from.address}'.`,
+          evidence: `${embeddedEmail} != ${input.from.address}`,
+        },
+        35,
+      );
+    }
+  }
+
+  // Check Reply-To domain mismatch
+  const fromDomain = extractDomainFromEmailAddress(input.from?.address);
+  const firstReplyTo = input.replyTo?.[0];
+  const replyToDomain = extractDomainFromEmailAddress(firstReplyTo?.address);
+  if (
+    fromDomain &&
+    replyToDomain &&
+    extractRegistrableDomain(fromDomain) !== extractRegistrableDomain(replyToDomain)
+  ) {
+    addSignal(
+      {
+        code: 'REPLY_TO_DOMAIN_MISMATCH',
+        severity: hasUrgentLure ? 'high' : 'low',
+        description: `Reply-To domain '${replyToDomain}' differs from From domain '${fromDomain}'.`,
+        evidence: `${fromDomain} -> ${replyToDomain}`,
+      },
+      hasUrgentLure ? 25 : 10,
+    );
+  }
+
+  // Collect all URLs from plain text and HTML
+  const discoveredUrls = new Set<string>();
+  for (const match of input.body.matchAll(URL_RE)) {
+    const cleaned = match[0].replace(/[.,;!?\]]+$/, '');
+    discoveredUrls.add(cleaned);
+  }
+
+  if (input.htmlBody) {
+    for (const match of input.htmlBody.matchAll(HTML_ANCHOR_RE)) {
+      const href = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+      const visibleText = (match[4] ?? '').replace(/<[^>]+>/g, '').trim();
+      if (/^https?:\/\//i.test(href)) {
+        discoveredUrls.add(href);
+      }
+
+      // Detect HTML visible-link domain mismatch
+      const visibleUrlMatch = /(?:https?:\/\/)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?:\/[^\s]*)?/i.exec(visibleText);
+      if (visibleUrlMatch?.[1] && /^https?:\/\//i.test(href)) {
+        try {
+          const hrefHost = new URL(href).hostname.toLowerCase();
+          const visibleHost = visibleUrlMatch[1].toLowerCase();
+          if (extractRegistrableDomain(hrefHost) !== extractRegistrableDomain(visibleHost)) {
+            suspiciousLinks.add(href);
+            addSignal(
+              {
+                code: 'HTML_LINK_TEXT_MISMATCH',
+                severity: 'critical',
+                description: `Link text advertises '${visibleHost}' but actually navigates to '${hrefHost}'.`,
+                evidence: `${visibleHost} -> ${href}`,
+              },
+              45,
+            );
+          }
+        } catch {
+          suspiciousLinks.add(href);
+        }
+      }
+    }
+  }
+
+  for (const rawUrl of discoveredUrls) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      continue;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+
+    if (parsed.username || parsed.password) {
+      suspiciousLinks.add(rawUrl);
+      addSignal(
+        {
+          code: 'USERINFO_URL_TRICK',
+          severity: 'critical',
+          description: 'URL embeds misleading userinfo (@) before the actual destination host.',
+          evidence: rawUrl,
+        },
+        45,
+      );
+    }
+
+    if (IPV4_HOST_RE.test(hostname)) {
+      suspiciousLinks.add(rawUrl);
+      addSignal(
+        {
+          code: 'IP_LITERAL_URL',
+          severity: 'high',
+          description: `Link points directly to raw IP address '${hostname}' instead of a verifiable domain.`,
+          evidence: rawUrl,
+        },
+        35,
+      );
+    }
+
+    if (hostname.includes('xn--')) {
+      suspiciousLinks.add(rawUrl);
+      addSignal(
+        {
+          code: 'PUNYCODE_HOMOGRAPH',
+          severity: 'high',
+          description: `Link uses Punycode IDN domain '${hostname}', a common homograph spoofing vector.`,
+          evidence: rawUrl,
+        },
+        35,
+      );
+    }
+
+    if (BRAND_TYPOSQUAT_RE.test(hostname)) {
+      suspiciousLinks.add(rawUrl);
+      addSignal(
+        {
+          code: 'BRAND_TYPOSQUAT',
+          severity: 'high',
+          description: `Link hostname '${hostname}' resembles a typosquatted brand domain.`,
+          evidence: rawUrl,
+        },
+        35,
+      );
+    }
+
+    const tld = hostname.split('.').pop() ?? '';
+    if (HIGH_RISK_TLDS.has(tld) && (AUTH_PATH_RE.test(parsed.pathname) || hasUrgentLure)) {
+      suspiciousLinks.add(rawUrl);
+      addSignal(
+        {
+          code: 'SUSPICIOUS_TLD_AUTH_PATH',
+          severity: 'medium',
+          description: `Link on high-abuse TLD '.${tld}' targets a credential or urgent action flow.`,
+          evidence: rawUrl,
+        },
+        25,
+      );
+    }
+
+    if (SHORTENER_HOSTS.has(hostname) && hasUrgentLure) {
+      suspiciousLinks.add(rawUrl);
+      addSignal(
+        {
+          code: 'URL_SHORTENER_IN_URGENT_MAIL',
+          severity: 'medium',
+          description: `Shortened link '${hostname}' obscures final destination inside an urgent email.`,
+          evidence: rawUrl,
+        },
+        20,
+      );
+    }
+  }
+
+  for (const attachment of input.attachments ?? []) {
+    const filename = attachment.filename.trim();
+    if (DOUBLE_EXT_RE.test(filename) || DANGEROUS_EXT_RE.test(filename)) {
+      addSignal(
+        {
+          code: 'DANGEROUS_ATTACHMENT',
+          severity: 'critical',
+          description: `Attachment '${filename}' uses a dangerous executable or script extension.`,
+          evidence: filename,
+        },
+        50,
+      );
+    }
+  }
+
+  let verdict: PhishingScanReport['verdict'] = 'SAFE';
+  if (riskScore >= 60) {
+    verdict = 'PHISHING';
+  } else if (riskScore >= 25) {
+    verdict = 'SUSPICIOUS';
+  }
+
+  return {
+    riskScore,
+    verdict,
+    signals,
+    suspiciousLinks: [...suspiciousLinks],
+    scannedAt: new Date().toISOString(),
+  };
+}
+
+export interface SenderCategoryOverride {
+  ownerId: string;
+  senderEmail: string;
+  category: MailCategory;
+  source: 'USER_MANUAL' | 'THREAD_REASSIGN';
+  updatedAt: string;
+}
+
+export interface ClassificationResult {
+  category: MailCategory;
+  focus: InboxFocus;
+  source: 'USER_OVERRIDE' | 'HEURISTIC';
+  matchedRule: string;
+  confidence: number;
+}
+
+export interface StoredMailMessage {
+  id: string;
+  threadId: string;
+  ownerId: string;
+  accountId: string;
+  messageId: string;
+  inReplyTo: string | null;
+  references: string[];
+  from: ParsedEmailAddress;
+  to: ParsedEmailAddress[];
+  cc: ParsedEmailAddress[];
+  replyTo: ParsedEmailAddress[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  date: string;
+  folder: MailFolder;
+  category: MailCategory;
+  focus: InboxFocus;
+  classification: ClassificationResult;
+  phishing: PhishingScanReport;
+  unread: boolean;
+  createdAt: string;
+}
+
+export interface MailThreadSummary {
+  threadId: string;
+  ownerId: string;
+  accountIds: string[];
+  subject: string;
+  snippet: string;
+  participants: string[];
+  primarySender: string;
+  folder: MailFolder;
+  previousFolder?: MailFolder;
+  category: MailCategory;
+  focus: InboxFocus;
+  unread: boolean;
+  messageCount: number;
+  lastMessageAt: string;
+  snoozedUntil?: string | null;
+  highestPhishingRiskScore: number;
+  phishingVerdict: PhishingScanReport['verdict'];
+  messages: StoredMailMessage[];
+}
+
+export interface IngestEmailInput {
+  ownerId: string;
+  accountId: string;
+  /** Raw RFC 5322 email string; if provided, headers/body are parsed automatically */
+  rawEmail?: string;
+  from?: string;
+  to?: string | string[];
+  cc?: string | string[];
+  replyTo?: string | string[];
+  subject?: string;
+  body?: string;
+  htmlBody?: string;
+  messageId?: string;
+  inReplyTo?: string | null;
+  references?: string[];
+  date?: string;
+  folder?: MailFolder;
+  unread?: boolean;
+  listUnsubscribe?: string;
+  listId?: string;
+  precedence?: string;
+  autoSubmitted?: string;
+  attachments?: Array<{ filename: string; contentType?: string }>;
+}
+
+export interface IngestEmailResult {
+  message: StoredMailMessage;
+  thread: MailThreadSummary;
+  classification: ClassificationResult;
+  phishing: PhishingScanReport;
+}
+
+export interface ThreadQueryFilters {
+  ownerId?: string;
+  accountId?: string;
+  category?: MailCategory;
+  focus?: InboxFocus;
+  folder?: MailFolder;
+  q?: string;
+  unreadOnly?: boolean;
+}
+
+export interface MailDraft {
+  draftId: string;
+  ownerId: string;
+  accountId: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateDraftInput {
+  ownerId: string;
+  accountId: string;
+  from: string;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject?: string;
+  body?: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
+}
+
+export interface ScheduledSendJob {
+  jobId: string;
+  ownerId: string;
+  accountId: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  draftId?: string;
+  approvalGrantId?: string;
+  scheduledAt: string;
+  status: 'SCHEDULED' | 'SENT' | 'CANCELLED' | 'FAILED';
+  createdAt: string;
+  executedAt?: string;
+  messageId?: string;
+  error?: string;
+}
+
+export interface SendMailInput {
+  ownerId: string;
+  accountId: string;
+  from: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  draftId?: string;
+  scheduledAt?: string;
+  approvalGrantId?: string;
+}
+
+export type SendMailResult =
+  | {
+      status: 'SCHEDULED';
+      job: ScheduledSendJob;
+    }
+  | {
+      status: 'SENT';
+      message: StoredMailMessage;
+      thread: MailThreadSummary;
+      delivery?: MoxSendResult;
+    };
+
+const SOCIAL_DOMAINS = new Set([
+  'linkedin.com',
+  'x.com',
+  'twitter.com',
+  'facebookmail.com',
+  'facebook.com',
+  'instagram.com',
+  'reddit.com',
+  'redditmail.com',
+  'discord.com',
+  'youtube.com',
+  'bsky.app',
+  'tiktok.com',
+  'quantwave.quantrinity.in',
+  'quantgram.quantrinity.in',
+]);
+
+const FORUM_DOMAIN_HINTS = ['googlegroups.com', 'groups.io', 'discourse', 'mailman', 'lists.'];
+const PROMO_LOCAL_PARTS = /^(?:promo|promotions|offers|deals|marketing|newsletter|sales|shop|store|campaign|discounts?)$/i;
+const UPDATE_LOCAL_PARTS = /^(?:noreply|no-reply|donotreply|notifications?|alerts?|billing|receipts?|invoices?|security|updates?|shipping|orders?|calendar|ci|builds?|status)$/i;
+
+const PROMO_KEYWORDS_RE =
+  /(?:\b\d{1,2}%\s*off\b|flash\s+sale|limited[- ]time\s+offer|discount\s+code|coupon|exclusive\s+(?:offer|deal)|black\s+friday|cyber\s+monday|shop\s+now|free\s+shipping|deal\s+of\s+the\s+day|save\s+big)/i;
+const SOCIAL_KEYWORDS_RE =
+  /(?:mentioned\s+you|followed\s+you|tagged\s+you|connection\s+request|friend\s+request|commented\s+on\s+your|liked\s+your\s+post|new\s+follower|invited\s+you\s+to\s+connect)/i;
+const UPDATE_KEYWORDS_RE =
+  /(?:receipt|invoice|order\s*(?:#|confirmation)|tracking\s+number|has\s+shipped|payment\s+received|monthly\s+statement|verification\s+code|one-time\s+password|\botp\b|password\s+reset|security\s+alert|new\s+sign-?in|deployment\s+succeeded|pipeline\s+failed|flight\s+confirmation)/i;
+
+function normalizeSubjectForThread(subject: string): string {
+  return subject.replace(/^(?:\s*(?:re|fwd|fw)\s*:\s*)+/i, '').trim().toLowerCase();
+}
+
+function isReplyOrForwardSubject(subject: string): boolean {
+  return /^\s*(?:re|fwd|fw)\s*:/i.test(subject);
+}
+
+function buildSnippet(body: string, maxLength = 160): string {
+  const collapsed = body.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLength) return collapsed;
+  return `${collapsed.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+function normalizeAddressListInput(value: string | string[] | undefined): ParsedEmailAddress[] {
+  if (!value) return [];
+  if (Array.isArray(value)) {
+    const out: ParsedEmailAddress[] = [];
+    for (const item of value) {
+      out.push(...parseEmailAddressList(item));
+    }
+    return out;
+  }
+  return parseEmailAddressList(value);
+}
+
+export interface SmartInboxEngineOptions {
+  /** Initial persisted per-user learned sender overrides */
+  initialOverrides?: SenderCategoryOverride[];
+  /** Callback fired whenever a learned sender override changes, enabling durable storage */
+  onOverridesChanged?: (overrides: SenderCategoryOverride[]) => void;
+  /** Optional clock provider for deterministic tests */
+  now?: () => Date;
+}
+
+/**
+ * QuantMail Smart Inbox Engine:
+ * - RFC 5322 `References` / `In-Reply-To` conversation threading (including out-of-order delivery)
+ * - Focused/Other + 5 categories (`PRIMARY`, `SOCIAL`, `PROMOTIONS`, `UPDATES`, `FORUMS`)
+ * - Durable per-user learned sender -> category overrides that beat deterministic heuristics
+ * - Snooze queue, Drafts store, Scheduled-Send queue, and Phishing/Suspicious-Link scanner
+ */
+export class SmartInboxEngine {
+  private readonly threads = new Map<string, MailThreadSummary>();
+  private readonly ownerMessageIdToThreadId = new Map<string, Map<string, string>>();
+  private readonly senderOverrides = new Map<string, Map<string, SenderCategoryOverride>>();
+  private readonly drafts = new Map<string, MailDraft>();
+  private readonly scheduledSends = new Map<string, ScheduledSendJob>();
+  private readonly onOverridesChanged?: (overrides: SenderCategoryOverride[]) => void;
+  private readonly now: () => Date;
+
+  constructor(options: SmartInboxEngineOptions = {}) {
+    this.onOverridesChanged = options.onOverridesChanged;
+    this.now = options.now ?? (() => new Date());
+    if (options.initialOverrides) {
+      this.importSenderOverrides(options.initialOverrides);
+    }
+  }
+
+  /**
+   * Records a durable per-user learned sender -> category override.
+   * Learned overrides ALWAYS win over deterministic heuristics for future emails from that sender.
+   */
+  setSenderCategoryOverride(
+    ownerId: string,
+    senderEmail: string,
+    category: MailCategory,
+    source: SenderCategoryOverride['source'] = 'USER_MANUAL',
+  ): SenderCategoryOverride {
+    const cleanOwner = ownerId.trim();
+    if (!cleanOwner) {
+      throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    }
+    if (!isValidMailCategory(category)) {
+      throw new SmartInboxError('INVALID_CATEGORY', `Invalid category '${String(category)}'`, 400);
+    }
+    const parsedSender = parseEmailAddress(senderEmail);
+    const normalizedSender = (parsedSender?.address ?? senderEmail).trim().toLowerCase();
+    if (!normalizedSender.includes('@')) {
+      throw new SmartInboxError('INVALID_SENDER_EMAIL', `Invalid sender email '${senderEmail}'`, 400);
+    }
+
+    let ownerMap = this.senderOverrides.get(cleanOwner);
+    if (!ownerMap) {
+      ownerMap = new Map<string, SenderCategoryOverride>();
+      this.senderOverrides.set(cleanOwner, ownerMap);
+    }
+
+    const record: SenderCategoryOverride = {
+      ownerId: cleanOwner,
+      senderEmail: normalizedSender,
+      category,
+      source,
+      updatedAt: this.now().toISOString(),
+    };
+    ownerMap.set(normalizedSender, record);
+    this.onOverridesChanged?.(this.exportSenderOverrides());
+    return { ...record };
+  }
+
+  getSenderCategoryOverride(ownerId: string, senderEmail: string): SenderCategoryOverride | null {
+    const parsed = parseEmailAddress(senderEmail);
+    const normalized = (parsed?.address ?? senderEmail).trim().toLowerCase();
+    const record = this.senderOverrides.get(ownerId)?.get(normalized);
+    return record ? { ...record } : null;
+  }
+
+  listSenderCategoryOverrides(ownerId?: string): SenderCategoryOverride[] {
+    const out: SenderCategoryOverride[] = [];
+    if (ownerId) {
+      const ownerMap = this.senderOverrides.get(ownerId);
+      if (ownerMap) {
+        for (const rec of ownerMap.values()) {
+          out.push({ ...rec });
+        }
+      }
+      return out;
+    }
+    for (const ownerMap of this.senderOverrides.values()) {
+      for (const rec of ownerMap.values()) {
+        out.push({ ...rec });
+      }
+    }
+    return out;
+  }
+
+  deleteSenderCategoryOverride(ownerId: string, senderEmail: string): boolean {
+    const normalized = (parseEmailAddress(senderEmail)?.address ?? senderEmail).trim().toLowerCase();
+    const deleted = this.senderOverrides.get(ownerId)?.delete(normalized) ?? false;
+    if (deleted) {
+      this.onOverridesChanged?.(this.exportSenderOverrides());
+    }
+    return deleted;
+  }
+
+  exportSenderOverrides(): SenderCategoryOverride[] {
+    return this.listSenderCategoryOverrides();
+  }
+
+  importSenderOverrides(overrides: SenderCategoryOverride[]): void {
+    for (const item of overrides) {
+      if (!item.ownerId || !item.senderEmail || !isValidMailCategory(item.category)) {
+        continue;
+      }
+      let ownerMap = this.senderOverrides.get(item.ownerId);
+      if (!ownerMap) {
+        ownerMap = new Map<string, SenderCategoryOverride>();
+        this.senderOverrides.set(item.ownerId, ownerMap);
+      }
+      ownerMap.set(item.senderEmail.toLowerCase(), {
+        ownerId: item.ownerId,
+        senderEmail: item.senderEmail.toLowerCase(),
+        category: item.category,
+        source: item.source ?? 'USER_MANUAL',
+        updatedAt: item.updatedAt ?? this.now().toISOString(),
+      });
+    }
+  }
+
+  /**
+   * Classifies an email into Focused/Other + one of 5 categories.
+   * Per-user learned sender overrides ALWAYS take precedence over deterministic heuristics.
+   */
+  classifyEmail(params: {
+    ownerId: string;
+    fromEmail: string;
+    subject: string;
+    body: string;
+    listUnsubscribe?: string;
+    listId?: string;
+    precedence?: string;
+    autoSubmitted?: string;
+  }): ClassificationResult {
+    const normalizedSender = (parseEmailAddress(params.fromEmail)?.address ?? params.fromEmail)
+      .trim()
+      .toLowerCase();
+
+    // 1. Per-user learned override ALWAYS wins over heuristics
+    const override = this.senderOverrides.get(params.ownerId)?.get(normalizedSender);
+    if (override) {
+      return {
+        category: override.category,
+        focus: focusForCategory(override.category),
+        source: 'USER_OVERRIDE',
+        matchedRule: `learned-sender-override:${normalizedSender}`,
+        confidence: 1.0,
+      };
+    }
+
+    const atIndex = normalizedSender.lastIndexOf('@');
+    const localPart = atIndex >= 0 ? normalizedSender.slice(0, atIndex) : normalizedSender;
+    const domain = atIndex >= 0 ? normalizedSender.slice(atIndex + 1) : '';
+    const registrable = domain ? extractRegistrableDomain(domain) : '';
+    const precedence = (params.precedence ?? '').trim().toLowerCase();
+    const combined = `${params.subject}\n${params.body}`;
+
+    // 2. FORUMS (mailing lists, List-Id, Precedence: list, community digests)
+    if (
+      Boolean(params.listId?.trim()) ||
+      precedence === 'list' ||
+      FORUM_DOMAIN_HINTS.some((hint) => domain.includes(hint)) ||
+      /\[(?:dev|discuss|mailing-?list|forum|rfc)\]/i.test(params.subject)
+    ) {
+      return {
+        category: 'FORUMS',
+        focus: 'OTHER',
+        source: 'HEURISTIC',
+        matchedRule: 'forum-mailing-list',
+        confidence: 0.92,
+      };
+    }
+
+    // 3. SOCIAL (social networks, mentions, follows, GitHub notifications)
+    if (
+      SOCIAL_DOMAINS.has(domain) ||
+      SOCIAL_DOMAINS.has(registrable) ||
+      normalizedSender === 'notifications@github.com' ||
+      SOCIAL_KEYWORDS_RE.test(combined)
+    ) {
+      return {
+        category: 'SOCIAL',
+        focus: 'OTHER',
+        source: 'HEURISTIC',
+        matchedRule: 'social-network-activity',
+        confidence: 0.9,
+      };
+    }
+
+    // 4. PROMOTIONS (marketing senders, List-Unsubscribe + promo offers, strong promo copy)
+    const hasUnsubscribe = Boolean(params.listUnsubscribe?.trim()) || /unsubscribe/i.test(params.body);
+    if (
+      PROMO_LOCAL_PARTS.test(localPart) ||
+      PROMO_KEYWORDS_RE.test(combined) ||
+      (hasUnsubscribe && precedence === 'bulk')
+    ) {
+      return {
+        category: 'PROMOTIONS',
+        focus: 'OTHER',
+        source: 'HEURISTIC',
+        matchedRule: 'promotional-marketing',
+        confidence: 0.89,
+      };
+    }
+
+    // 5. UPDATES (transactional receipts, OTPs, shipping, security alerts, automated senders)
+    const autoSubmitted = (params.autoSubmitted ?? '').trim().toLowerCase();
+    if (
+      UPDATE_LOCAL_PARTS.test(localPart) ||
+      UPDATE_KEYWORDS_RE.test(combined) ||
+      (autoSubmitted !== '' && autoSubmitted !== 'no')
+    ) {
+      return {
+        category: 'UPDATES',
+        focus: 'OTHER',
+        source: 'HEURISTIC',
+        matchedRule: 'transactional-update',
+        confidence: 0.87,
+      };
+    }
+
+    // 6. PRIMARY (default human correspondence -> FOCUSED)
+    return {
+      category: 'PRIMARY',
+      focus: 'FOCUSED',
+      source: 'HEURISTIC',
+      matchedRule: 'primary-correspondence',
+      confidence: 0.85,
+    };
+  }
+
+  /**
+   * Ingests an inbound (or sent) email, parses RFC 5322 if raw, threads by References/In-Reply-To,
+   * categorizes with learned overrides + heuristics, and scans for phishing/suspicious links.
+   */
+  ingestEmail(input: IngestEmailInput): IngestEmailResult {
+    const ownerId = input.ownerId?.trim();
+    const accountId = input.accountId?.trim();
+    if (!ownerId) {
+      throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    }
+    if (!accountId) {
+      throw new SmartInboxError('INVALID_ACCOUNT_ID', 'accountId is required', 400);
+    }
+
+    let from: ParsedEmailAddress | null = null;
+    let to: ParsedEmailAddress[] = [];
+    let cc: ParsedEmailAddress[] = [];
+    let replyTo: ParsedEmailAddress[] = [];
+    let subject = '';
+    let body = '';
+    let htmlBody: string | undefined;
+    let messageId = '';
+    let inReplyTo: string | null = null;
+    let references: string[] = [];
+    let date = this.now().toISOString();
+    let listUnsubscribe = input.listUnsubscribe;
+    let listId = input.listId;
+    let precedence = input.precedence;
+    let autoSubmitted = input.autoSubmitted;
+
+    if (input.rawEmail) {
+      const parsed = parseRawEmail(input.rawEmail);
+      from = parsed.from;
+      to = parsed.to;
+      cc = parsed.cc;
+      replyTo = parsed.replyTo;
+      subject = parsed.subject;
+      body = parsed.body;
+      htmlBody = parsed.htmlBody;
+      messageId = parsed.messageId;
+      inReplyTo = parsed.inReplyTo;
+      references = parsed.references;
+      date = parsed.date;
+      listUnsubscribe = listUnsubscribe ?? parsed.listUnsubscribe;
+      listId = listId ?? parsed.listId;
+      precedence = precedence ?? parsed.precedence;
+      autoSubmitted = autoSubmitted ?? parsed.autoSubmitted;
+    } else {
+      from = input.from ? parseEmailAddress(input.from) : null;
+      to = normalizeAddressListInput(input.to);
+      cc = normalizeAddressListInput(input.cc);
+      replyTo = normalizeAddressListInput(input.replyTo);
+      subject = (input.subject ?? '').trim();
+      body = input.body ?? '';
+      htmlBody = input.htmlBody;
+      const extractedMid = extractMessageIds(input.messageId)[0];
+      messageId = extractedMid ?? `<msg-${randomUUID()}@quantmail.in>`;
+      inReplyTo = input.inReplyTo ? (extractMessageIds(input.inReplyTo)[0] ?? null) : null;
+      references = input.references ? extractMessageIds(input.references.join(' ')) : [];
+      if (input.date) {
+        const parsedDate = new Date(input.date);
+        date = Number.isNaN(parsedDate.getTime()) ? this.now().toISOString() : parsedDate.toISOString();
+      }
+    }
+
+    if (!from) {
+      throw new SmartInboxError('INVALID_FROM', 'Valid "from" email address is required', 400);
+    }
+
+    const folder: MailFolder = input.folder && isValidMailFolder(input.folder) ? input.folder : 'INBOX';
+
+    const classification = this.classifyEmail({
+      ownerId,
+      fromEmail: from.address,
+      subject,
+      body,
+      listUnsubscribe,
+      listId,
+      precedence,
+      autoSubmitted,
+    });
+
+    const phishing = scanEmailForPhishing({
+      from,
+      replyTo,
+      subject,
+      body,
+      htmlBody,
+      attachments: input.attachments,
+    });
+
+    const threadId = this.resolveOrCreateThreadId({
+      ownerId,
+      messageId,
+      inReplyTo,
+      references,
+      subject,
+      fromAddress: from.address,
+      toAddresses: to.map((addr) => addr.address),
+    });
+
+    const nowIso = this.now().toISOString();
+    const storedMessage: StoredMailMessage = {
+      id: `msg_${randomUUID()}`,
+      threadId,
+      ownerId,
+      accountId,
+      messageId,
+      inReplyTo,
+      references,
+      from,
+      to,
+      cc,
+      replyTo,
+      subject,
+      body,
+      htmlBody,
+      date,
+      folder,
+      category: classification.category,
+      focus: phishing.verdict === 'PHISHING' ? 'OTHER' : classification.focus,
+      classification,
+      phishing,
+      unread: input.unread ?? folder !== 'SENT',
+      createdAt: nowIso,
+    };
+
+    const existingThread = this.threads.get(threadId);
+    if (!existingThread) {
+      const participants = new Set<string>([from.address]);
+      for (const recipient of [...to, ...cc]) {
+        participants.add(recipient.address);
+      }
+
+      const newThread: MailThreadSummary = {
+        threadId,
+        ownerId,
+        accountIds: [accountId],
+        subject: subject || '(no subject)',
+        snippet: buildSnippet(body),
+        participants: [...participants],
+        primarySender: from.address,
+        folder,
+        category: storedMessage.category,
+        focus: storedMessage.focus,
+        unread: storedMessage.unread,
+        messageCount: 1,
+        lastMessageAt: date,
+        snoozedUntil: null,
+        highestPhishingRiskScore: phishing.riskScore,
+        phishingVerdict: phishing.verdict,
+        messages: [storedMessage],
+      };
+      this.threads.set(threadId, newThread);
+    } else {
+      existingThread.messages.push(storedMessage);
+      existingThread.messages.sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+
+      if (!existingThread.accountIds.includes(accountId)) {
+        existingThread.accountIds.push(accountId);
+      }
+      const participantSet = new Set(existingThread.participants);
+      participantSet.add(from.address);
+      for (const recipient of [...to, ...cc]) {
+        participantSet.add(recipient.address);
+      }
+      existingThread.participants = [...participantSet];
+      existingThread.messageCount = existingThread.messages.length;
+
+      const latest = existingThread.messages[existingThread.messages.length - 1] ?? storedMessage;
+      existingThread.lastMessageAt = latest.date;
+      existingThread.snippet = buildSnippet(latest.body);
+      if (folder !== 'SENT') {
+        existingThread.primarySender = from.address;
+        existingThread.category = storedMessage.category;
+        existingThread.focus = storedMessage.focus;
+        if (existingThread.folder === 'ARCHIVE' || existingThread.folder === 'SNOOZED') {
+          existingThread.folder = 'INBOX';
+          existingThread.snoozedUntil = null;
+        }
+      }
+      if (storedMessage.unread) {
+        existingThread.unread = true;
+      }
+      if (phishing.riskScore >= existingThread.highestPhishingRiskScore) {
+        existingThread.highestPhishingRiskScore = phishing.riskScore;
+        existingThread.phishingVerdict = phishing.verdict;
+      }
+    }
+
+    const thread = this.threads.get(threadId)!;
+    return {
+      message: { ...storedMessage },
+      thread: this.cloneThread(thread),
+      classification,
+      phishing,
+    };
+  }
+
+  getThread(threadId: string, ownerId?: string): MailThreadSummary | null {
+    const thread = this.threads.get(threadId);
+    if (!thread) return null;
+    if (ownerId && thread.ownerId !== ownerId) return null;
+    return this.cloneThread(thread);
+  }
+
+  listThreads(filters: ThreadQueryFilters = {}): MailThreadSummary[] {
+    const query = filters.q?.trim().toLowerCase() ?? '';
+    const results: MailThreadSummary[] = [];
+
+    for (const thread of this.threads.values()) {
+      if (filters.ownerId && thread.ownerId !== filters.ownerId) continue;
+      if (filters.accountId && !thread.accountIds.includes(filters.accountId)) continue;
+      if (filters.category && thread.category !== filters.category) continue;
+      if (filters.focus && thread.focus !== filters.focus) continue;
+      if (filters.folder && thread.folder !== filters.folder) continue;
+      if (filters.unreadOnly && !thread.unread) continue;
+
+      if (query) {
+        const matchesThread =
+          thread.subject.toLowerCase().includes(query) ||
+          thread.snippet.toLowerCase().includes(query) ||
+          thread.participants.some((p) => p.toLowerCase().includes(query)) ||
+          thread.messages.some(
+            (m) =>
+              m.subject.toLowerCase().includes(query) ||
+              m.body.toLowerCase().includes(query) ||
+              m.from.address.toLowerCase().includes(query) ||
+              (m.from.name?.toLowerCase().includes(query) ?? false) ||
+              m.to.some((t) => t.address.toLowerCase().includes(query)),
+          );
+        if (!matchesThread) continue;
+      }
+
+      results.push(this.cloneThread(thread));
+    }
+
+    results.sort((a, b) => Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt));
+    return results;
+  }
+
+  /**
+   * Reassigns a thread's Smart Inbox category and (by default) records a durable
+   * per-user learned sender override so future mail from that sender routes there automatically.
+   */
+  reassignThreadCategory(
+    ownerId: string,
+    threadId: string,
+    category: MailCategory,
+    options: { learnSenderOverride?: boolean } = {},
+  ): { thread: MailThreadSummary; learnedOverride: SenderCategoryOverride | null } {
+    if (!isValidMailCategory(category)) {
+      throw new SmartInboxError('INVALID_CATEGORY', `Invalid category '${String(category)}'`, 400);
+    }
+
+    const thread = this.threads.get(threadId);
+    if (!thread) {
+      throw new SmartInboxError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
+    }
+    if (thread.ownerId !== ownerId) {
+      throw new SmartInboxError('OWNER_MISMATCH', `Thread '${threadId}' does not belong to owner '${ownerId}'`, 403);
+    }
+
+    const newFocus = focusForCategory(category);
+    thread.category = category;
+    thread.focus = newFocus;
+    for (const msg of thread.messages) {
+      msg.category = category;
+      msg.focus = newFocus;
+    }
+
+    let learnedOverride: SenderCategoryOverride | null = null;
+    if (options.learnSenderOverride !== false && thread.primarySender) {
+      learnedOverride = this.setSenderCategoryOverride(
+        ownerId,
+        thread.primarySender,
+        category,
+        'THREAD_REASSIGN',
+      );
+    }
+
+    return {
+      thread: this.cloneThread(thread),
+      learnedOverride,
+    };
+  }
+
+  /**
+   * Snoozes a thread out of INBOX until `snoozeUntilIso`.
+   */
+  snoozeThread(ownerId: string, threadId: string, snoozeUntilIso: string): MailThreadSummary {
+    const thread = this.threads.get(threadId);
+    if (!thread) {
+      throw new SmartInboxError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
+    }
+    if (thread.ownerId !== ownerId) {
+      throw new SmartInboxError('OWNER_MISMATCH', `Thread '${threadId}' does not belong to owner '${ownerId}'`, 403);
+    }
+
+    const targetMs = Date.parse(snoozeUntilIso);
+    if (Number.isNaN(targetMs)) {
+      throw new SmartInboxError('INVALID_SNOOZE_TIME', `Invalid snoozeUntil timestamp '${snoozeUntilIso}'`, 400);
+    }
+
+    thread.previousFolder = thread.folder === 'SNOOZED' ? (thread.previousFolder ?? 'INBOX') : thread.folder;
+    thread.folder = 'SNOOZED';
+    thread.snoozedUntil = new Date(targetMs).toISOString();
+    thread.unread = false;
+    return this.cloneThread(thread);
+  }
+
+  /**
+   * Wakes up all snoozed threads whose `snoozedUntil <= now` back to INBOX.
+   */
+  processDueSnoozes(now: Date = this.now()): MailThreadSummary[] {
+    const nowMs = now.getTime();
+    const awakened: MailThreadSummary[] = [];
+
+    for (const thread of this.threads.values()) {
+      if (thread.folder !== 'SNOOZED' || !thread.snoozedUntil) continue;
+      if (Date.parse(thread.snoozedUntil) <= nowMs) {
+        thread.folder = 'INBOX';
+        thread.snoozedUntil = null;
+        thread.unread = true;
+        thread.lastMessageAt = now.toISOString();
+        awakened.push(this.cloneThread(thread));
+      }
+    }
+
+    return awakened;
+  }
+
+  // ---- Drafts Store ----
+
+  createDraft(input: CreateDraftInput): MailDraft {
+    if (!input.ownerId?.trim()) {
+      throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    }
+    if (!input.accountId?.trim()) {
+      throw new SmartInboxError('INVALID_ACCOUNT_ID', 'accountId is required', 400);
+    }
+    if (!input.from?.trim()) {
+      throw new SmartInboxError('INVALID_FROM', 'from address is required', 400);
+    }
+
+    const nowIso = this.now().toISOString();
+    const draft: MailDraft = {
+      draftId: `dft_${randomUUID()}`,
+      ownerId: input.ownerId.trim(),
+      accountId: input.accountId.trim(),
+      from: input.from.trim(),
+      to: [...(input.to ?? [])],
+      cc: [...(input.cc ?? [])],
+      bcc: [...(input.bcc ?? [])],
+      subject: input.subject ?? '',
+      body: input.body ?? '',
+      htmlBody: input.htmlBody,
+      inReplyTo: input.inReplyTo,
+      references: input.references ? [...input.references] : undefined,
+      threadId: input.threadId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.drafts.set(draft.draftId, draft);
+    return { ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] };
+  }
+
+  getDraft(draftId: string, ownerId?: string): MailDraft | null {
+    const draft = this.drafts.get(draftId);
+    if (!draft) return null;
+    if (ownerId && draft.ownerId !== ownerId) return null;
+    return { ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] };
+  }
+
+  listDrafts(ownerId?: string): MailDraft[] {
+    const out: MailDraft[] = [];
+    for (const draft of this.drafts.values()) {
+      if (ownerId && draft.ownerId !== ownerId) continue;
+      out.push({ ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] });
+    }
+    out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return out;
+  }
+
+  deleteDraft(draftId: string, ownerId: string): boolean {
+    const draft = this.drafts.get(draftId);
+    if (!draft) return false;
+    if (draft.ownerId !== ownerId) {
+      throw new SmartInboxError('OWNER_MISMATCH', `Draft '${draftId}' does not belong to owner '${ownerId}'`, 403);
+    }
+    return this.drafts.delete(draftId);
+  }
+
+  // ---- Scheduled-Send Queue & Immediate Outbound Dispatch ----
+
+  async queueOrSendEmail(input: SendMailInput, sender?: MoxClientPort): Promise<SendMailResult> {
+    if (!input.ownerId?.trim()) {
+      throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    }
+    if (!input.accountId?.trim()) {
+      throw new SmartInboxError('INVALID_ACCOUNT_ID', 'accountId is required', 400);
+    }
+    if (!input.from?.trim()) {
+      throw new SmartInboxError('INVALID_FROM', 'from address is required', 400);
+    }
+    if (!Array.isArray(input.to) || input.to.length === 0) {
+      throw new SmartInboxError('INVALID_RECIPIENTS', 'At least one "to" recipient is required', 400);
+    }
+
+    const nowDate = this.now();
+    if (input.scheduledAt) {
+      const scheduledMs = Date.parse(input.scheduledAt);
+      if (Number.isNaN(scheduledMs)) {
+        throw new SmartInboxError('INVALID_SCHEDULED_AT', `Invalid scheduledAt timestamp '${input.scheduledAt}'`, 400);
+      }
+
+      if (scheduledMs > nowDate.getTime()) {
+        const job: ScheduledSendJob = {
+          jobId: `sched_${randomUUID()}`,
+          ownerId: input.ownerId.trim(),
+          accountId: input.accountId.trim(),
+          from: input.from.trim(),
+          to: [...input.to],
+          cc: [...(input.cc ?? [])],
+          bcc: [...(input.bcc ?? [])],
+          subject: input.subject,
+          body: input.body,
+          htmlBody: input.htmlBody,
+          inReplyTo: input.inReplyTo,
+          references: input.references ? [...input.references] : undefined,
+          draftId: input.draftId,
+          approvalGrantId: input.approvalGrantId,
+          scheduledAt: new Date(scheduledMs).toISOString(),
+          status: 'SCHEDULED',
+          createdAt: nowDate.toISOString(),
+        };
+        this.scheduledSends.set(job.jobId, job);
+        if (input.draftId) {
+          this.drafts.delete(input.draftId);
+        }
+        return {
+          status: 'SCHEDULED',
+          job: { ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] },
+        };
+      }
+    }
+
+    return this.executeImmediateSend(input, sender);
+  }
+
+  cancelScheduledSend(jobId: string, ownerId: string): ScheduledSendJob {
+    const job = this.scheduledSends.get(jobId);
+    if (!job) {
+      throw new SmartInboxError('SCHEDULED_SEND_NOT_FOUND', `Scheduled send '${jobId}' not found`, 404);
+    }
+    if (job.ownerId !== ownerId) {
+      throw new SmartInboxError('OWNER_MISMATCH', `Scheduled send '${jobId}' does not belong to owner '${ownerId}'`, 403);
+    }
+    if (job.status !== 'SCHEDULED') {
+      throw new SmartInboxError('INVALID_JOB_STATE', `Scheduled send '${jobId}' is already '${job.status}'`, 409);
+    }
+    job.status = 'CANCELLED';
+    return { ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] };
+  }
+
+  listScheduledSends(ownerId?: string, status?: ScheduledSendJob['status']): ScheduledSendJob[] {
+    const out: ScheduledSendJob[] = [];
+    for (const job of this.scheduledSends.values()) {
+      if (ownerId && job.ownerId !== ownerId) continue;
+      if (status && job.status !== status) continue;
+      out.push({ ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] });
+    }
+    out.sort((a, b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt));
+    return out;
+  }
+
+  async processDueScheduledSends(
+    now: Date = this.now(),
+    sender?: MoxClientPort,
+  ): Promise<ScheduledSendJob[]> {
+    const nowMs = now.getTime();
+    const processed: ScheduledSendJob[] = [];
+
+    for (const job of this.scheduledSends.values()) {
+      if (job.status !== 'SCHEDULED') continue;
+      if (Date.parse(job.scheduledAt) > nowMs) continue;
+
+      try {
+        const result = await this.executeImmediateSend(
+          {
+            ownerId: job.ownerId,
+            accountId: job.accountId,
+            from: job.from,
+            to: job.to,
+            cc: job.cc,
+            bcc: job.bcc,
+            subject: job.subject,
+            body: job.body,
+            htmlBody: job.htmlBody,
+            inReplyTo: job.inReplyTo,
+            references: job.references,
+            approvalGrantId: job.approvalGrantId,
+          },
+          sender,
+        );
+        job.status = 'SENT';
+        job.executedAt = now.toISOString();
+        job.messageId = result.message.messageId;
+      } catch (err) {
+        job.status = 'FAILED';
+        job.executedAt = now.toISOString();
+        job.error = err instanceof Error ? err.message : String(err);
+      }
+      processed.push({ ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] });
+    }
+
+    return processed;
+  }
+
+  getStats() {
+    let messageCount = 0;
+    for (const thread of this.threads.values()) {
+      messageCount += thread.messageCount;
+    }
+    return {
+      threads: this.threads.size,
+      messages: messageCount,
+      drafts: this.drafts.size,
+      scheduledSends: [...this.scheduledSends.values()].filter((j) => j.status === 'SCHEDULED').length,
+      learnedOverrides: this.listSenderCategoryOverrides().length,
+    };
+  }
+
+  private async executeImmediateSend(
+    input: SendMailInput,
+    sender?: MoxClientPort,
+  ): Promise<{
+    status: 'SENT';
+    message: StoredMailMessage;
+    thread: MailThreadSummary;
+    delivery?: MoxSendResult;
+  }> {
+    let delivery: MoxSendResult | undefined;
+    if (sender) {
+      delivery = await sender.sendMessage({
+        from: input.from,
+        to: input.to,
+        cc: input.cc,
+        bcc: input.bcc,
+        subject: input.subject,
+        text: input.body,
+        html: input.htmlBody,
+        inReplyTo: input.inReplyTo,
+        references: input.references,
+        headers: input.approvalGrantId ? { 'X-Quant-Approval-Grant': input.approvalGrantId } : undefined,
+      });
+    }
+
+    if (input.draftId) {
+      this.drafts.delete(input.draftId);
+    }
+
+    const ingested = this.ingestEmail({
+      ownerId: input.ownerId,
+      accountId: input.accountId,
+      from: input.from,
+      to: input.to,
+      cc: input.cc,
+      subject: input.subject,
+      body: input.body,
+      htmlBody: input.htmlBody,
+      messageId: delivery?.messageId,
+      inReplyTo: input.inReplyTo,
+      references: input.references,
+      folder: 'SENT',
+      unread: false,
+      date: this.now().toISOString(),
+    });
+
+    return {
+      status: 'SENT',
+      message: ingested.message,
+      thread: ingested.thread,
+      delivery,
+    };
+  }
+
+  private resolveOrCreateThreadId(params: {
+    ownerId: string;
+    messageId: string;
+    inReplyTo: string | null;
+    references: string[];
+    subject: string;
+    fromAddress: string;
+    toAddresses: string[];
+  }): string {
+    let ownerIndex = this.ownerMessageIdToThreadId.get(params.ownerId);
+    if (!ownerIndex) {
+      ownerIndex = new Map<string, string>();
+      this.ownerMessageIdToThreadId.set(params.ownerId, ownerIndex);
+    }
+
+    // 1. Check RFC 5322 References, In-Reply-To, and Message-ID (handles out-of-order arrivals!)
+    const candidateIds: string[] = [];
+    if (params.inReplyTo) candidateIds.push(params.inReplyTo);
+    for (let i = params.references.length - 1; i >= 0; i -= 1) {
+      const ref = params.references[i];
+      if (ref) candidateIds.push(ref);
+    }
+    candidateIds.push(params.messageId);
+
+    let resolvedThreadId: string | undefined;
+    for (const id of candidateIds) {
+      const existing = ownerIndex.get(id);
+      if (existing) {
+        resolvedThreadId = existing;
+        break;
+      }
+    }
+
+    // 2. Fallback: reply/forward normalized subject + participant overlap when headers were stripped
+    if (!resolvedThreadId && isReplyOrForwardSubject(params.subject)) {
+      const normalizedSubject = normalizeSubjectForThread(params.subject);
+      if (normalizedSubject) {
+        const msgParticipants = new Set<string>([params.fromAddress, ...params.toAddresses]);
+        for (const thread of this.threads.values()) {
+          if (thread.ownerId !== params.ownerId) continue;
+          if (normalizeSubjectForThread(thread.subject) !== normalizedSubject) continue;
+          const overlaps = thread.participants.some((p) => msgParticipants.has(p));
+          if (overlaps) {
+            resolvedThreadId = thread.threadId;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!resolvedThreadId) {
+      resolvedThreadId = `thr_${randomUUID()}`;
+    }
+
+    // Register current Message-ID and all referenced parent IDs so out-of-order parents/siblings group together
+    ownerIndex.set(params.messageId, resolvedThreadId);
+    if (params.inReplyTo) {
+      ownerIndex.set(params.inReplyTo, resolvedThreadId);
+    }
+    for (const ref of params.references) {
+      ownerIndex.set(ref, resolvedThreadId);
+    }
+
+    return resolvedThreadId;
+  }
+
+  private cloneThread(thread: MailThreadSummary): MailThreadSummary {
+    return {
+      ...thread,
+      accountIds: [...thread.accountIds],
+      participants: [...thread.participants],
+      messages: thread.messages.map((m) => ({
+        ...m,
+        references: [...m.references],
+        to: m.to.map((addr) => ({ ...addr })),
+        cc: m.cc.map((addr) => ({ ...addr })),
+        replyTo: m.replyTo.map((addr) => ({ ...addr })),
+        classification: { ...m.classification },
+        phishing: {
+          ...m.phishing,
+          signals: m.phishing.signals.map((s) => ({ ...s })),
+          suspiciousLinks: [...m.phishing.suspiciousLinks],
+        },
+      })),
+    };
+  }
+}

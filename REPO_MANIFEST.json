@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "1.0.0",
+  "name": "quant-mail",
+  "wave": "W1",
+  "role": "Independent Sovereign Email (Mox Mail Server + Mail-0/Zero Unified AI Inbox + Gmail/Outlook/IMAP Sync)",
+  "domains": [
+    "quantmail.in"
+  ],
+  "ports": {
+    "web": 3000,
+    "api": 4200,
+    "smtp": 25,
+    "imap": 993
+  },
+  "databases": [
+    "quant_mail"
+  ],
+  "natsPrefix": "quant.mail",
+  "mcpEndpoint": "/mcp",
+  "upstreams": [
+    {
+      "repo": "mjl-/mox",
+      "license": "MIT",
+      "pattern": "soft-fork"
+    },
+    {
+      "repo": "Mail-0/Zero",
+      "license": "MIT",
+      "pattern": "hard-ui-fork"
+    }
+  ]
+}

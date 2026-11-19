@@ -1,0 +1,7 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION — quant-mail
+================================================================
+This repository adheres strictly to QuantOS Permissive License Policy.
+All upstream open-source copyrights and licenses are preserved below:
+
+- mjl-/mox (MIT) [integration: soft-fork]
+- Mail-0/Zero (MIT) [integration: hard-ui-fork]

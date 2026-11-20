@@ -968,4 +968,84 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     expect(replayJson.error.reason).toBe('GRANT_ALREADY_USED');
     expect(moxClient.deliveries).toHaveLength(1);
   });
+
+  it('serves Flagship 4-Pane Obsidian Webmail UI at GET / and enforces thread state mutations (GET/PATCH/snooze + 403 cross-owner)', async () => {
+    const app = createQuantMailServer();
+    const { url } = await app.listen(0, '127.0.0.1');
+
+    try {
+      // 1. Flagship 4-pane Obsidian UI at GET /
+      const htmlRes = await fetch(`${url}/`);
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get('content-type')).toContain('text/html');
+      const html = await htmlRes.text();
+      expect(html).toContain('data-architecture="4-pane-outlook-benchmark"');
+      expect(html).toContain('viewport-fit=cover');
+      expect(html).toContain('#090A0E');
+      expect(html).toContain('#FF7A00');
+      expect(html).toContain('inline-reply-body');
+      expect(html).toContain('touchstart');
+      expect(html).not.toMatch(/rotten tomatoes|faire|roundcube/i);
+
+      // 2. Ingest thread -> GET single thread -> PATCH flag/unread/archive -> flaggedOnly filter -> snooze
+      const ing = await fetch(`${url}/v1/mail/ingest`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ownerId: 'usr_ui',
+          accountId: 'acc_ui',
+          from: 'Investor <vc@fund.example>',
+          to: ['founder@quantmail.in'],
+          subject: 'QuantMail Flagship Review',
+          body: 'Testing live 4-pane Obsidian UI thread state mutations.',
+        }),
+      });
+      expect(ing.status).toBe(201);
+      const { thread } = (await ing.json()) as { thread: { threadId: string; flagged: boolean; unread: boolean } };
+      expect(thread.flagged).toBe(false);
+      expect(thread.unread).toBe(true);
+
+      const getRes = await fetch(`${url}/v1/mail/threads/${encodeURIComponent(thread.threadId)}?ownerId=usr_ui`);
+      expect(getRes.status).toBe(200);
+
+      // Cross-owner PATCH fails closed 403
+      const hijackRes = await fetch(`${url}/v1/mail/threads/${encodeURIComponent(thread.threadId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'usr_attacker', folder: 'TRASH' }),
+      });
+      expect(hijackRes.status).toBe(403);
+
+      // Owner flags & marks read
+      const patchRes = await fetch(`${url}/v1/mail/threads/${encodeURIComponent(thread.threadId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ownerId: 'usr_ui', flagged: true, unread: false }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as { thread: { flagged: boolean; unread: boolean } };
+      expect(patched.thread.flagged).toBe(true);
+      expect(patched.thread.unread).toBe(false);
+
+      // flaggedOnly=true filter returns it
+      const flaggedListRes = await fetch(`${url}/v1/mail/threads?ownerId=usr_ui&flaggedOnly=true`);
+      const flaggedList = (await flaggedListRes.json()) as { total: number };
+      expect(flaggedList.total).toBe(1);
+
+      // Snooze route works
+      const snoozeRes = await fetch(`${url}/v1/mail/threads/${encodeURIComponent(thread.threadId)}/snooze`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ownerId: 'usr_ui',
+          snoozeUntil: new Date(Date.now() + 3_600_000).toISOString(),
+        }),
+      });
+      expect(snoozeRes.status).toBe(200);
+      const snoozed = (await snoozeRes.json()) as { thread: { folder: string } };
+      expect(snoozed.thread.folder).toBe('SNOOZED');
+    } finally {
+      await app.close();
+    }
+  });
 });

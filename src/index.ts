@@ -1,3 +1,5 @@
+export { renderQuantMailHtml } from './quant-mail-ui.js';
+
 export {
   decodeRfc2047,
   evaluateDomainDnsRecords,

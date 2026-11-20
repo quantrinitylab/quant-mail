@@ -409,6 +409,7 @@ export interface MailThreadSummary {
   category: MailCategory;
   focus: InboxFocus;
   unread: boolean;
+  flagged: boolean;
   messageCount: number;
   lastMessageAt: string;
   snoozedUntil?: string | null;
@@ -457,6 +458,7 @@ export interface ThreadQueryFilters {
   folder?: MailFolder;
   q?: string;
   unreadOnly?: boolean;
+  flaggedOnly?: boolean;
 }
 
 export interface MailDraft {
@@ -988,6 +990,7 @@ export class SmartInboxEngine {
         category: storedMessage.category,
         focus: storedMessage.focus,
         unread: storedMessage.unread,
+        flagged: false,
         messageCount: 1,
         lastMessageAt: date,
         snoozedUntil: null,
@@ -1059,6 +1062,7 @@ export class SmartInboxEngine {
       if (filters.focus && thread.focus !== filters.focus) continue;
       if (filters.folder && thread.folder !== filters.folder) continue;
       if (filters.unreadOnly && !thread.unread) continue;
+      if (filters.flaggedOnly && !thread.flagged) continue;
 
       if (query) {
         const matchesThread =
@@ -1150,6 +1154,51 @@ export class SmartInboxEngine {
     thread.folder = 'SNOOZED';
     thread.snoozedUntil = new Date(targetMs).toISOString();
     thread.unread = false;
+    return this.cloneThread(thread);
+  }
+
+  /**
+   * Mutates live thread state (unread, flagged/starred, folder moves like ARCHIVE/TRASH/INBOX).
+   * Enforces strict owner isolation (403 OWNER_MISMATCH).
+   */
+  updateThreadState(
+    ownerId: string,
+    threadId: string,
+    patch: { unread?: boolean; flagged?: boolean; folder?: MailFolder },
+  ): MailThreadSummary {
+    const thread = this.threads.get(threadId);
+    if (!thread) {
+      throw new SmartInboxError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
+    }
+    if (thread.ownerId !== ownerId) {
+      throw new SmartInboxError('OWNER_MISMATCH', `Thread '${threadId}' does not belong to owner '${ownerId}'`, 403);
+    }
+
+    if (patch.folder !== undefined) {
+      if (!isValidMailFolder(patch.folder)) {
+        throw new SmartInboxError('INVALID_FOLDER', `Invalid folder '${String(patch.folder)}'`, 400);
+      }
+      thread.previousFolder = thread.folder;
+      thread.folder = patch.folder;
+      if (patch.folder !== 'SNOOZED') {
+        thread.snoozedUntil = null;
+      }
+      for (const msg of thread.messages) {
+        msg.folder = patch.folder;
+      }
+    }
+
+    if (typeof patch.unread === 'boolean') {
+      thread.unread = patch.unread;
+      for (const msg of thread.messages) {
+        msg.unread = patch.unread;
+      }
+    }
+
+    if (typeof patch.flagged === 'boolean') {
+      thread.flagged = patch.flagged;
+    }
+
     return this.cloneThread(thread);
   }
 

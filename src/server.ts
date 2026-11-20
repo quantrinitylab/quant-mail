@@ -25,6 +25,7 @@ import {
   type MailFolder,
   type SendMailInput,
 } from './smart-inbox.js';
+import { renderQuantMailHtml } from './quant-mail-ui.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -190,6 +191,17 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
     'x-powered-by': 'QuantMail/3.0',
   });
   res.write(body);
+  res.end();
+}
+
+function sendHtml(res: ServerResponse, statusCode: number, html: string): void {
+  res.writeHead(statusCode, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'x-powered-by': 'QuantMail/3.0',
+  });
+  res.write(html);
   res.end();
 }
 
@@ -409,12 +421,25 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     };
   };
 
+  const mailUiHtml = renderQuantMailHtml();
+
   const server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
     const pathname = parsedUrl.pathname;
 
     try {
+      // GET / — Flagship 4-Pane Outlook-Benchmark Luxury Obsidian Webmail UI
+      if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '')) {
+        if (method === 'HEAD') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-powered-by': 'QuantMail/3.0' });
+          res.end();
+          return;
+        }
+        sendHtml(res, 200, mailUiHtml);
+        return;
+      }
+
       // GET /health
       if (method === 'GET' && pathname === '/health') {
         const inboxStats = inbox.getStats();
@@ -707,6 +732,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const focusParam = parsedUrl.searchParams.get('focus') ?? undefined;
         const folderParam = parsedUrl.searchParams.get('folder') ?? undefined;
         const q = parsedUrl.searchParams.get('q') ?? undefined;
+        const flaggedOnly = parsedUrl.searchParams.get('flaggedOnly') === 'true' ? true : undefined;
 
         if (categoryParam && !isValidMailCategory(categoryParam)) {
           throw new QuantMailServerError('INVALID_CATEGORY', `Invalid category filter '${categoryParam}'`, 400);
@@ -725,9 +751,62 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           focus: focusParam as 'FOCUSED' | 'OTHER' | undefined,
           folder: folderParam as MailFolder | undefined,
           q,
+          flaggedOnly,
         });
 
         sendJson(res, 200, { threads, total: threads.length });
+        return;
+      }
+
+      // GET /v1/mail/threads/:threadId
+      const singleThreadMatch = /^\/v1\/mail\/threads\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && singleThreadMatch) {
+        const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? undefined;
+        const thread = inbox.getThread(threadId, ownerId);
+        if (!thread) {
+          throw new QuantMailServerError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
+        }
+        sendJson(res, 200, { thread });
+        return;
+      }
+
+      // PATCH /v1/mail/threads/:threadId (unread, flagged, folder moves)
+      if (method === 'PATCH' && singleThreadMatch) {
+        const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{
+          ownerId?: string;
+          unread?: boolean;
+          flagged?: boolean;
+          folder?: MailFolder;
+        }>(rawBuf);
+        if (!body.ownerId?.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const thread = inbox.updateThreadState(body.ownerId.trim(), threadId, {
+          unread: body.unread,
+          flagged: body.flagged,
+          folder: body.folder,
+        });
+        sendJson(res, 200, { thread });
+        return;
+      }
+
+      // POST /v1/mail/threads/:threadId/snooze
+      const snoozeMatch = /^\/v1\/mail\/threads\/([^/]+)\/snooze$/.exec(pathname);
+      if (method === 'POST' && snoozeMatch) {
+        const threadId = decodeURIComponent(snoozeMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ ownerId?: string; snoozeUntil?: string }>(rawBuf);
+        if (!body.ownerId?.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        if (!body.snoozeUntil?.trim()) {
+          throw new QuantMailServerError('INVALID_SNOOZE_TIME', 'snoozeUntil ISO timestamp is required', 400);
+        }
+        const thread = inbox.snoozeThread(body.ownerId.trim(), threadId, body.snoozeUntil.trim());
+        sendJson(res, 200, { thread });
         return;
       }
 

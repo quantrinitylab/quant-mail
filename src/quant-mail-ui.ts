@@ -609,14 +609,14 @@ export function renderQuantMailHtml(): string {
 <body data-app="quant-mail" data-architecture="4-pane-outlook-benchmark">
   <div class="mail-shell">
     <!-- Pane 1: App Rail -->
-    <aside class="app-rail" aria-label="QuantOS App Rail">
-      <a class="rail-brand" href="http://127.0.0.1:3004" title="QuantWorkplace Shell">Q</a>
+    <aside class="app-rail" aria-label="QuantMail App Rail">
+      <a class="rail-brand" href="/" title="QuantMail Sovereign Inbox">Q</a>
       <button class="rail-btn active" id="rail-mail-btn" title="QuantMail Inbox" type="button">&#9993;</button>
       <button class="rail-btn" id="rail-compose-btn" title="New Email" type="button">+</button>
       <button class="rail-btn" id="rail-account-btn" title="Connect Mail Account" type="button">@</button>
       <button class="rail-btn" id="rail-ingest-btn" title="Ingest RFC 5322 Email" type="button">&#8681;</button>
       <div class="rail-spacer"></div>
-      <a class="rail-btn" href="http://127.0.0.1:3004" title="Back to QuantWorkplace">&#8962;</a>
+      <a class="rail-btn" href="http://127.0.0.1:4221" title="QuantContacts &amp; Calendar" target="_blank" rel="noopener">&#9742;</a>
     </aside>
 
     <!-- Pane 2: Folder Tree & Multi-Account Switcher -->
@@ -814,9 +814,7 @@ export function renderQuantMailHtml(): string {
 
   <script>
     (function () {
-      // Detect proxy prefix cleanly so UI works on :4200 AND via QuantWorkplace /pillars/mail/
-      const pathPrefix = window.location.pathname.startsWith('/pillars/mail') ? '/pillars/mail' : '';
-      const api = (p) => pathPrefix + p;
+      const api = (p) => p;
 
       const state = {
         ownerId: 'founder-1',

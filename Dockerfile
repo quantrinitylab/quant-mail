@@ -1,11 +1,9 @@
 # QuantMail Sovereign Engine & 4-Pane Obsidian UI — Zero Runtime Deps, Node 24 Alpine, Non-Root
 FROM node:24-alpine AS builder
 WORKDIR /app
-RUN corepack enable
-COPY package.json pnpm-lock.yaml tsconfig.json ./
-RUN pnpm install --no-frozen-lockfile
+COPY package.json tsconfig.json ./
 COPY src ./src
-RUN pnpm run build
+RUN npx --yes typescript@5.9.3 -p tsconfig.json
 
 FROM node:24-alpine AS runtime
 WORKDIR /app

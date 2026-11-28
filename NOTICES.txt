@@ -1,7 +1,21 @@
-THIRD-PARTY SOFTWARE NOTICES AND INFORMATION — quant-mail
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION - quant-mail
 ================================================================
-This repository adheres strictly to QuantOS Permissive License Policy.
-All upstream open-source copyrights and licenses are preserved below:
+This repository adheres strictly to the QuantOS Permissive License Policy.
+All upstream open-source copyrights and licenses are preserved below.
 
 - mjl-/mox (MIT) [integration: soft-fork]
+  Copyright (c) mjl- and contributors.
+  Licensed under the MIT License.
+
 - Mail-0/Zero (MIT) [integration: hard-ui-fork]
+  Copyright (c) Mail-0 and contributors.
+  Licensed under the MIT License.
+
+- omkarbhosale-dev/emitmail (Apache-2.0) [integration: reference-port]
+  Copyright (c) omkarbhosale-dev and contributors.
+  Licensed under the Apache License, Version 2.0.
+  License text: https://www.apache.org/licenses/LICENSE-2.0
+
+- resend/react-email (MIT) [integration: reference-port]
+  Copyright (c) Resend and contributors.
+  Licensed under the MIT License.

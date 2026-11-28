@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import {
   evaluateDomainDnsRecords,
   InMemoryMoxClient,
   MoxAdapterError,
+  parseMoxOutgoingWebhook,
   verifyMoxWebhookSignature,
   type DomainDnsRecordsInput,
   type MoxClientPort,
@@ -23,9 +24,19 @@ import {
   type IngestEmailInput,
   type MailCategory,
   type MailFolder,
+  type ScheduledSendJob,
   type SendMailInput,
+  type UpdateDraftInput,
 } from './smart-inbox.js';
 import { renderQuantMailHtml } from './quant-mail-ui.js';
+import {
+  DeveloperApiEngine,
+  DeveloperApiError,
+  renderMtaStsPolicy,
+  type ApiKeyRecord,
+  type ResendEmailInput,
+} from './developer-api.js';
+import { SqliteMailStore, SqliteStoreError } from './sqlite-store.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -168,6 +179,11 @@ export interface QuantMailServerDeps {
   approvalGrants?: ApprovalGrantStore;
   moxWebhookSecret?: string;
   masterKey?: Buffer | string;
+  developerApi?: DeveloperApiEngine;
+  sqliteStore?: SqliteMailStore;
+  dbPath?: string;
+  authSecret?: string;
+  requireApprovalGrant?: boolean;
 }
 
 export interface QuantMailServerInstance {
@@ -176,6 +192,8 @@ export interface QuantMailServerInstance {
   accountSync: MultiAccountSyncEngine;
   inbox: SmartInboxEngine;
   approvalGrants: ApprovalGrantStore;
+  developerApi: DeveloperApiEngine;
+  sqliteStore?: SqliteMailStore;
   issueApprovalGrant: (input: IssueApprovalGrantInput) => ApprovalGrant;
   listen: (port?: number, host?: string) => Promise<{ port: number; host: string; url: string }>;
   close: () => Promise<void>;
@@ -184,11 +202,19 @@ export interface QuantMailServerInstance {
 const DEFAULT_PORT = 4200;
 const MAX_BODY_BYTES = 2_097_152; // 2 MiB (accommodates raw RFC 5322 emails)
 
-function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+const SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none';",
+  'x-powered-by': 'QuantMail/3.0',
+};
+
+function sendJson(res: ServerResponse, statusCode: number, payload: unknown, extraHeaders: Record<string, string> = {}): void {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
-    'x-powered-by': 'QuantMail/3.0',
+    ...SECURITY_HEADERS,
+    ...extraHeaders,
   });
   res.write(body);
   res.end();
@@ -198,8 +224,7 @@ function sendHtml(res: ServerResponse, statusCode: number, html: string): void {
   res.writeHead(statusCode, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
-    'x-powered-by': 'QuantMail/3.0',
+    ...SECURITY_HEADERS,
   });
   res.write(html);
   res.end();
@@ -380,12 +405,78 @@ interface CreateDraftHttpBody {
   threadId?: string;
 }
 
+interface AiAssistHttpBody {
+  ownerId?: string;
+  action: 'reply_suggestions' | 'summary' | 'rewrite';
+  threadId?: string;
+  subject?: string;
+  body?: string;
+  prompt?: string;
+  style?: 'formal' | 'concise' | 'friendly' | 'elaborate';
+}
+
+function verifySessionToken(token: string, secret: string): { valid: boolean; ownerId?: string } {
+  const parts = token.split('.');
+  if (parts.length === 2) {
+    const [payloadB64, sig] = parts;
+    if (!payloadB64 || !sig) return { valid: false };
+    const expected = createHmac('sha256', secret).update(payloadB64).digest('base64url');
+    if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+      return { valid: false };
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        ownerId?: string;
+        sub?: string;
+        userId?: string;
+      };
+      return { valid: true, ownerId: parsed.ownerId || parsed.sub || parsed.userId };
+    } catch {
+      return { valid: false };
+    }
+  } else if (parts.length === 3) {
+    // Standard JWT: header.payload.signature
+    const [headerB64, payloadB64, sig] = parts;
+    if (!headerB64 || !payloadB64 || !sig) return { valid: false };
+    const expected = createHmac('sha256', secret).update(`${headerB64}.${payloadB64}`).digest('base64url');
+    if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+      return { valid: false };
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        ownerId?: string;
+        sub?: string;
+        userId?: string;
+      };
+      return { valid: true, ownerId: parsed.ownerId || parsed.sub || parsed.userId };
+    } catch {
+      return { valid: false };
+    }
+  }
+  return { valid: false };
+}
+
 export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMailServerInstance {
+  const dbPath = deps.dbPath ?? process.env['QUANTMAIL_DB_PATH'];
+  let sqliteStore: SqliteMailStore | undefined = deps.sqliteStore;
+  let ownsSqliteStore = false;
+  if (!sqliteStore && dbPath) {
+    sqliteStore = new SqliteMailStore({ path: dbPath });
+    ownsSqliteStore = true;
+  }
+
   const moxClient: MoxClientPort = deps.moxClient ?? new InMemoryMoxClient();
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: deps.masterKey });
   const inbox = deps.inbox ?? new SmartInboxEngine();
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
-  const moxWebhookSecret = deps.moxWebhookSecret;
+  const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
+  const authSecret = deps.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'];
+  const developerApi =
+    deps.developerApi ??
+    new DeveloperApiEngine({
+      sqliteStore,
+      authSecret: authSecret ?? 'qm-default-secret',
+    });
 
   const resolveOutboundIdentity = (params: {
     ownerId: string;
@@ -423,16 +514,33 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
   const mailUiHtml = renderQuantMailHtml();
 
+  // Background Scheduler interval (15s)
+  const timer = setInterval(async () => {
+    try {
+      inbox.processDueSnoozes();
+      await inbox.processDueScheduledSends(new Date(), moxClient);
+      await developerApi.processWebhookRetries();
+    } catch {
+      // Non-blocking timer error suppression
+    }
+  }, 15_000);
+  timer.unref();
+
   const server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
-    const pathname = parsedUrl.pathname;
+    const rawPath = parsedUrl.pathname;
+    // Normalize /api/v1/* alias to /v1/*
+    const pathname = rawPath.startsWith('/api/v1/') ? rawPath.replace('/api/v1/', '/v1/') : rawPath;
 
     try {
-      // GET / — Flagship 4-Pane Outlook-Benchmark Luxury Obsidian Webmail UI
-      if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '')) {
+      // GET / or /index.html — Flagship 4-Pane Outlook-Benchmark Luxury Obsidian Webmail UI
+      if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '' || pathname === '/index.html')) {
         if (method === 'HEAD') {
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-powered-by': 'QuantMail/3.0' });
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            ...SECURITY_HEADERS,
+          });
           res.end();
           return;
         }
@@ -454,6 +562,107 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           timestamp: new Date().toISOString(),
         });
         return;
+      }
+
+      // GET /.well-known/mta-sts.txt (RFC 8461 public standard file)
+      if (method === 'GET' && pathname === '/.well-known/mta-sts.txt') {
+        const policy = renderMtaStsPolicy(['mail.quantmail.in'], 'enforce');
+        res.writeHead(200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'max-age=604800',
+          'x-content-type-options': 'nosniff',
+        });
+        res.write(policy);
+        res.end();
+        return;
+      }
+
+      // RFC 8058 One-Click Unsubscribe (GET & POST)
+      const unsubMatch = /^\/v1\/unsubscribe\/([^/]+)$/.exec(pathname);
+      if (unsubMatch) {
+        const token = decodeURIComponent(unsubMatch[1] ?? '');
+        const verified = developerApi.verifyUnsubscribeToken(token);
+        if (!verified.valid || !verified.ownerId || !verified.email) {
+          sendJson(res, 400, {
+            error: { code: 'INVALID_TOKEN', message: 'Invalid or expired unsubscribe token' },
+          });
+          return;
+        }
+
+        developerApi.addSuppression(
+          verified.ownerId,
+          verified.email,
+          'UNSUBSCRIBE',
+          method === 'POST' ? 'rfc8058-one-click' : 'one-click-web',
+        );
+
+        await developerApi.dispatchWebhookEvent(verified.ownerId, 'email.unsubscribed', {
+          email: verified.email,
+          domain: verified.domain,
+          method,
+        });
+
+        if (method === 'POST') {
+          sendJson(res, 200, { ok: true, email: verified.email, status: 'UNSUBSCRIBED' });
+          return;
+        }
+
+        sendHtml(
+          res,
+          200,
+          `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Unsubscribed</title><style>body{background:#090A0E;color:#F3F4F6;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}.box{background:#111318;border:1px solid #1C1F26;padding:32px;border-radius:12px;text-align:center;max-width:400px;}</style></head><body><div class="box"><h2 style="color:#FF7A00;">Unsubscribed</h2><p><b>${verified.email}</b> has been successfully removed from mailing lists for ${verified.domain ?? 'quantmail.in'}.</p></div></body></html>`,
+        );
+        return;
+      }
+
+      // Authentication Middleware for protected routes (/v1/*)
+      let authenticatedOwnerId: string | undefined = undefined;
+      let authenticatedApiKey: ApiKeyRecord | undefined = undefined;
+
+      const authHeader = req.headers['authorization'] || (req.headers['x-api-key'] as string | undefined);
+      if (authHeader) {
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+        if (token.startsWith('qm_live_') || token.startsWith('qm_test_')) {
+          const check = developerApi.verifyApiKey(token);
+          if (check.valid && check.key) {
+            authenticatedApiKey = check.key;
+            authenticatedOwnerId = check.key.ownerId;
+          } else if (authSecret) {
+            sendJson(res, 401, {
+              error: { code: 'INVALID_API_KEY', reason: check.reason, message: 'Invalid or revoked API key' },
+            });
+            return;
+          }
+        } else if (authSecret) {
+          const verified = verifySessionToken(token, authSecret);
+          if (verified.valid) {
+            authenticatedOwnerId = verified.ownerId;
+          } else {
+            sendJson(res, 401, {
+              error: { code: 'INVALID_TOKEN', message: 'Invalid or expired bearer token' },
+            });
+            return;
+          }
+        }
+      } else if (authSecret) {
+        // Exempt public endpoints
+        const isExempt =
+          pathname === '/health' ||
+          pathname === '/' ||
+          pathname === '/index.html' ||
+          pathname === '/mcp' ||
+          pathname === '/mcp/invoke' ||
+          pathname === '/v1/webhooks/mox' ||
+          pathname === '/v1/webhooks/mox/outgoing' ||
+          pathname.startsWith('/v1/unsubscribe/') ||
+          pathname === '/.well-known/mta-sts.txt';
+
+        if (!isExempt) {
+          sendJson(res, 401, {
+            error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
+          });
+          return;
+        }
       }
 
       // GET /mcp
@@ -489,7 +698,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           }
 
           const threads = inbox.listThreads({
-            ownerId: typeof args['ownerId'] === 'string' ? args['ownerId'] : undefined,
+            ownerId: typeof args['ownerId'] === 'string' ? args['ownerId'] : authenticatedOwnerId,
             accountId: typeof args['accountId'] === 'string' ? args['accountId'] : undefined,
             category: categoryArg as MailCategory | undefined,
             focus: focusArg as 'FOCUSED' | 'OTHER' | undefined,
@@ -507,7 +716,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         if (toolName === 'mail_create_draft') {
-          const ownerId = typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '';
+          const ownerId = (typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '') || (authenticatedOwnerId ?? '');
           if (!ownerId) {
             throw new QuantMailServerError('INVALID_OWNER_ID', 'arguments.ownerId is required', 400);
           }
@@ -543,7 +752,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         if (toolName === 'mail_send') {
-          const ownerId = typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '';
+          const ownerId = (typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '') || (authenticatedOwnerId ?? '');
           const grantId =
             payload.approvalGrantId ??
             (typeof args['approvalGrantId'] === 'string' ? args['approvalGrantId'] : undefined);
@@ -637,6 +846,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'POST' && pathname === '/v1/accounts') {
         const rawBuf = await readRawBody(req);
         const body = parseJsonBuffer<ConnectAccountRequest>(rawBuf);
+        if (authenticatedOwnerId && !body.ownerId) {
+          body.ownerId = authenticatedOwnerId;
+        }
         const account = accountSync.connectAccount(body);
         sendJson(res, 201, { account });
         return;
@@ -644,9 +856,58 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // GET /v1/accounts
       if (method === 'GET' && pathname === '/v1/accounts') {
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? undefined;
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
         const accounts = accountSync.listAccounts(ownerId);
         sendJson(res, 200, { accounts, total: accounts.length });
+        return;
+      }
+
+      // POST /v1/accounts/:id/sync
+      const accountSyncMatch = /^\/v1\/accounts\/([^/]+)\/sync$/.exec(pathname);
+      if (method === 'POST' && accountSyncMatch) {
+        const accountId = decodeURIComponent(accountSyncMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{
+          ownerId?: string;
+          mailbox?: string;
+          maxMessages?: number;
+          forceFullResync?: boolean;
+        }>(rawBuf);
+
+        const ownerId = body.ownerId?.trim() || parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+
+        const syncResult = await accountSync.syncAccountLive(accountId, ownerId, {
+          mailbox: body.mailbox,
+          maxMessages: body.maxMessages,
+          forceFullResync: body.forceFullResync,
+        });
+
+        for (const msg of syncResult.messages) {
+          inbox.ingestEmail({
+            ownerId,
+            accountId,
+            rawEmail: msg.raw,
+            date: msg.parsed.date,
+          });
+        }
+
+        sendJson(res, 200, { ok: true, syncResult });
+        return;
+      }
+
+      // DELETE /v1/accounts/:id
+      const singleAccountMatch = /^\/v1\/accounts\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && singleAccountMatch) {
+        const accountId = decodeURIComponent(singleAccountMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId query parameter is required', 400);
+        }
+        const account = accountSync.disconnectAccount(accountId, ownerId.trim());
+        sendJson(res, 200, { ok: true, account });
         return;
       }
 
@@ -689,6 +950,49 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // POST /v1/webhooks/mox/outgoing (handles mox delivery/bounce/suppressing webhooks)
+      if (method === 'POST' && pathname === '/v1/webhooks/mox/outgoing') {
+        const rawBuf = await readRawBody(req);
+        if (moxWebhookSecret) {
+          const sigHeader = req.headers['x-mox-signature'];
+          const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+          if (signature) {
+            const verification = verifyMoxWebhookSignature(rawBuf, signature, moxWebhookSecret);
+            if (!verification.valid) {
+              sendJson(res, 401, {
+                error: {
+                  code: 'INVALID_WEBHOOK_SIGNATURE',
+                  reason: verification.reason,
+                  message: 'Outgoing webhook signature verification failed',
+                },
+              });
+              return;
+            }
+          }
+        }
+
+        const parsed = parseMoxOutgoingWebhook(rawBuf);
+        const ownerId = parsedUrl.searchParams.get('ownerId') || parsed.Extra['ownerId'] || 'system';
+
+        if (parsed.shouldSuppress && parsed.suppressionEntries.length > 0) {
+          for (const entry of parsed.suppressionEntries) {
+            developerApi.addSuppression(ownerId, entry.email, 'HARD_BOUNCE', entry.reason);
+          }
+        }
+
+        const eventName = parsed.delivered ? 'email.delivered' : parsed.failed ? 'email.bounced' : 'email.sent';
+        await developerApi.dispatchWebhookEvent(ownerId, eventName, {
+          messageId: parsed.messageId,
+          queueMsgId: parsed.queueMsgId,
+          event: parsed.event,
+          error: parsed.error,
+          smtpCode: parsed.smtpCode,
+        });
+
+        sendJson(res, 200, { ok: true, event: parsed.event, suppressedCount: parsed.suppressionEntries.length });
+        return;
+      }
+
       // POST /v1/mail/ingest
       if (method === 'POST' && pathname === '/v1/mail/ingest') {
         const rawBuf = await readRawBody(req);
@@ -719,6 +1023,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         const body = parseJsonBuffer<IngestEmailInput>(rawBuf);
+        if (authenticatedOwnerId && !body.ownerId) {
+          body.ownerId = authenticatedOwnerId;
+        }
         const ingested = inbox.ingestEmail(body);
         sendJson(res, 201, ingested);
         return;
@@ -726,7 +1033,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // GET /v1/mail/threads
       if (method === 'GET' && pathname === '/v1/mail/threads') {
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? undefined;
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
         const accountId = parsedUrl.searchParams.get('accountId') ?? undefined;
         const categoryParam = parsedUrl.searchParams.get('category') ?? undefined;
         const focusParam = parsedUrl.searchParams.get('focus') ?? undefined;
@@ -762,7 +1069,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const singleThreadMatch = /^\/v1\/mail\/threads\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && singleThreadMatch) {
         const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? undefined;
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
         const thread = inbox.getThread(threadId, ownerId);
         if (!thread) {
           throw new QuantMailServerError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
@@ -781,10 +1088,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           flagged?: boolean;
           folder?: MailFolder;
         }>(rawBuf);
-        if (!body.ownerId?.trim()) {
+
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
-        const thread = inbox.updateThreadState(body.ownerId.trim(), threadId, {
+        const thread = inbox.updateThreadState(ownerId, threadId, {
           unread: body.unread,
           flagged: body.flagged,
           folder: body.folder,
@@ -799,13 +1108,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const threadId = decodeURIComponent(snoozeMatch[1] ?? '');
         const rawBuf = await readRawBody(req);
         const body = parseJsonBuffer<{ ownerId?: string; snoozeUntil?: string }>(rawBuf);
-        if (!body.ownerId?.trim()) {
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
         if (!body.snoozeUntil?.trim()) {
           throw new QuantMailServerError('INVALID_SNOOZE_TIME', 'snoozeUntil ISO timestamp is required', 400);
         }
-        const thread = inbox.snoozeThread(body.ownerId.trim(), threadId, body.snoozeUntil.trim());
+        const thread = inbox.snoozeThread(ownerId, threadId, body.snoozeUntil.trim());
         sendJson(res, 200, { thread });
         return;
       }
@@ -817,14 +1127,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const rawBuf = await readRawBody(req);
         const body = parseJsonBuffer<ReassignCategoryBody>(rawBuf);
 
-        if (!body.ownerId?.trim()) {
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
         if (!isValidMailCategory(body.category)) {
           throw new QuantMailServerError('INVALID_CATEGORY', `Invalid category '${String(body.category)}'`, 400);
         }
 
-        const updated = inbox.reassignThreadCategory(body.ownerId.trim(), threadId, body.category, {
+        const updated = inbox.reassignThreadCategory(ownerId, threadId, body.category, {
           learnSenderOverride: body.learnSenderOverride,
         });
         sendJson(res, 200, updated);
@@ -835,19 +1146,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'POST' && pathname === '/v1/mail/drafts') {
         const rawBuf = await readRawBody(req);
         const body = parseJsonBuffer<CreateDraftHttpBody>(rawBuf);
-        if (!body.ownerId?.trim()) {
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
 
         const identity = resolveOutboundIdentity({
-          ownerId: body.ownerId.trim(),
+          ownerId,
           accountId: body.accountId,
           from: body.from,
           replyToHeaders: body.replyToHeaders,
         });
 
         const draftInput: CreateDraftInput = {
-          ownerId: body.ownerId.trim(),
+          ownerId,
           accountId: identity.accountId,
           from: identity.from,
           to: body.to,
@@ -868,9 +1180,61 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // GET /v1/mail/drafts
       if (method === 'GET' && pathname === '/v1/mail/drafts') {
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? undefined;
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
         const drafts = inbox.listDrafts(ownerId);
         sendJson(res, 200, { drafts, total: drafts.length });
+        return;
+      }
+
+      // PATCH /v1/mail/drafts/:id
+      const singleDraftMatch = /^\/v1\/mail\/drafts\/([^/]+)$/.exec(pathname);
+      if (method === 'PATCH' && singleDraftMatch) {
+        const draftId = decodeURIComponent(singleDraftMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<UpdateDraftInput & { ownerId?: string }>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const draft = inbox.updateDraft(draftId, ownerId, body);
+        sendJson(res, 200, { draft });
+        return;
+      }
+
+      // DELETE /v1/mail/drafts/:id
+      if (method === 'DELETE' && singleDraftMatch) {
+        const draftId = decodeURIComponent(singleDraftMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const deleted = inbox.deleteDraft(draftId, ownerId.trim());
+        if (!deleted) {
+          throw new QuantMailServerError('DRAFT_NOT_FOUND', `Draft '${draftId}' not found`, 404);
+        }
+        sendJson(res, 200, { ok: true, draftId });
+        return;
+      }
+
+      // GET /v1/mail/scheduled
+      if (method === 'GET' && pathname === '/v1/mail/scheduled') {
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
+        const statusParam = parsedUrl.searchParams.get('status') as ScheduledSendJob['status'] | undefined;
+        const jobs = inbox.listScheduledSends(ownerId, statusParam);
+        sendJson(res, 200, { jobs, total: jobs.length });
+        return;
+      }
+
+      // DELETE /v1/mail/scheduled/:id
+      const scheduledMatch = /^\/v1\/mail\/scheduled\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && scheduledMatch) {
+        const jobId = decodeURIComponent(scheduledMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const job = inbox.cancelScheduledSend(jobId, ownerId.trim());
+        sendJson(res, 200, { ok: true, job });
         return;
       }
 
@@ -878,21 +1242,24 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'POST' && pathname === '/v1/mail/send') {
         const rawBuf = await readRawBody(req);
         const body = parseJsonBuffer<SendEmailHttpBody>(rawBuf);
-        if (!body.ownerId?.trim()) {
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
         if (!Array.isArray(body.to) || body.to.length === 0) {
           throw new QuantMailServerError('INVALID_RECIPIENTS', 'At least one "to" recipient is required', 400);
         }
 
-        if (body.approvalGrantId !== undefined) {
-          const check = approvalGrants.verifyGrant(body.approvalGrantId, 'mail_send', body.ownerId.trim());
+        // Gate POST /v1/mail/send: Fail closed 403 APPROVAL_REQUIRED if x-quant-mcp-caller: true or requireApprovalGrant is enabled
+        const isMcpCaller = req.headers['x-quant-mcp-caller'] === 'true' || deps.requireApprovalGrant === true;
+        if (isMcpCaller || body.approvalGrantId !== undefined) {
+          const check = approvalGrants.verifyGrant(body.approvalGrantId, 'mail_send', ownerId);
           if (!check.valid) {
             sendJson(res, 403, {
               error: {
                 code: 'APPROVAL_REQUIRED',
                 reason: check.reason,
-                message: `Supplied approvalGrantId is invalid (${check.reason})`,
+                message: `Destructive mail send failed closed (${check.reason}): a verified approvalGrantId is required.`,
               },
             });
             return;
@@ -900,7 +1267,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         const identity = resolveOutboundIdentity({
-          ownerId: body.ownerId.trim(),
+          ownerId,
           accountId: body.accountId,
           from: body.from,
           replyToHeaders: body.replyToHeaders,
@@ -908,7 +1275,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
         const result = await inbox.queueOrSendEmail(
           {
-            ownerId: body.ownerId.trim(),
+            ownerId,
             accountId: identity.accountId,
             from: identity.from,
             to: body.to,
@@ -934,7 +1301,134 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // POST /v1/domains/dns-check
+      // POST /v1/mail/ai/assist (smart reply suggestions, thread summary, draft rewrite)
+      if (method === 'POST' && pathname === '/v1/mail/ai/assist') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<AiAssistHttpBody>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'system';
+
+        let subject = body.subject ?? '';
+        let content = body.body ?? '';
+
+        if (body.threadId) {
+          const thread = inbox.getThread(body.threadId, ownerId);
+          if (thread && thread.messages.length > 0) {
+            subject = subject || thread.subject;
+            content = content || thread.messages.map((m) => `${m.from}: ${m.body}`).join('\n\n');
+          }
+        }
+
+        if (body.action === 'reply_suggestions') {
+          const lower = `${subject} ${content}`.toLowerCase();
+          let suggestions = [
+            'Thank you for the update!',
+            'Received, will review and follow up shortly.',
+            'Got it, thanks for letting me know.',
+          ];
+
+          if (lower.includes('meet') || lower.includes('coffee') || lower.includes('sync') || lower.includes('call') || lower.includes('time')) {
+            suggestions = [
+              "Sounds good! What time works best for you?",
+              "Thanks for reaching out! Let me check my calendar and get back to you.",
+              "I'm booked then, but could we reschedule for later this week?",
+            ];
+          } else if (lower.includes('review') || lower.includes('pr') || lower.includes('deploy') || lower.includes('code')) {
+            suggestions = [
+              "Looks solid! Approved.",
+              "Thanks for the update. Reviewing the changes right now.",
+              "Could you share a bit more context on the rollout plan?",
+            ];
+          }
+
+          sendJson(res, 200, {
+            ok: true,
+            action: 'reply_suggestions',
+            suggestions,
+          });
+          return;
+        }
+
+        if (body.action === 'summary') {
+          const keyPoints = content
+            ? content.split('\n').filter((l) => l.trim().length > 15).slice(0, 4)
+            : ['No message content provided for summarization.'];
+          const summaryText = content
+            ? `Summary for "${subject || 'Conversation'}": ${content.slice(0, 150)}...`
+            : 'No content to summarize.';
+
+          sendJson(res, 200, {
+            ok: true,
+            action: 'summary',
+            summary: summaryText,
+            keyPoints,
+            actionItems: ['Follow up with participants', 'Confirm schedule if applicable'],
+          });
+          return;
+        }
+
+        if (body.action === 'rewrite') {
+          const style = body.style ?? 'formal';
+          const original = body.prompt || content || '';
+          let rewritten = original;
+
+          if (style === 'formal') {
+            rewritten = `Dear Team,\n\nI hope this message finds you well. ${original}\n\nThank you for your consideration.\n\nBest regards,`;
+          } else if (style === 'concise') {
+            rewritten = original.replace(/I am writing to let you know that\s*/gi, '').replace(/\b(?:very|really|actually|just)\b\s*/gi, '').trim();
+          } else if (style === 'friendly') {
+            rewritten = `Hi there!\n\n${original}\n\nCheers!`;
+          } else if (style === 'elaborate') {
+            rewritten = `Hello,\n\nIn addition to the previous context, ${original}\n\nPlease let me know if any further clarification is required.`;
+          }
+
+          sendJson(res, 200, {
+            ok: true,
+            action: 'rewrite',
+            style,
+            rewritten,
+          });
+          return;
+        }
+
+        sendJson(res, 400, {
+          error: { code: 'INVALID_AI_ACTION', message: `Unknown AI assist action '${String(body.action)}'` },
+        });
+        return;
+      }
+
+      // Suppressions endpoints
+      // GET /v1/suppressions
+      if (method === 'GET' && pathname === '/v1/suppressions') {
+        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId ?? 'developer';
+        const suppressions = developerApi.listSuppressions(ownerId);
+        sendJson(res, 200, { suppressions, total: suppressions.length });
+        return;
+      }
+
+      // POST /v1/suppressions
+      if (method === 'POST' && pathname === '/v1/suppressions') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ ownerId?: string; email?: string; reason?: string }>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+        if (!body.email?.trim()) {
+          throw new QuantMailServerError('INVALID_EMAIL', 'Field "email" is required', 400);
+        }
+        const suppression = developerApi.addSuppression(ownerId, body.email.trim(), (body.reason as any) ?? 'MANUAL');
+        sendJson(res, 201, { suppression });
+        return;
+      }
+
+      // DELETE /v1/suppressions/:email
+      const suppressionEmailMatch = /^\/v1\/suppressions\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && suppressionEmailMatch) {
+        const email = decodeURIComponent(suppressionEmailMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const deleted = developerApi.deleteSuppression(ownerId, email);
+        sendJson(res, 200, { ok: true, email, deleted });
+        return;
+      }
+
+      // POST /v1/domains/dns-check (Domain DNS evaluation)
       if (method === 'POST' && pathname === '/v1/domains/dns-check') {
         const rawBuf = await readRawBody(req);
         const body = parseJsonBuffer<DnsCheckBody>(rawBuf);
@@ -943,6 +1437,247 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const report = evaluateDomainDnsRecords(body.domain, body.records ?? {});
         sendJson(res, 200, report);
+        return;
+      }
+
+      // =========================================================================
+      // Full Resend-Compatible Developer API
+      // =========================================================================
+
+      // POST /v1/emails (Send Transactional Email)
+      if (method === 'POST' && pathname === '/v1/emails') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<ResendEmailInput & { ownerId?: string }>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+
+        const result = await developerApi.sendTransactionalEmail(body, moxClient, {
+          ownerId,
+          apiKey: authenticatedApiKey,
+        });
+
+        sendJson(res, 201, result);
+        return;
+      }
+
+      // POST /v1/emails/batch (Send Batch Emails)
+      if (method === 'POST' && pathname === '/v1/emails/batch') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<ResendEmailInput[] | { emails: ResendEmailInput[]; ownerId?: string }>(rawBuf);
+        const emailList = Array.isArray(body) ? body : body.emails;
+        const ownerId = (!Array.isArray(body) ? body.ownerId?.trim() : undefined) || authenticatedOwnerId || 'developer';
+
+        if (!Array.isArray(emailList) || emailList.length === 0) {
+          throw new DeveloperApiError('INVALID_BATCH', 'Payload must contain a non-empty array of emails', 400);
+        }
+
+        const results = await developerApi.sendBatchEmails(emailList, moxClient, {
+          ownerId,
+          apiKey: authenticatedApiKey,
+        });
+
+        sendJson(res, 201, { data: results });
+        return;
+      }
+
+      // POST /v1/domains (Add Custom Domain)
+      if (method === 'POST' && pathname === '/v1/domains') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ name?: string; domain?: string; ownerId?: string }>(rawBuf);
+        const domainName = (body.name ?? body.domain ?? '').trim();
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+
+        if (!domainName) {
+          throw new DeveloperApiError('INVALID_DOMAIN', 'Domain name is required', 400);
+        }
+
+        const domain = developerApi.addDomain(ownerId, domainName);
+        sendJson(res, 201, {
+          id: domain.domainId,
+          name: domain.domain,
+          status: domain.status,
+          records: domain.records,
+          createdAt: domain.createdAt,
+        });
+        return;
+      }
+
+      // GET /v1/domains (List Custom Domains)
+      if (method === 'GET' && pathname === '/v1/domains') {
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const domains = developerApi.listDomains(ownerId);
+        sendJson(res, 200, { data: domains });
+        return;
+      }
+
+      // POST /v1/domains/:id/verify
+      const domainVerifyMatch = /^\/v1\/domains\/([^/]+)\/verify$/.exec(pathname);
+      if (method === 'POST' && domainVerifyMatch) {
+        const domainId = decodeURIComponent(domainVerifyMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const domain = await developerApi.verifyDomain(ownerId, domainId);
+        sendJson(res, 200, {
+          id: domain.domainId,
+          name: domain.domain,
+          status: domain.status,
+          records: domain.records,
+        });
+        return;
+      }
+
+      // GET /v1/domains/:id
+      const singleDomainMatch = /^\/v1\/domains\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && singleDomainMatch) {
+        const domainId = decodeURIComponent(singleDomainMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const domain = developerApi.getDomain(ownerId, domainId);
+        if (!domain) {
+          throw new DeveloperApiError('DOMAIN_NOT_FOUND', `Domain '${domainId}' not found`, 404);
+        }
+        sendJson(res, 200, domain);
+        return;
+      }
+
+      // DELETE /v1/domains/:id
+      if (method === 'DELETE' && singleDomainMatch) {
+        const domainId = decodeURIComponent(singleDomainMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const deleted = developerApi.deleteDomain(ownerId, domainId);
+        if (!deleted) {
+          throw new DeveloperApiError('DOMAIN_NOT_FOUND', `Domain '${domainId}' not found`, 404);
+        }
+        sendJson(res, 200, { ok: true, id: domainId, deleted: true });
+        return;
+      }
+
+      // POST /v1/api-keys (Create API Key)
+      if (method === 'POST' && pathname === '/v1/api-keys') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{
+          name?: string;
+          permission?: 'full_access' | 'sending_access';
+          domain_id?: string;
+          domainId?: string;
+          isTest?: boolean;
+          ownerId?: string;
+        }>(rawBuf);
+
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+        const created = developerApi.createApiKey(ownerId, {
+          name: body.name ?? 'Default API Key',
+          permission: body.permission,
+          domainId: body.domainId ?? body.domain_id,
+          isTest: body.isTest,
+        });
+
+        sendJson(res, 201, created);
+        return;
+      }
+
+      // GET /v1/api-keys (List API Keys)
+      if (method === 'GET' && pathname === '/v1/api-keys') {
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const keys = developerApi.listApiKeys(ownerId);
+        sendJson(res, 200, { data: keys });
+        return;
+      }
+
+      // DELETE /v1/api-keys/:id (Revoke API Key)
+      const singleApiKeyMatch = /^\/v1\/api-keys\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && singleApiKeyMatch) {
+        const keyId = decodeURIComponent(singleApiKeyMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const revoked = developerApi.revokeApiKey(ownerId, keyId);
+        if (!revoked) {
+          throw new DeveloperApiError('API_KEY_NOT_FOUND', `API key '${keyId}' not found`, 404);
+        }
+        sendJson(res, 200, { ok: true, id: keyId, revoked: true });
+        return;
+      }
+
+      // POST /v1/webhooks (Create Webhook)
+      if (method === 'POST' && pathname === '/v1/webhooks') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ url?: string; events?: string[]; secret?: string; ownerId?: string }>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+        if (!body.url?.trim()) {
+          throw new DeveloperApiError('INVALID_WEBHOOK_URL', 'URL is required', 400);
+        }
+
+        const hook = developerApi.createWebhook(ownerId, {
+          url: body.url.trim(),
+          events: body.events,
+          secret: body.secret,
+        });
+
+        sendJson(res, 201, hook);
+        return;
+      }
+
+      // GET /v1/webhooks (List Webhooks)
+      if (method === 'GET' && pathname === '/v1/webhooks') {
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const hooks = developerApi.listWebhooks(ownerId);
+        sendJson(res, 200, { data: hooks });
+        return;
+      }
+
+      // DELETE /v1/webhooks/:id (Delete Webhook)
+      const singleWebhookMatch = /^\/v1\/webhooks\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && singleWebhookMatch) {
+        const webhookId = decodeURIComponent(singleWebhookMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const deleted = developerApi.deleteWebhook(ownerId, webhookId);
+        if (!deleted) {
+          throw new DeveloperApiError('WEBHOOK_NOT_FOUND', `Webhook '${webhookId}' not found`, 404);
+        }
+        sendJson(res, 200, { ok: true, id: webhookId, deleted: true });
+        return;
+      }
+
+      // GET /v1/templates (List Templates)
+      if (method === 'GET' && pathname === '/v1/templates') {
+        const templates = developerApi.getTemplateEngine().listTemplates();
+        sendJson(res, 200, { data: templates });
+        return;
+      }
+
+      // POST /v1/templates (Create Template)
+      if (method === 'POST' && pathname === '/v1/templates') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ id?: string; name: string; subject?: string; html: string; text?: string }>(rawBuf);
+        const template = developerApi.getTemplateEngine().createTemplate(body);
+        sendJson(res, 201, { template });
+        return;
+      }
+
+      // GET /v1/templates/:id
+      const singleTemplateMatch = /^\/v1\/templates\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && singleTemplateMatch) {
+        const templateId = decodeURIComponent(singleTemplateMatch[1] ?? '');
+        const template = developerApi.getTemplateEngine().getTemplate(templateId);
+        if (!template) {
+          throw new DeveloperApiError('TEMPLATE_NOT_FOUND', `Template '${templateId}' not found`, 404);
+        }
+        sendJson(res, 200, { template });
+        return;
+      }
+
+      // DELETE /v1/templates/:id
+      if (method === 'DELETE' && singleTemplateMatch) {
+        const templateId = decodeURIComponent(singleTemplateMatch[1] ?? '');
+        const deleted = developerApi.getTemplateEngine().deleteTemplate(templateId);
+        if (!deleted) {
+          throw new DeveloperApiError('TEMPLATE_NOT_FOUND', `Template '${templateId}' not found`, 404);
+        }
+        sendJson(res, 200, { ok: true, id: templateId, deleted: true });
+        return;
+      }
+
+      // GET /v1/analytics (Analytics summary)
+      if (method === 'GET' && pathname === '/v1/analytics') {
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || 'developer';
+        const analytics = developerApi.getAnalytics(ownerId);
+        sendJson(res, 200, { data: analytics });
         return;
       }
 
@@ -957,11 +1692,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         error instanceof QuantMailServerError ||
         error instanceof MoxAdapterError ||
         error instanceof MultiAccountSyncError ||
-        error instanceof SmartInboxError
+        error instanceof SmartInboxError ||
+        error instanceof DeveloperApiError ||
+        error instanceof SqliteStoreError
       ) {
-        sendJson(res, error.statusCode, {
+        sendJson(res, (error as any).statusCode ?? 400, {
           error: {
-            code: error.code,
+            code: (error as any).code ?? 'BAD_REQUEST',
             message: error.message,
           },
         });
@@ -995,6 +1732,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
   const close = (): Promise<void> =>
     new Promise((resolve, reject) => {
+      clearInterval(timer);
+      if (ownsSqliteStore && sqliteStore) {
+        sqliteStore.close();
+      }
       server.close((err) => {
         if (err) reject(err);
         else resolve();
@@ -1007,6 +1748,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     accountSync,
     inbox,
     approvalGrants,
+    developerApi,
+    sqliteStore,
     issueApprovalGrant: (input: IssueApprovalGrantInput) => approvalGrants.issueGrant(input),
     listen,
     close,
@@ -1020,6 +1763,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const instance = createQuantMailServer({
     moxWebhookSecret: process.env['MOX_WEBHOOK_SECRET'],
     masterKey: process.env['QUANT_MAIL_VAULT_KEY'],
+    authSecret: process.env['QUANTMAIL_AUTH_SECRET'],
+    dbPath: process.env['QUANTMAIL_DB_PATH'],
   });
   instance
     .listen(port, host)

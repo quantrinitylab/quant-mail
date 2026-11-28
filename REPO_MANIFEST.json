@@ -27,6 +27,16 @@
       "repo": "Mail-0/Zero",
       "license": "MIT",
       "pattern": "hard-ui-fork"
+    },
+    {
+      "repo": "omkarbhosale-dev/emitmail",
+      "license": "Apache-2.0",
+      "pattern": "reference-port"
+    },
+    {
+      "repo": "resend/react-email",
+      "license": "MIT",
+      "pattern": "reference-port"
     }
   ]
 }

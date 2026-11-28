@@ -1,0 +1,2028 @@
+import { DatabaseSync } from 'node:sqlite';
+
+/**
+ * QuantMail built-in persistence layer.
+ *
+ * Zero external dependencies: uses Node's built-in `node:sqlite`
+ * (`DatabaseSync`) with WAL journaling and an FTS5 index over messages. When
+ * the runtime's SQLite build omits FTS5 the store automatically falls back to
+ * `LIKE` search, so the public API is stable either way.
+ */
+
+export class SqliteStoreError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'SqliteStoreError';
+    this.code = code;
+  }
+}
+
+export interface SqliteMailStoreOptions {
+  /** Database file path, or `':memory:'` (default). */
+  path?: string;
+  /** Alias for `path`, kept for callers that use `filename`. */
+  filename?: string;
+  /** SQLite busy timeout in milliseconds (default 5000). */
+  busyTimeoutMs?: number;
+  /** Disable FTS5 even when the runtime supports it (forces LIKE search). */
+  enableFts5?: boolean;
+}
+
+export interface SqliteAccountRecord {
+  accountId: string;
+  ownerId: string;
+  provider: string;
+  email: string;
+  displayName: string;
+  /** Opaque AES-256-GCM envelope; serialized as JSON. */
+  encryptedCredentials: unknown;
+  aliases?: unknown;
+  status?: string;
+  syncCursor?: unknown;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SqliteThreadRecord {
+  threadId: string;
+  ownerId: string;
+  accountIds: string[];
+  subject: string;
+  snippet: string;
+  participants: string[];
+  primarySender: string;
+  folder: string;
+  previousFolder?: string | null;
+  category: string;
+  focus: string;
+  unread: boolean;
+  flagged: boolean;
+  snoozedUntil?: string | null;
+  highestPhishingRisk: number;
+  phishingVerdict: string;
+  messageCount: number;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SqliteThreadQueryFilters {
+  ownerId?: string;
+  accountId?: string;
+  folder?: string;
+  category?: string;
+  focus?: string;
+  q?: string;
+  unreadOnly?: boolean;
+  flaggedOnly?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SqliteThreadPatch {
+  folder?: string;
+  previousFolder?: string | null;
+  category?: string;
+  focus?: string;
+  unread?: boolean;
+  flagged?: boolean;
+  snoozedUntil?: string | null;
+  highestPhishingRisk?: number;
+  phishingVerdict?: string;
+  snippet?: string;
+  messageCount?: number;
+  lastMessageAt?: string;
+  updatedAt?: string;
+}
+
+export interface SqliteMessageRecord {
+  id: string;
+  threadId: string;
+  ownerId: string;
+  accountId: string;
+  messageId: string;
+  inReplyTo?: string | null;
+  references: string[];
+  from: string;
+  fromName?: string | null;
+  to: string[];
+  cc: string[];
+  replyTo: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string | null;
+  attachments: unknown;
+  phishingSignals: unknown;
+  folder?: string;
+  category?: string;
+  focus?: string;
+  unread?: boolean;
+  sentAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SqliteDraftRecord {
+  draftId: string;
+  ownerId: string;
+  accountId: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string | null;
+  inReplyTo?: string | null;
+  references: string[];
+  threadId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SqliteScheduledSendStatus = 'SCHEDULED' | 'SENT' | 'CANCELLED' | 'FAILED';
+
+export interface SqliteScheduledSendRecord {
+  jobId: string;
+  ownerId: string;
+  accountId: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string | null;
+  inReplyTo?: string | null;
+  references: string[];
+  draftId?: string | null;
+  approvalGrantId?: string | null;
+  scheduledAt: string;
+  status: SqliteScheduledSendStatus;
+  createdAt: string;
+  executedAt?: string | null;
+  messageId?: string | null;
+  error?: string | null;
+}
+
+export interface SqliteSenderCategoryOverrideRecord {
+  ownerId: string;
+  senderEmail: string;
+  category: string;
+  source: string;
+  updatedAt: string;
+}
+
+export interface SqliteApiKeyRecord {
+  keyId: string;
+  ownerId: string;
+  name: string;
+  keyPrefix: string;
+  keyHash: string;
+  scopes: string[];
+  createdAt: string;
+  expiresAt?: string | null;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+}
+
+export interface SqliteDomainRecord {
+  domainId: string;
+  ownerId: string;
+  domain: string;
+  dkimSelector: string;
+  dnsStatus: string;
+  dnsScore: number;
+  dnsGrade: string;
+  dnsReport: unknown;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SqliteWebhookRecord {
+  webhookId: string;
+  ownerId: string;
+  accountId?: string | null;
+  url: string;
+  secret: string;
+  events: string[];
+  enabled: boolean;
+  failureCount: number;
+  createdAt: string;
+  updatedAt: string;
+  lastTriggeredAt?: string | null;
+}
+
+export interface SqliteWebhookDeliveryRecord {
+  deliveryId: string;
+  webhookId: string;
+  event: string;
+  status: string;
+  attempt: number;
+  requestBody: string;
+  responseStatus?: number | null;
+  responseBody?: string | null;
+  error?: string | null;
+  createdAt: string;
+  deliveredAt?: string | null;
+}
+
+export interface SqliteSuppressionRecord {
+  ownerId: string;
+  email: string;
+  reason: string;
+  source: string;
+  createdAt: string;
+}
+
+export interface SqliteSuppressionInput {
+  ownerId: string;
+  email: string;
+  reason?: string;
+  source?: string;
+  createdAt?: string;
+}
+
+export interface SqliteEmailLogRecord {
+  logId: string;
+  ownerId: string;
+  accountId?: string | null;
+  direction: string;
+  messageId?: string | null;
+  from: string;
+  to: string[];
+  subject: string;
+  status: string;
+  provider?: string | null;
+  error?: string | null;
+  metadata: unknown;
+  createdAt: string;
+}
+
+export interface SqliteUnsubscribeRecord {
+  ownerId: string;
+  email: string;
+  reason: string;
+  source: string;
+  createdAt: string;
+}
+
+export interface SqliteUnsubscribeInput {
+  ownerId: string;
+  email: string;
+  reason?: string;
+  source?: string;
+  createdAt?: string;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS accounts (
+  account_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  email TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  encrypted_credentials_json TEXT NOT NULL,
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'CONNECTED',
+  sync_cursor_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_id);
+
+CREATE TABLE IF NOT EXISTS threads (
+  thread_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  account_ids_json TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL,
+  snippet TEXT NOT NULL DEFAULT '',
+  participants_json TEXT NOT NULL DEFAULT '[]',
+  primary_sender TEXT NOT NULL,
+  folder TEXT NOT NULL DEFAULT 'INBOX',
+  previous_folder TEXT,
+  category TEXT NOT NULL DEFAULT 'PRIMARY',
+  focus TEXT NOT NULL DEFAULT 'FOCUSED',
+  unread INTEGER NOT NULL DEFAULT 1,
+  flagged INTEGER NOT NULL DEFAULT 0,
+  snoozed_until TEXT,
+  highest_phishing_risk INTEGER NOT NULL DEFAULT 0,
+  phishing_verdict TEXT NOT NULL DEFAULT 'SAFE',
+  message_count INTEGER NOT NULL DEFAULT 0,
+  last_message_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_threads_owner_folder ON threads(owner_id, folder, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_threads_owner_category ON threads(owner_id, category, last_message_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  rfc_message_id TEXT NOT NULL,
+  in_reply_to TEXT,
+  references_json TEXT NOT NULL DEFAULT '[]',
+  from_address TEXT NOT NULL,
+  from_name TEXT,
+  to_addresses_json TEXT NOT NULL DEFAULT '[]',
+  cc_addresses_json TEXT NOT NULL DEFAULT '[]',
+  reply_to_json TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  body_html TEXT,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  phishing_signals_json TEXT NOT NULL DEFAULT '[]',
+  folder TEXT NOT NULL DEFAULT 'INBOX',
+  category TEXT NOT NULL DEFAULT 'PRIMARY',
+  focus TEXT NOT NULL DEFAULT 'FOCUSED',
+  unread INTEGER NOT NULL DEFAULT 1,
+  sent_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_messages_owner ON messages(owner_id, sent_at DESC);
+
+CREATE TABLE IF NOT EXISTS drafts (
+  draft_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  from_address TEXT NOT NULL,
+  to_addresses_json TEXT NOT NULL DEFAULT '[]',
+  cc_addresses_json TEXT NOT NULL DEFAULT '[]',
+  bcc_addresses_json TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  body_html TEXT,
+  in_reply_to TEXT,
+  references_json TEXT NOT NULL DEFAULT '[]',
+  thread_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_owner ON drafts(owner_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_sends (
+  job_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  from_address TEXT NOT NULL,
+  to_addresses_json TEXT NOT NULL DEFAULT '[]',
+  cc_addresses_json TEXT NOT NULL DEFAULT '[]',
+  bcc_addresses_json TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  body_html TEXT,
+  in_reply_to TEXT,
+  references_json TEXT NOT NULL DEFAULT '[]',
+  draft_id TEXT,
+  approval_grant_id TEXT,
+  scheduled_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'SCHEDULED',
+  created_at TEXT NOT NULL,
+  executed_at TEXT,
+  message_id TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_status ON scheduled_sends(status, scheduled_at);
+
+CREATE TABLE IF NOT EXISTS sender_category_overrides (
+  owner_id TEXT NOT NULL,
+  sender_email TEXT NOT NULL,
+  category TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'USER_MANUAL',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, sender_email)
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  key_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  key_prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  scopes_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_owner ON api_keys(owner_id);
+
+CREATE TABLE IF NOT EXISTS domains (
+  domain_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  dkim_selector TEXT NOT NULL DEFAULT 'mox',
+  dns_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+  dns_score INTEGER NOT NULL DEFAULT 0,
+  dns_grade TEXT NOT NULL DEFAULT 'F',
+  dns_report_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, domain)
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+  webhook_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  account_id TEXT,
+  url TEXT NOT NULL,
+  secret TEXT NOT NULL DEFAULT '',
+  events_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  failure_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_triggered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_webhooks_owner ON webhooks(owner_id);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  delivery_id TEXT PRIMARY KEY,
+  webhook_id TEXT NOT NULL REFERENCES webhooks(webhook_id) ON DELETE CASCADE,
+  event TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 1,
+  request_body TEXT NOT NULL DEFAULT '',
+  response_status INTEGER,
+  response_body TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook ON webhook_deliveries(webhook_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS suppressions (
+  owner_id TEXT NOT NULL,
+  email TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'manual-suppression',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, email)
+);
+
+CREATE TABLE IF NOT EXISTS email_logs (
+  log_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  account_id TEXT,
+  direction TEXT NOT NULL,
+  message_id TEXT,
+  from_address TEXT NOT NULL DEFAULT '',
+  to_addresses_json TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  provider TEXT,
+  error TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_logs_owner ON email_logs(owner_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS unsubscribes (
+  owner_id TEXT NOT NULL,
+  email TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'unsubscribed',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, email)
+);
+`;
+
+const FTS_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  message_id UNINDEXED,
+  subject,
+  body_text,
+  from_address
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, message_id, subject, body_text, from_address)
+  VALUES (new.rowid, new.id, new.subject, new.body_text, new.from_address);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = old.rowid;
+  INSERT INTO messages_fts(rowid, message_id, subject, body_text, from_address)
+  VALUES (new.rowid, new.id, new.subject, new.body_text, new.from_address);
+END;
+`;
+
+type Row = Record<string, unknown>;
+type SqlParam = string | number | null;
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function toText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') return String(value);
+  return '';
+}
+
+function toOptionalText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const text = toText(value);
+  return text.length > 0 ? text : null;
+}
+
+function toNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  return fallback;
+}
+
+function toBoolean(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  return toNumber(value) !== 0;
+}
+
+function parseJson<T>(value: unknown, fallback: T): T {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function jsonText(value: unknown, fallback: string): string {
+  if (value === undefined) return fallback;
+  try {
+    return JSON.stringify(value) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+}
+
+function normalizeEmail(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+$/.test(normalized)) {
+    throw new SqliteStoreError('INVALID_EMAIL', `Invalid email address '${email}'`);
+  }
+  return normalized;
+}
+
+function likePattern(query: string): string {
+  return `%${query.replace(/[\\%_]/g, '\\$&')}%`;
+}
+
+function toFtsQuery(query: string): string {
+  const tokens = query
+    .split(/[^\p{L}\p{N}@._-]+/u)
+    .map((token) => token.trim())
+    .filter(Boolean);
+  return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(' ');
+}
+
+function clamp(value: number | undefined, min: number, max: number, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+export class SqliteMailStore {
+  readonly db: DatabaseSync;
+  readonly path: string;
+  readonly fts5Available: boolean;
+  private closed = false;
+
+  constructor(options: SqliteMailStoreOptions | string = {}) {
+    const config = typeof options === 'string' ? { path: options } : options;
+    this.path = config.path ?? config.filename ?? ':memory:';
+    this.db = new DatabaseSync(this.path);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec(`PRAGMA busy_timeout = ${clamp(config.busyTimeoutMs, 0, 600_000, 5_000)};`);
+    // WAL is a no-op for :memory: databases but required for persistent files.
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec(SCHEMA_SQL);
+    this.fts5Available = this.initializeFts5(config.enableFts5 !== false);
+  }
+
+  private initializeFts5(enabled: boolean): boolean {
+    if (!enabled) return false;
+    try {
+      this.db.exec(FTS_SQL);
+      // Backfill an index created against an existing database (triggers only
+      // cover rows written after this point). A populated index is left intact.
+      const indexed = this.db.prepare('SELECT COUNT(*) AS count FROM messages_fts').get() as Row | undefined;
+      if (toNumber(indexed?.count) === 0) {
+        this.db.exec(
+          `INSERT INTO messages_fts(rowid, message_id, subject, body_text, from_address)
+           SELECT rowid, id, subject, body_text, from_address FROM messages`,
+        );
+      }
+      return true;
+    } catch {
+      // FTS5 is optional in some SQLite builds; search falls back to LIKE.
+      return false;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Preserve the original failure if rollback also fails.
+      }
+      throw error;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // accounts
+  // -------------------------------------------------------------------------
+
+  upsertAccount(account: SqliteAccountRecord): void {
+    const createdAt = account.createdAt || nowIso();
+    const updatedAt = account.updatedAt || createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO accounts (account_id, owner_id, provider, email, display_name, encrypted_credentials_json,
+           aliases_json, status, sync_cursor_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           provider = excluded.provider,
+           email = excluded.email,
+           display_name = excluded.display_name,
+           encrypted_credentials_json = excluded.encrypted_credentials_json,
+           aliases_json = excluded.aliases_json,
+           status = excluded.status,
+           sync_cursor_json = excluded.sync_cursor_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        account.accountId,
+        account.ownerId,
+        account.provider,
+        account.email,
+        account.displayName,
+        jsonText(account.encryptedCredentials, '{}'),
+        jsonText(account.aliases, '[]'),
+        account.status ?? 'CONNECTED',
+        jsonText(account.syncCursor, '{}'),
+        createdAt,
+        updatedAt,
+      );
+  }
+
+  getAccount(accountId: string): SqliteAccountRecord | null {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE account_id = ?').get(accountId) as Row | undefined;
+    return row ? rowToAccount(row) : null;
+  }
+
+  listAccounts(ownerId: string): SqliteAccountRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM accounts WHERE owner_id = ? ORDER BY created_at ASC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToAccount);
+  }
+
+  deleteAccount(accountId: string): boolean {
+    const result = this.db.prepare('DELETE FROM accounts WHERE account_id = ?').run(accountId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // threads
+  // -------------------------------------------------------------------------
+
+  upsertThread(thread: SqliteThreadRecord): void {
+    const createdAt = thread.createdAt || nowIso();
+    const updatedAt = thread.updatedAt || createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO threads (thread_id, owner_id, account_ids_json, subject, snippet, participants_json,
+           primary_sender, folder, previous_folder, category, focus, unread, flagged, snoozed_until,
+           highest_phishing_risk, phishing_verdict, message_count, last_message_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           account_ids_json = excluded.account_ids_json,
+           subject = excluded.subject,
+           snippet = excluded.snippet,
+           participants_json = excluded.participants_json,
+           primary_sender = excluded.primary_sender,
+           folder = excluded.folder,
+           previous_folder = excluded.previous_folder,
+           category = excluded.category,
+           focus = excluded.focus,
+           unread = excluded.unread,
+           flagged = excluded.flagged,
+           snoozed_until = excluded.snoozed_until,
+           highest_phishing_risk = excluded.highest_phishing_risk,
+           phishing_verdict = excluded.phishing_verdict,
+           message_count = excluded.message_count,
+           last_message_at = excluded.last_message_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        thread.threadId,
+        thread.ownerId,
+        jsonText(thread.accountIds, '[]'),
+        thread.subject,
+        thread.snippet,
+        jsonText(thread.participants, '[]'),
+        thread.primarySender,
+        thread.folder,
+        thread.previousFolder ?? null,
+        thread.category,
+        thread.focus,
+        thread.unread ? 1 : 0,
+        thread.flagged ? 1 : 0,
+        thread.snoozedUntil ?? null,
+        thread.highestPhishingRisk,
+        thread.phishingVerdict,
+        thread.messageCount,
+        thread.lastMessageAt,
+        createdAt,
+        updatedAt,
+      );
+  }
+
+  getThread(threadId: string): SqliteThreadRecord | null {
+    const row = this.db.prepare('SELECT * FROM threads WHERE thread_id = ?').get(threadId) as Row | undefined;
+    return row ? rowToThread(row) : null;
+  }
+
+  listThreads(filters: SqliteThreadQueryFilters = {}): SqliteThreadRecord[] {
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (filters.ownerId) {
+      where.push('owner_id = ?');
+      params.push(filters.ownerId);
+    }
+    if (filters.accountId) {
+      where.push('EXISTS (SELECT 1 FROM json_each(account_ids_json) WHERE json_each.value = ?)');
+      params.push(filters.accountId);
+    }
+    if (filters.folder) {
+      where.push('folder = ?');
+      params.push(filters.folder);
+    }
+    if (filters.category) {
+      where.push('category = ?');
+      params.push(filters.category);
+    }
+    if (filters.focus) {
+      where.push('focus = ?');
+      params.push(filters.focus);
+    }
+    if (filters.unreadOnly) {
+      where.push('unread = 1');
+    }
+    if (filters.flaggedOnly) {
+      where.push('flagged = 1');
+    }
+    if (filters.q && filters.q.trim()) {
+      const like = likePattern(filters.q.trim());
+      where.push(`(subject LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR primary_sender LIKE ? ESCAPE '\\')`);
+      params.push(like, like, like);
+    }
+    const limit = clamp(filters.limit, 1, 1_000, 50);
+    const offset = clamp(filters.offset, 0, 1_000_000, 0);
+    const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_message_at DESC LIMIT ? OFFSET ?`;
+    const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
+    return rows.map(rowToThread);
+  }
+
+  updateThread(threadId: string, ownerId: string, patch: SqliteThreadPatch): SqliteThreadRecord | null {
+    const existing = this.getThread(threadId);
+    if (!existing) return null;
+    if (existing.ownerId !== ownerId) {
+      throw new SqliteStoreError('OWNER_MISMATCH', `Thread '${threadId}' does not belong to owner '${ownerId}'`);
+    }
+    const merged: SqliteThreadRecord = {
+      ...existing,
+      ...definedPatch(patch),
+      updatedAt: patch.updatedAt ?? nowIso(),
+    };
+    this.upsertThread(merged);
+    return merged;
+  }
+
+  deleteThread(threadId: string): boolean {
+    const result = this.db.prepare('DELETE FROM threads WHERE thread_id = ?').run(threadId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // messages (+ FTS5 search)
+  // -------------------------------------------------------------------------
+
+  upsertMessage(message: SqliteMessageRecord): void {
+    const createdAt = message.createdAt || nowIso();
+    const updatedAt = message.updatedAt || createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO messages (id, thread_id, owner_id, account_id, rfc_message_id, in_reply_to,
+           references_json, from_address, from_name, to_addresses_json, cc_addresses_json, reply_to_json,
+           subject, body_text, body_html, attachments_json, phishing_signals_json, folder, category, focus,
+           unread, sent_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           thread_id = excluded.thread_id,
+           owner_id = excluded.owner_id,
+           account_id = excluded.account_id,
+           rfc_message_id = excluded.rfc_message_id,
+           in_reply_to = excluded.in_reply_to,
+           references_json = excluded.references_json,
+           from_address = excluded.from_address,
+           from_name = excluded.from_name,
+           to_addresses_json = excluded.to_addresses_json,
+           cc_addresses_json = excluded.cc_addresses_json,
+           reply_to_json = excluded.reply_to_json,
+           subject = excluded.subject,
+           body_text = excluded.body_text,
+           body_html = excluded.body_html,
+           attachments_json = excluded.attachments_json,
+           phishing_signals_json = excluded.phishing_signals_json,
+           folder = excluded.folder,
+           category = excluded.category,
+           focus = excluded.focus,
+           unread = excluded.unread,
+           sent_at = excluded.sent_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        message.id,
+        message.threadId,
+        message.ownerId,
+        message.accountId,
+        message.messageId,
+        message.inReplyTo ?? null,
+        jsonText(message.references, '[]'),
+        message.from,
+        message.fromName ?? null,
+        jsonText(message.to, '[]'),
+        jsonText(message.cc, '[]'),
+        jsonText(message.replyTo, '[]'),
+        message.subject,
+        message.body,
+        message.htmlBody ?? null,
+        jsonText(message.attachments, '[]'),
+        jsonText(message.phishingSignals, '[]'),
+        message.folder ?? 'INBOX',
+        message.category ?? 'PRIMARY',
+        message.focus ?? 'FOCUSED',
+        message.unread === false ? 0 : 1,
+        message.sentAt,
+        createdAt,
+        updatedAt,
+      );
+  }
+
+  getMessage(id: string): SqliteMessageRecord | null {
+    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Row | undefined;
+    return row ? rowToMessage(row) : null;
+  }
+
+  listMessagesByThread(threadId: string): SqliteMessageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+      .all(threadId) as Row[];
+    return rows.map(rowToMessage);
+  }
+
+  /**
+   * Full-text search over `subject`, `body_text`, and `from_address`. Uses the
+   * FTS5 index when available and transparently falls back to `LIKE`.
+   */
+  searchMessages(ownerId: string, query: string, limit = 50): SqliteMessageRecord[] {
+    const trimmed = query.trim();
+    const max = clamp(limit, 1, 1_000, 50);
+
+    if (!trimmed) {
+      const rows = this.db
+        .prepare('SELECT * FROM messages WHERE owner_id = ? ORDER BY sent_at DESC LIMIT ?')
+        .all(ownerId, max) as Row[];
+      return rows.map(rowToMessage);
+    }
+
+    if (this.fts5Available) {
+      const ftsQuery = toFtsQuery(trimmed);
+      if (ftsQuery) {
+        try {
+          const rows = this.db
+            .prepare(
+              `SELECT m.* FROM messages m
+               JOIN messages_fts f ON f.rowid = m.rowid
+               WHERE messages_fts MATCH ? AND m.owner_id = ?
+               ORDER BY m.sent_at DESC LIMIT ?`,
+            )
+            .all(ftsQuery, ownerId, max) as Row[];
+          return rows.map(rowToMessage);
+        } catch {
+          // Malformed FTS expression or damaged index: use the LIKE fallback.
+        }
+      }
+    }
+
+    const like = likePattern(trimmed);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE owner_id = ?
+           AND (subject LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\' OR from_address LIKE ? ESCAPE '\\')
+         ORDER BY sent_at DESC LIMIT ?`,
+      )
+      .all(ownerId, like, like, like, max) as Row[];
+    return rows.map(rowToMessage);
+  }
+
+  deleteMessage(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // drafts
+  // -------------------------------------------------------------------------
+
+  upsertDraft(draft: SqliteDraftRecord): void {
+    const createdAt = draft.createdAt || nowIso();
+    const updatedAt = draft.updatedAt || createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO drafts (draft_id, owner_id, account_id, from_address, to_addresses_json, cc_addresses_json,
+           bcc_addresses_json, subject, body_text, body_html, in_reply_to, references_json, thread_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(draft_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           account_id = excluded.account_id,
+           from_address = excluded.from_address,
+           to_addresses_json = excluded.to_addresses_json,
+           cc_addresses_json = excluded.cc_addresses_json,
+           bcc_addresses_json = excluded.bcc_addresses_json,
+           subject = excluded.subject,
+           body_text = excluded.body_text,
+           body_html = excluded.body_html,
+           in_reply_to = excluded.in_reply_to,
+           references_json = excluded.references_json,
+           thread_id = excluded.thread_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        draft.draftId,
+        draft.ownerId,
+        draft.accountId,
+        draft.from,
+        jsonText(draft.to, '[]'),
+        jsonText(draft.cc, '[]'),
+        jsonText(draft.bcc, '[]'),
+        draft.subject,
+        draft.body,
+        draft.htmlBody ?? null,
+        draft.inReplyTo ?? null,
+        jsonText(draft.references, '[]'),
+        draft.threadId ?? null,
+        createdAt,
+        updatedAt,
+      );
+  }
+
+  getDraft(draftId: string): SqliteDraftRecord | null {
+    const row = this.db.prepare('SELECT * FROM drafts WHERE draft_id = ?').get(draftId) as Row | undefined;
+    return row ? rowToDraft(row) : null;
+  }
+
+  listDrafts(ownerId: string): SqliteDraftRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM drafts WHERE owner_id = ? ORDER BY updated_at DESC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToDraft);
+  }
+
+  deleteDraft(draftId: string): boolean {
+    const result = this.db.prepare('DELETE FROM drafts WHERE draft_id = ?').run(draftId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // scheduled sends
+  // -------------------------------------------------------------------------
+
+  upsertScheduledSend(job: SqliteScheduledSendRecord): void {
+    const createdAt = job.createdAt || nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_sends (job_id, owner_id, account_id, from_address, to_addresses_json, cc_addresses_json,
+           bcc_addresses_json, subject, body_text, body_html, in_reply_to, references_json, draft_id,
+           approval_grant_id, scheduled_at, status, created_at, executed_at, message_id, error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(job_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           account_id = excluded.account_id,
+           from_address = excluded.from_address,
+           to_addresses_json = excluded.to_addresses_json,
+           cc_addresses_json = excluded.cc_addresses_json,
+           bcc_addresses_json = excluded.bcc_addresses_json,
+           subject = excluded.subject,
+           body_text = excluded.body_text,
+           body_html = excluded.body_html,
+           in_reply_to = excluded.in_reply_to,
+           references_json = excluded.references_json,
+           draft_id = excluded.draft_id,
+           approval_grant_id = excluded.approval_grant_id,
+           scheduled_at = excluded.scheduled_at,
+           status = excluded.status,
+           executed_at = excluded.executed_at,
+           message_id = excluded.message_id,
+           error = excluded.error`,
+      )
+      .run(
+        job.jobId,
+        job.ownerId,
+        job.accountId,
+        job.from,
+        jsonText(job.to, '[]'),
+        jsonText(job.cc, '[]'),
+        jsonText(job.bcc, '[]'),
+        job.subject,
+        job.body,
+        job.htmlBody ?? null,
+        job.inReplyTo ?? null,
+        jsonText(job.references, '[]'),
+        job.draftId ?? null,
+        job.approvalGrantId ?? null,
+        job.scheduledAt,
+        job.status,
+        createdAt,
+        job.executedAt ?? null,
+        job.messageId ?? null,
+        job.error ?? null,
+      );
+  }
+
+  getScheduledSend(jobId: string): SqliteScheduledSendRecord | null {
+    const row = this.db.prepare('SELECT * FROM scheduled_sends WHERE job_id = ?').get(jobId) as Row | undefined;
+    return row ? rowToScheduledSend(row) : null;
+  }
+
+  listScheduledSends(filters: { ownerId?: string; status?: SqliteScheduledSendStatus; limit?: number } = {}): SqliteScheduledSendRecord[] {
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (filters.ownerId) {
+      where.push('owner_id = ?');
+      params.push(filters.ownerId);
+    }
+    if (filters.status) {
+      where.push('status = ?');
+      params.push(filters.status);
+    }
+    const limit = clamp(filters.limit, 1, 1_000, 100);
+    const sql = `SELECT * FROM scheduled_sends ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY scheduled_at ASC LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...params, limit) as Row[];
+    return rows.map(rowToScheduledSend);
+  }
+
+  updateScheduledSendStatus(
+    jobId: string,
+    status: SqliteScheduledSendStatus,
+    patch: { executedAt?: string | null; messageId?: string | null; error?: string | null } = {},
+  ): SqliteScheduledSendRecord | null {
+    const existing = this.getScheduledSend(jobId);
+    if (!existing) return null;
+    const updated: SqliteScheduledSendRecord = {
+      ...existing,
+      status,
+      executedAt: patch.executedAt !== undefined ? patch.executedAt : existing.executedAt,
+      messageId: patch.messageId !== undefined ? patch.messageId : existing.messageId,
+      error: patch.error !== undefined ? patch.error : existing.error,
+    };
+    this.upsertScheduledSend(updated);
+    return updated;
+  }
+
+  deleteScheduledSend(jobId: string): boolean {
+    const result = this.db.prepare('DELETE FROM scheduled_sends WHERE job_id = ?').run(jobId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // learned sender overrides
+  // -------------------------------------------------------------------------
+
+  upsertSenderCategoryOverride(override: SqliteSenderCategoryOverrideRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO sender_category_overrides (owner_id, sender_email, category, source, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(owner_id, sender_email) DO UPDATE SET
+           category = excluded.category,
+           source = excluded.source,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        override.ownerId,
+        normalizeEmail(override.senderEmail),
+        override.category,
+        override.source,
+        override.updatedAt || nowIso(),
+      );
+  }
+
+  getSenderCategoryOverride(ownerId: string, senderEmail: string): SqliteSenderCategoryOverrideRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM sender_category_overrides WHERE owner_id = ? AND sender_email = ?')
+      .get(ownerId, normalizeEmail(senderEmail)) as Row | undefined;
+    return row ? rowToSenderOverride(row) : null;
+  }
+
+  listSenderCategoryOverrides(ownerId: string): SqliteSenderCategoryOverrideRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sender_category_overrides WHERE owner_id = ? ORDER BY updated_at DESC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToSenderOverride);
+  }
+
+  deleteSenderCategoryOverride(ownerId: string, senderEmail: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM sender_category_overrides WHERE owner_id = ? AND sender_email = ?')
+      .run(ownerId, normalizeEmail(senderEmail));
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // API keys
+  // -------------------------------------------------------------------------
+
+  insertApiKey(key: SqliteApiKeyRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO api_keys (key_id, owner_id, name, key_prefix, key_hash, scopes_json, created_at,
+           expires_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(key_id) DO UPDATE SET
+           name = excluded.name,
+           scopes_json = excluded.scopes_json,
+           expires_at = excluded.expires_at,
+           last_used_at = excluded.last_used_at,
+           revoked_at = excluded.revoked_at`,
+      )
+      .run(
+        key.keyId,
+        key.ownerId,
+        key.name,
+        key.keyPrefix,
+        key.keyHash,
+        jsonText(key.scopes, '[]'),
+        key.createdAt || nowIso(),
+        key.expiresAt ?? null,
+        key.lastUsedAt ?? null,
+        key.revokedAt ?? null,
+      );
+  }
+
+  getApiKey(keyId: string): SqliteApiKeyRecord | null {
+    const row = this.db.prepare('SELECT * FROM api_keys WHERE key_id = ?').get(keyId) as Row | undefined;
+    return row ? rowToApiKey(row) : null;
+  }
+
+  findApiKeyByHash(keyHash: string): SqliteApiKeyRecord | null {
+    const row = this.db.prepare('SELECT * FROM api_keys WHERE key_hash = ?').get(keyHash) as Row | undefined;
+    return row ? rowToApiKey(row) : null;
+  }
+
+  listApiKeys(ownerId: string): SqliteApiKeyRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM api_keys WHERE owner_id = ? ORDER BY created_at DESC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToApiKey);
+  }
+
+  revokeApiKey(keyId: string, revokedAt = nowIso()): boolean {
+    const result = this.db.prepare('UPDATE api_keys SET revoked_at = ? WHERE key_id = ?').run(revokedAt, keyId);
+    return Number(result.changes) > 0;
+  }
+
+  deleteApiKey(keyId: string): boolean {
+    const result = this.db.prepare('DELETE FROM api_keys WHERE key_id = ?').run(keyId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // domains
+  // -------------------------------------------------------------------------
+
+  upsertDomain(domain: SqliteDomainRecord): void {
+    const createdAt = domain.createdAt || nowIso();
+    const updatedAt = domain.updatedAt || createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO domains (domain_id, owner_id, domain, dkim_selector, dns_status, dns_score, dns_grade,
+           dns_report_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(domain_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           domain = excluded.domain,
+           dkim_selector = excluded.dkim_selector,
+           dns_status = excluded.dns_status,
+           dns_score = excluded.dns_score,
+           dns_grade = excluded.dns_grade,
+           dns_report_json = excluded.dns_report_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        domain.domainId,
+        domain.ownerId,
+        domain.domain.trim().toLowerCase(),
+        domain.dkimSelector,
+        domain.dnsStatus,
+        domain.dnsScore,
+        domain.dnsGrade,
+        jsonText(domain.dnsReport, '{}'),
+        createdAt,
+        updatedAt,
+      );
+  }
+
+  getDomain(domainId: string): SqliteDomainRecord | null {
+    const row = this.db.prepare('SELECT * FROM domains WHERE domain_id = ?').get(domainId) as Row | undefined;
+    return row ? rowToDomain(row) : null;
+  }
+
+  getDomainByName(ownerId: string, domain: string): SqliteDomainRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM domains WHERE owner_id = ? AND domain = ?')
+      .get(ownerId, domain.trim().toLowerCase()) as Row | undefined;
+    return row ? rowToDomain(row) : null;
+  }
+
+  listDomains(ownerId: string): SqliteDomainRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM domains WHERE owner_id = ? ORDER BY domain ASC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToDomain);
+  }
+
+  deleteDomain(domainId: string): boolean {
+    const result = this.db.prepare('DELETE FROM domains WHERE domain_id = ?').run(domainId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // webhooks + deliveries
+  // -------------------------------------------------------------------------
+
+  upsertWebhook(webhook: SqliteWebhookRecord): void {
+    const createdAt = webhook.createdAt || nowIso();
+    const updatedAt = webhook.updatedAt || createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO webhooks (webhook_id, owner_id, account_id, url, secret, events_json, enabled,
+           failure_count, created_at, updated_at, last_triggered_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(webhook_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           account_id = excluded.account_id,
+           url = excluded.url,
+           secret = excluded.secret,
+           events_json = excluded.events_json,
+           enabled = excluded.enabled,
+           failure_count = excluded.failure_count,
+           updated_at = excluded.updated_at,
+           last_triggered_at = excluded.last_triggered_at`,
+      )
+      .run(
+        webhook.webhookId,
+        webhook.ownerId,
+        webhook.accountId ?? null,
+        webhook.url,
+        webhook.secret,
+        jsonText(webhook.events, '[]'),
+        webhook.enabled ? 1 : 0,
+        webhook.failureCount,
+        createdAt,
+        updatedAt,
+        webhook.lastTriggeredAt ?? null,
+      );
+  }
+
+  getWebhook(webhookId: string): SqliteWebhookRecord | null {
+    const row = this.db.prepare('SELECT * FROM webhooks WHERE webhook_id = ?').get(webhookId) as Row | undefined;
+    return row ? rowToWebhook(row) : null;
+  }
+
+  listWebhooks(ownerId: string): SqliteWebhookRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM webhooks WHERE owner_id = ? ORDER BY created_at ASC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToWebhook);
+  }
+
+  deleteWebhook(webhookId: string): boolean {
+    const result = this.db.prepare('DELETE FROM webhooks WHERE webhook_id = ?').run(webhookId);
+    return Number(result.changes) > 0;
+  }
+
+  insertWebhookDelivery(delivery: SqliteWebhookDeliveryRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_deliveries (delivery_id, webhook_id, event, status, attempt, request_body,
+           response_status, response_body, error, created_at, delivered_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(delivery_id) DO UPDATE SET
+           status = excluded.status,
+           attempt = excluded.attempt,
+           response_status = excluded.response_status,
+           response_body = excluded.response_body,
+           error = excluded.error,
+           delivered_at = excluded.delivered_at`,
+      )
+      .run(
+        delivery.deliveryId,
+        delivery.webhookId,
+        delivery.event,
+        delivery.status,
+        delivery.attempt,
+        delivery.requestBody,
+        delivery.responseStatus ?? null,
+        delivery.responseBody ?? null,
+        delivery.error ?? null,
+        delivery.createdAt || nowIso(),
+        delivery.deliveredAt ?? null,
+      );
+  }
+
+  listWebhookDeliveries(webhookId: string, limit = 100): SqliteWebhookDeliveryRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(webhookId, clamp(limit, 1, 1_000, 100)) as Row[];
+    return rows.map(rowToWebhookDelivery);
+  }
+
+  // -------------------------------------------------------------------------
+  // suppressions
+  // -------------------------------------------------------------------------
+
+  addSuppression(input: SqliteSuppressionInput): SqliteSuppressionRecord {
+    const email = normalizeEmail(input.email);
+    const record: SqliteSuppressionRecord = {
+      ownerId: input.ownerId,
+      email,
+      reason: input.reason?.trim() || 'manual-suppression',
+      source: input.source?.trim() || 'manual',
+      createdAt: input.createdAt || nowIso(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO suppressions (owner_id, email, reason, source, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(owner_id, email) DO UPDATE SET
+           reason = excluded.reason,
+           source = excluded.source,
+           created_at = excluded.created_at`,
+      )
+      .run(record.ownerId, record.email, record.reason, record.source, record.createdAt);
+    return record;
+  }
+
+  getSuppression(ownerId: string, email: string): SqliteSuppressionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM suppressions WHERE owner_id = ? AND email = ?')
+      .get(ownerId, normalizeEmail(email)) as Row | undefined;
+    return row ? rowToSuppression(row) : null;
+  }
+
+  isSuppressed(ownerId: string, email: string): boolean {
+    return this.getSuppression(ownerId, email) !== null;
+  }
+
+  listSuppressions(ownerId: string): SqliteSuppressionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM suppressions WHERE owner_id = ? ORDER BY created_at DESC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToSuppression);
+  }
+
+  removeSuppression(ownerId: string, email: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM suppressions WHERE owner_id = ? AND email = ?')
+      .run(ownerId, normalizeEmail(email));
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // email logs
+  // -------------------------------------------------------------------------
+
+  insertEmailLog(log: SqliteEmailLogRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO email_logs (log_id, owner_id, account_id, direction, message_id, from_address,
+           to_addresses_json, subject, status, provider, error, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(log_id) DO UPDATE SET
+           status = excluded.status,
+           error = excluded.error,
+           metadata_json = excluded.metadata_json`,
+      )
+      .run(
+        log.logId,
+        log.ownerId,
+        log.accountId ?? null,
+        log.direction,
+        log.messageId ?? null,
+        log.from,
+        jsonText(log.to, '[]'),
+        log.subject,
+        log.status,
+        log.provider ?? null,
+        log.error ?? null,
+        jsonText(log.metadata, '{}'),
+        log.createdAt || nowIso(),
+      );
+  }
+
+  listEmailLogs(filters: { ownerId: string; accountId?: string; direction?: string; limit?: number }): SqliteEmailLogRecord[] {
+    const where: string[] = ['owner_id = ?'];
+    const params: SqlParam[] = [filters.ownerId];
+    if (filters.accountId) {
+      where.push('account_id = ?');
+      params.push(filters.accountId);
+    }
+    if (filters.direction) {
+      where.push('direction = ?');
+      params.push(filters.direction);
+    }
+    const limit = clamp(filters.limit, 1, 5_000, 200);
+    const rows = this.db
+      .prepare(`SELECT * FROM email_logs WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params, limit) as Row[];
+    return rows.map(rowToEmailLog);
+  }
+
+  // -------------------------------------------------------------------------
+  // unsubscribes
+  // -------------------------------------------------------------------------
+
+  addUnsubscribe(input: SqliteUnsubscribeInput): SqliteUnsubscribeRecord {
+    const email = normalizeEmail(input.email);
+    const record: SqliteUnsubscribeRecord = {
+      ownerId: input.ownerId,
+      email,
+      reason: input.reason?.trim() || 'unsubscribed',
+      source: input.source?.trim() || 'manual',
+      createdAt: input.createdAt || nowIso(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO unsubscribes (owner_id, email, reason, source, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(owner_id, email) DO UPDATE SET
+           reason = excluded.reason,
+           source = excluded.source,
+           created_at = excluded.created_at`,
+      )
+      .run(record.ownerId, record.email, record.reason, record.source, record.createdAt);
+    return record;
+  }
+
+  isUnsubscribed(ownerId: string, email: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS present FROM unsubscribes WHERE owner_id = ? AND email = ?')
+      .get(ownerId, normalizeEmail(email)) as Row | undefined;
+    return Boolean(row);
+  }
+
+  listUnsubscribes(ownerId: string): SqliteUnsubscribeRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM unsubscribes WHERE owner_id = ? ORDER BY created_at DESC')
+      .all(ownerId) as Row[];
+    return rows.map(rowToUnsubscribe);
+  }
+
+  removeUnsubscribe(ownerId: string, email: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM unsubscribes WHERE owner_id = ? AND email = ?')
+      .run(ownerId, normalizeEmail(email));
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // async CRUD helpers
+  // -------------------------------------------------------------------------
+
+  async upsertAccountAsync(account: SqliteAccountRecord): Promise<void> {
+    this.upsertAccount(account);
+  }
+
+  async getAccountAsync(accountId: string): Promise<SqliteAccountRecord | null> {
+    return this.getAccount(accountId);
+  }
+
+  async listAccountsAsync(ownerId: string): Promise<SqliteAccountRecord[]> {
+    return this.listAccounts(ownerId);
+  }
+
+  async deleteAccountAsync(accountId: string): Promise<boolean> {
+    return this.deleteAccount(accountId);
+  }
+
+  async upsertThreadAsync(thread: SqliteThreadRecord): Promise<void> {
+    this.upsertThread(thread);
+  }
+
+  async getThreadAsync(threadId: string): Promise<SqliteThreadRecord | null> {
+    return this.getThread(threadId);
+  }
+
+  async listThreadsAsync(filters: SqliteThreadQueryFilters = {}): Promise<SqliteThreadRecord[]> {
+    return this.listThreads(filters);
+  }
+
+  async updateThreadAsync(
+    threadId: string,
+    ownerId: string,
+    patch: SqliteThreadPatch,
+  ): Promise<SqliteThreadRecord | null> {
+    return this.updateThread(threadId, ownerId, patch);
+  }
+
+  async deleteThreadAsync(threadId: string): Promise<boolean> {
+    return this.deleteThread(threadId);
+  }
+
+  async upsertMessageAsync(message: SqliteMessageRecord): Promise<void> {
+    this.upsertMessage(message);
+  }
+
+  async getMessageAsync(id: string): Promise<SqliteMessageRecord | null> {
+    return this.getMessage(id);
+  }
+
+  async listMessagesByThreadAsync(threadId: string): Promise<SqliteMessageRecord[]> {
+    return this.listMessagesByThread(threadId);
+  }
+
+  async searchMessagesAsync(ownerId: string, query: string, limit = 50): Promise<SqliteMessageRecord[]> {
+    return this.searchMessages(ownerId, query, limit);
+  }
+
+  async deleteMessageAsync(id: string): Promise<boolean> {
+    return this.deleteMessage(id);
+  }
+
+  async upsertDraftAsync(draft: SqliteDraftRecord): Promise<void> {
+    this.upsertDraft(draft);
+  }
+
+  async getDraftAsync(draftId: string): Promise<SqliteDraftRecord | null> {
+    return this.getDraft(draftId);
+  }
+
+  async listDraftsAsync(ownerId: string): Promise<SqliteDraftRecord[]> {
+    return this.listDrafts(ownerId);
+  }
+
+  async deleteDraftAsync(draftId: string): Promise<boolean> {
+    return this.deleteDraft(draftId);
+  }
+
+  async upsertScheduledSendAsync(job: SqliteScheduledSendRecord): Promise<void> {
+    this.upsertScheduledSend(job);
+  }
+
+  async getScheduledSendAsync(jobId: string): Promise<SqliteScheduledSendRecord | null> {
+    return this.getScheduledSend(jobId);
+  }
+
+  async listScheduledSendsAsync(
+    filters: { ownerId?: string; status?: SqliteScheduledSendStatus; limit?: number } = {},
+  ): Promise<SqliteScheduledSendRecord[]> {
+    return this.listScheduledSends(filters);
+  }
+
+  async updateScheduledSendStatusAsync(
+    jobId: string,
+    status: SqliteScheduledSendStatus,
+    patch: { executedAt?: string | null; messageId?: string | null; error?: string | null } = {},
+  ): Promise<SqliteScheduledSendRecord | null> {
+    return this.updateScheduledSendStatus(jobId, status, patch);
+  }
+
+  async deleteScheduledSendAsync(jobId: string): Promise<boolean> {
+    return this.deleteScheduledSend(jobId);
+  }
+
+  async upsertSenderCategoryOverrideAsync(override: SqliteSenderCategoryOverrideRecord): Promise<void> {
+    this.upsertSenderCategoryOverride(override);
+  }
+
+  async getSenderCategoryOverrideAsync(
+    ownerId: string,
+    senderEmail: string,
+  ): Promise<SqliteSenderCategoryOverrideRecord | null> {
+    return this.getSenderCategoryOverride(ownerId, senderEmail);
+  }
+
+  async listSenderCategoryOverridesAsync(ownerId: string): Promise<SqliteSenderCategoryOverrideRecord[]> {
+    return this.listSenderCategoryOverrides(ownerId);
+  }
+
+  async deleteSenderCategoryOverrideAsync(ownerId: string, senderEmail: string): Promise<boolean> {
+    return this.deleteSenderCategoryOverride(ownerId, senderEmail);
+  }
+
+  async insertApiKeyAsync(key: SqliteApiKeyRecord): Promise<void> {
+    this.insertApiKey(key);
+  }
+
+  async getApiKeyAsync(keyId: string): Promise<SqliteApiKeyRecord | null> {
+    return this.getApiKey(keyId);
+  }
+
+  async findApiKeyByHashAsync(keyHash: string): Promise<SqliteApiKeyRecord | null> {
+    return this.findApiKeyByHash(keyHash);
+  }
+
+  async listApiKeysAsync(ownerId: string): Promise<SqliteApiKeyRecord[]> {
+    return this.listApiKeys(ownerId);
+  }
+
+  async revokeApiKeyAsync(keyId: string, revokedAt = nowIso()): Promise<boolean> {
+    return this.revokeApiKey(keyId, revokedAt);
+  }
+
+  async deleteApiKeyAsync(keyId: string): Promise<boolean> {
+    return this.deleteApiKey(keyId);
+  }
+
+  async upsertDomainAsync(domain: SqliteDomainRecord): Promise<void> {
+    this.upsertDomain(domain);
+  }
+
+  async getDomainAsync(domainId: string): Promise<SqliteDomainRecord | null> {
+    return this.getDomain(domainId);
+  }
+
+  async getDomainByNameAsync(ownerId: string, domain: string): Promise<SqliteDomainRecord | null> {
+    return this.getDomainByName(ownerId, domain);
+  }
+
+  async listDomainsAsync(ownerId: string): Promise<SqliteDomainRecord[]> {
+    return this.listDomains(ownerId);
+  }
+
+  async deleteDomainAsync(domainId: string): Promise<boolean> {
+    return this.deleteDomain(domainId);
+  }
+
+  async upsertWebhookAsync(webhook: SqliteWebhookRecord): Promise<void> {
+    this.upsertWebhook(webhook);
+  }
+
+  async getWebhookAsync(webhookId: string): Promise<SqliteWebhookRecord | null> {
+    return this.getWebhook(webhookId);
+  }
+
+  async listWebhooksAsync(ownerId: string): Promise<SqliteWebhookRecord[]> {
+    return this.listWebhooks(ownerId);
+  }
+
+  async deleteWebhookAsync(webhookId: string): Promise<boolean> {
+    return this.deleteWebhook(webhookId);
+  }
+
+  async insertWebhookDeliveryAsync(delivery: SqliteWebhookDeliveryRecord): Promise<void> {
+    this.insertWebhookDelivery(delivery);
+  }
+
+  async listWebhookDeliveriesAsync(webhookId: string, limit = 100): Promise<SqliteWebhookDeliveryRecord[]> {
+    return this.listWebhookDeliveries(webhookId, limit);
+  }
+
+  async addSuppressionAsync(input: SqliteSuppressionInput): Promise<SqliteSuppressionRecord> {
+    return this.addSuppression(input);
+  }
+
+  async getSuppressionAsync(ownerId: string, email: string): Promise<SqliteSuppressionRecord | null> {
+    return this.getSuppression(ownerId, email);
+  }
+
+  async isSuppressedAsync(ownerId: string, email: string): Promise<boolean> {
+    return this.isSuppressed(ownerId, email);
+  }
+
+  async listSuppressionsAsync(ownerId: string): Promise<SqliteSuppressionRecord[]> {
+    return this.listSuppressions(ownerId);
+  }
+
+  async removeSuppressionAsync(ownerId: string, email: string): Promise<boolean> {
+    return this.removeSuppression(ownerId, email);
+  }
+
+  async insertEmailLogAsync(log: SqliteEmailLogRecord): Promise<void> {
+    this.insertEmailLog(log);
+  }
+
+  async listEmailLogsAsync(filters: {
+    ownerId: string;
+    accountId?: string;
+    direction?: string;
+    limit?: number;
+  }): Promise<SqliteEmailLogRecord[]> {
+    return this.listEmailLogs(filters);
+  }
+
+  async addUnsubscribeAsync(input: SqliteUnsubscribeInput): Promise<SqliteUnsubscribeRecord> {
+    return this.addUnsubscribe(input);
+  }
+
+  async isUnsubscribedAsync(ownerId: string, email: string): Promise<boolean> {
+    return this.isUnsubscribed(ownerId, email);
+  }
+
+  async listUnsubscribesAsync(ownerId: string): Promise<SqliteUnsubscribeRecord[]> {
+    return this.listUnsubscribes(ownerId);
+  }
+
+  async removeUnsubscribeAsync(ownerId: string, email: string): Promise<boolean> {
+    return this.removeUnsubscribe(ownerId, email);
+  }
+}
+
+function definedPatch(patch: SqliteThreadPatch): Partial<SqliteThreadRecord> {
+  const result: Partial<SqliteThreadRecord> = {};
+  if (patch.folder !== undefined) result.folder = patch.folder;
+  if (patch.previousFolder !== undefined) result.previousFolder = patch.previousFolder;
+  if (patch.category !== undefined) result.category = patch.category;
+  if (patch.focus !== undefined) result.focus = patch.focus;
+  if (patch.unread !== undefined) result.unread = patch.unread;
+  if (patch.flagged !== undefined) result.flagged = patch.flagged;
+  if (patch.snoozedUntil !== undefined) result.snoozedUntil = patch.snoozedUntil;
+  if (patch.highestPhishingRisk !== undefined) result.highestPhishingRisk = patch.highestPhishingRisk;
+  if (patch.phishingVerdict !== undefined) result.phishingVerdict = patch.phishingVerdict;
+  if (patch.snippet !== undefined) result.snippet = patch.snippet;
+  if (patch.messageCount !== undefined) result.messageCount = patch.messageCount;
+  if (patch.lastMessageAt !== undefined) result.lastMessageAt = patch.lastMessageAt;
+  if (patch.updatedAt !== undefined) result.updatedAt = patch.updatedAt;
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// row mappers
+// ---------------------------------------------------------------------------
+
+function rowToAccount(row: Row): SqliteAccountRecord {
+  return {
+    accountId: toText(row.account_id),
+    ownerId: toText(row.owner_id),
+    provider: toText(row.provider),
+    email: toText(row.email),
+    displayName: toText(row.display_name),
+    encryptedCredentials: parseJson<unknown>(row.encrypted_credentials_json, {}),
+    aliases: parseJson<unknown>(row.aliases_json, []),
+    status: toText(row.status),
+    syncCursor: parseJson<unknown>(row.sync_cursor_json, {}),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+  };
+}
+
+function rowToThread(row: Row): SqliteThreadRecord {
+  return {
+    threadId: toText(row.thread_id),
+    ownerId: toText(row.owner_id),
+    accountIds: parseJson<string[]>(row.account_ids_json, []),
+    subject: toText(row.subject),
+    snippet: toText(row.snippet),
+    participants: parseJson<string[]>(row.participants_json, []),
+    primarySender: toText(row.primary_sender),
+    folder: toText(row.folder),
+    previousFolder: toOptionalText(row.previous_folder),
+    category: toText(row.category),
+    focus: toText(row.focus),
+    unread: toBoolean(row.unread),
+    flagged: toBoolean(row.flagged),
+    snoozedUntil: toOptionalText(row.snoozed_until),
+    highestPhishingRisk: toNumber(row.highest_phishing_risk),
+    phishingVerdict: toText(row.phishing_verdict),
+    messageCount: toNumber(row.message_count),
+    lastMessageAt: toText(row.last_message_at),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+  };
+}
+
+function rowToMessage(row: Row): SqliteMessageRecord {
+  return {
+    id: toText(row.id),
+    threadId: toText(row.thread_id),
+    ownerId: toText(row.owner_id),
+    accountId: toText(row.account_id),
+    messageId: toText(row.rfc_message_id),
+    inReplyTo: toOptionalText(row.in_reply_to),
+    references: parseJson<string[]>(row.references_json, []),
+    from: toText(row.from_address),
+    fromName: toOptionalText(row.from_name),
+    to: parseJson<string[]>(row.to_addresses_json, []),
+    cc: parseJson<string[]>(row.cc_addresses_json, []),
+    replyTo: parseJson<string[]>(row.reply_to_json, []),
+    subject: toText(row.subject),
+    body: toText(row.body_text),
+    htmlBody: toOptionalText(row.body_html),
+    attachments: parseJson<unknown>(row.attachments_json, []),
+    phishingSignals: parseJson<unknown>(row.phishing_signals_json, []),
+    folder: toText(row.folder),
+    category: toText(row.category),
+    focus: toText(row.focus),
+    unread: toBoolean(row.unread),
+    sentAt: toText(row.sent_at),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+  };
+}
+
+function rowToDraft(row: Row): SqliteDraftRecord {
+  return {
+    draftId: toText(row.draft_id),
+    ownerId: toText(row.owner_id),
+    accountId: toText(row.account_id),
+    from: toText(row.from_address),
+    to: parseJson<string[]>(row.to_addresses_json, []),
+    cc: parseJson<string[]>(row.cc_addresses_json, []),
+    bcc: parseJson<string[]>(row.bcc_addresses_json, []),
+    subject: toText(row.subject),
+    body: toText(row.body_text),
+    htmlBody: toOptionalText(row.body_html),
+    inReplyTo: toOptionalText(row.in_reply_to),
+    references: parseJson<string[]>(row.references_json, []),
+    threadId: toOptionalText(row.thread_id),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+  };
+}
+
+function rowToScheduledSend(row: Row): SqliteScheduledSendRecord {
+  const status = toText(row.status);
+  return {
+    jobId: toText(row.job_id),
+    ownerId: toText(row.owner_id),
+    accountId: toText(row.account_id),
+    from: toText(row.from_address),
+    to: parseJson<string[]>(row.to_addresses_json, []),
+    cc: parseJson<string[]>(row.cc_addresses_json, []),
+    bcc: parseJson<string[]>(row.bcc_addresses_json, []),
+    subject: toText(row.subject),
+    body: toText(row.body_text),
+    htmlBody: toOptionalText(row.body_html),
+    inReplyTo: toOptionalText(row.in_reply_to),
+    references: parseJson<string[]>(row.references_json, []),
+    draftId: toOptionalText(row.draft_id),
+    approvalGrantId: toOptionalText(row.approval_grant_id),
+    scheduledAt: toText(row.scheduled_at),
+    status: (['SCHEDULED', 'SENT', 'CANCELLED', 'FAILED'] as const).includes(
+      status as SqliteScheduledSendStatus,
+    )
+      ? (status as SqliteScheduledSendStatus)
+      : 'SCHEDULED',
+    createdAt: toText(row.created_at),
+    executedAt: toOptionalText(row.executed_at),
+    messageId: toOptionalText(row.message_id),
+    error: toOptionalText(row.error),
+  };
+}
+
+function rowToSenderOverride(row: Row): SqliteSenderCategoryOverrideRecord {
+  return {
+    ownerId: toText(row.owner_id),
+    senderEmail: toText(row.sender_email),
+    category: toText(row.category),
+    source: toText(row.source),
+    updatedAt: toText(row.updated_at),
+  };
+}
+
+function rowToApiKey(row: Row): SqliteApiKeyRecord {
+  return {
+    keyId: toText(row.key_id),
+    ownerId: toText(row.owner_id),
+    name: toText(row.name),
+    keyPrefix: toText(row.key_prefix),
+    keyHash: toText(row.key_hash),
+    scopes: parseJson<string[]>(row.scopes_json, []),
+    createdAt: toText(row.created_at),
+    expiresAt: toOptionalText(row.expires_at),
+    lastUsedAt: toOptionalText(row.last_used_at),
+    revokedAt: toOptionalText(row.revoked_at),
+  };
+}
+
+function rowToDomain(row: Row): SqliteDomainRecord {
+  return {
+    domainId: toText(row.domain_id),
+    ownerId: toText(row.owner_id),
+    domain: toText(row.domain),
+    dkimSelector: toText(row.dkim_selector),
+    dnsStatus: toText(row.dns_status),
+    dnsScore: toNumber(row.dns_score),
+    dnsGrade: toText(row.dns_grade),
+    dnsReport: parseJson<unknown>(row.dns_report_json, {}),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+  };
+}
+
+function rowToWebhook(row: Row): SqliteWebhookRecord {
+  return {
+    webhookId: toText(row.webhook_id),
+    ownerId: toText(row.owner_id),
+    accountId: toOptionalText(row.account_id),
+    url: toText(row.url),
+    secret: toText(row.secret),
+    events: parseJson<string[]>(row.events_json, []),
+    enabled: toBoolean(row.enabled),
+    failureCount: toNumber(row.failure_count),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+    lastTriggeredAt: toOptionalText(row.last_triggered_at),
+  };
+}
+
+function rowToWebhookDelivery(row: Row): SqliteWebhookDeliveryRecord {
+  return {
+    deliveryId: toText(row.delivery_id),
+    webhookId: toText(row.webhook_id),
+    event: toText(row.event),
+    status: toText(row.status),
+    attempt: toNumber(row.attempt, 1),
+    requestBody: toText(row.request_body),
+    responseStatus: row.response_status === null || row.response_status === undefined ? null : toNumber(row.response_status),
+    responseBody: toOptionalText(row.response_body),
+    error: toOptionalText(row.error),
+    createdAt: toText(row.created_at),
+    deliveredAt: toOptionalText(row.delivered_at),
+  };
+}
+
+function rowToSuppression(row: Row): SqliteSuppressionRecord {
+  return {
+    ownerId: toText(row.owner_id),
+    email: toText(row.email),
+    reason: toText(row.reason),
+    source: toText(row.source),
+    createdAt: toText(row.created_at),
+  };
+}
+
+function rowToEmailLog(row: Row): SqliteEmailLogRecord {
+  return {
+    logId: toText(row.log_id),
+    ownerId: toText(row.owner_id),
+    accountId: toOptionalText(row.account_id),
+    direction: toText(row.direction),
+    messageId: toOptionalText(row.message_id),
+    from: toText(row.from_address),
+    to: parseJson<string[]>(row.to_addresses_json, []),
+    subject: toText(row.subject),
+    status: toText(row.status),
+    provider: toOptionalText(row.provider),
+    error: toOptionalText(row.error),
+    metadata: parseJson<unknown>(row.metadata_json, {}),
+    createdAt: toText(row.created_at),
+  };
+}
+
+function rowToUnsubscribe(row: Row): SqliteUnsubscribeRecord {
+  return {
+    ownerId: toText(row.owner_id),
+    email: toText(row.email),
+    reason: toText(row.reason),
+    source: toText(row.source),
+    createdAt: toText(row.created_at),
+  };
+}
+
+// `stringArray` is retained for callers constructing typed JSON columns.
+export function coerceStringArray(value: unknown): string[] {
+  return stringArray(value);
+}

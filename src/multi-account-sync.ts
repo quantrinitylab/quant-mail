@@ -1,5 +1,14 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
-import { parseEmailAddress } from './mox-adapter.js';
+import { createConnection, type Socket } from 'node:net';
+import { connect as tlsConnect, type TLSSocket } from 'node:tls';
+import { hostname } from 'node:os';
+import {
+  MoxWebApiClient,
+  parseEmailAddress,
+  parseEmailAddressList,
+  parseRawEmail,
+  type ParsedRawEmail,
+} from './mox-adapter.js';
 
 export class MultiAccountSyncError extends Error {
   readonly code: string;
@@ -64,6 +73,8 @@ export interface AccountCredentials {
   /** OAuth client identifier / secret if delegated */
   clientId?: string;
   clientSecret?: string;
+  /** Microsoft Entra tenant id (defaults to `common`) */
+  tenantId?: string;
   /** IMAP / SMTP or Mox WebAPI credentials */
   imapHost?: string;
   imapPort?: number;
@@ -355,10 +366,1050 @@ function validateProviderCredentials(provider: MailProviderType, credentials: Ac
   }
 }
 
+export type AccountStatus = 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED';
+
+// ---------------------------------------------------------------------------
+// Live transport: shared contracts
+// ---------------------------------------------------------------------------
+
+export interface SyncAttachment {
+  id: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  contentBase64?: string;
+}
+
+/** A single message materialized from a live provider transport. */
+export interface SyncMessageEnvelope {
+  provider: MailProviderType;
+  /** Provider-native identifier (Gmail id, Graph id, IMAP UID as string) */
+  providerMessageId: string;
+  messageId: string;
+  raw: string;
+  parsed: ParsedRawEmail;
+  folder: string;
+  uid?: number;
+  flags: string[];
+}
+
+export interface LiveSyncOptions {
+  /** Injectable fetch implementation (native `fetch` by default) */
+  fetchImpl?: typeof fetch;
+  /** Per-request / per-command timeout in milliseconds */
+  timeoutMs?: number;
+  /** Maximum messages to materialize in this sync pass (1..500, default 50) */
+  maxMessages?: number;
+  /** Gmail label id, Graph folder id, or IMAP mailbox name */
+  mailbox?: string;
+  /** Abort signal composed with the configured timeout */
+  signal?: AbortSignal;
+  /** Invoked for each message before the cursor advances */
+  onMessage?: (message: SyncMessageEnvelope) => void | Promise<void>;
+  /** IMAP client factory override (tests / custom transports) */
+  imapClientFactory?: ImapClientFactory;
+  /** Force a full mailbox resync even when a cursor exists */
+  forceFullResync?: boolean;
+}
+
+export interface LiveSyncResult {
+  accountId: string;
+  provider: MailProviderType;
+  messages: SyncMessageEnvelope[];
+  syncedCount: number;
+  cursor: SyncCursorPatch;
+  requiresFullResync: boolean;
+  warnings: string[];
+  startedAt: string;
+  finishedAt: string;
+}
+
+export interface SendAccountMailAttachment {
+  filename: string;
+  contentType?: string;
+  contentBase64: string;
+}
+
+export interface SendAccountMailRequest {
+  from: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body?: string;
+  htmlBody?: string;
+  messageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+  headers?: Record<string, string>;
+  attachments?: SendAccountMailAttachment[];
+}
+
+export interface SendAccountMailResult {
+  provider: MailProviderType;
+  messageId: string;
+  accepted: string[];
+  rejected: Array<{ recipient: string; code: string; message: string }>;
+  submitId?: string;
+}
+
+/** Minimal IMAP client surface so transports are injectable without sockets. */
+export interface ImapClientLike {
+  connect(): Promise<void>;
+  login(): Promise<void>;
+  selectMailbox(mailbox: string): Promise<{ exists: number; uidValidity: number }>;
+  searchUids(minUid: number): Promise<number[]>;
+  fetchMessages(uids: number[]): Promise<ImapFetchResult[]>;
+  logout(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface ImapClientFactoryOptions {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  tls: boolean;
+  servername?: string;
+  rejectUnauthorized?: boolean;
+  timeoutMs: number;
+}
+
+export type ImapClientFactory = (options: ImapClientFactoryOptions) => ImapClientLike;
+
+export interface SmtpClientFactoryOptions {
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  tls: boolean;
+  servername?: string;
+  rejectUnauthorized?: boolean;
+  timeoutMs: number;
+}
+
+export type SmtpClientFactory = (options: SmtpClientFactoryOptions) => SmtpClientLike;
+
+export interface SmtpClientLike {
+  send(request: SmtpOutboundMessage): Promise<SmtpSendResult>;
+}
+
+export interface MoxInboxPort {
+  listInbox(params: {
+    cursor?: number;
+    maxMessages: number;
+  }): Promise<{ messages: Array<{ raw: string; folder?: string }>; nextCursor?: number }>;
+}
+
 export interface MultiAccountSyncEngineOptions {
   vault?: CredentialVault;
   masterKey?: Buffer | string;
+  /** Default fetch implementation for every live transport call */
+  fetchImpl?: typeof fetch;
+  /** Injectable clock for deterministic cursors */
+  now?: () => Date;
+  /** IMAP client factory override */
+  imapClientFactory?: ImapClientFactory;
+  /** SMTP client factory override */
+  smtpClientFactory?: SmtpClientFactory;
+  /** Optional Mox inbox reader (falls back to the internal ingest cursor) */
+  moxInbox?: MoxInboxPort;
 }
+
+// ---------------------------------------------------------------------------
+// Low-level protocol helpers
+// ---------------------------------------------------------------------------
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, code: string, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new MultiAccountSyncError(code, message, 504));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  }) as Promise<T>;
+}
+
+function deadlineFor(timeoutMs: number): number {
+  return Date.now() + Math.max(1, timeoutMs);
+}
+
+/** Incrementally buffered line/byte reader shared by the IMAP and SMTP clients. */
+class SocketLineBuffer {
+  private buffer = Buffer.alloc(0);
+  private failure: Error | null = null;
+  private ended = false;
+  private wake: (() => void) | null = null;
+
+  attach(socket: Socket): void {
+    socket.on('data', (chunk: Buffer) => {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+      this.notify();
+    });
+    socket.on('error', (err: Error) => {
+      this.failure = err;
+      this.notify();
+    });
+    socket.on('close', () => {
+      this.ended = true;
+      this.notify();
+    });
+  }
+
+  resetFailure(): void {
+    this.failure = null;
+  }
+
+  private notify(): void {
+    const wake = this.wake;
+    this.wake = null;
+    wake?.();
+  }
+
+  private async wait(deadline: number, code: string, description: string): Promise<void> {
+    if (this.failure) {
+      throw new MultiAccountSyncError(code, `${description}: ${this.failure.message}`, 502);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new MultiAccountSyncError(code, `${description}: deadline exceeded`, 504);
+    }
+    if (this.ended) {
+      throw new MultiAccountSyncError(code, `${description}: connection closed`, 502);
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.wake = null;
+        reject(new MultiAccountSyncError(code, `${description}: deadline exceeded`, 504));
+      }, remaining);
+      this.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  async readLine(deadline: number, code: string, description: string): Promise<string> {
+    for (;;) {
+      const idx = this.buffer.indexOf('\r\n');
+      if (idx !== -1) {
+        const line = this.buffer.subarray(0, idx).toString('latin1');
+        this.buffer = this.buffer.subarray(idx + 2);
+        return line;
+      }
+      await this.wait(deadline, code, description);
+    }
+  }
+
+  async readBytes(count: number, deadline: number, code: string, description: string): Promise<Buffer> {
+    while (this.buffer.length < count) {
+      await this.wait(deadline, code, description);
+    }
+    const bytes = this.buffer.subarray(0, count);
+    this.buffer = this.buffer.subarray(count);
+    return Buffer.from(bytes);
+  }
+
+  async discard(count: number, deadline: number, code: string, description: string): Promise<void> {
+    if (count <= 0) return;
+    await this.readBytes(count, deadline, code, description);
+  }
+}
+
+function escapeImapQuoted(value: string): string {
+  return value.replace(/[\r\n]+/g, '').replace(/([\\"])/g, '\\$1');
+}
+
+function stripCrLf(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function encodeMimeHeader(value: string): string {
+  const clean = stripCrLf(value);
+  if (/^[\x20-\x7e]*$/.test(clean)) {
+    return clean;
+  }
+  return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
+}
+
+function formatMailboxHeader(raw: string): string {
+  const parsed = parseEmailAddress(raw);
+  if (!parsed) {
+    return stripCrLf(raw);
+  }
+  const name = parsed.name ? stripCrLf(parsed.name).replace(/"/g, "'") : '';
+  return name ? `"${name}" <${parsed.address}>` : parsed.address;
+}
+
+function formatAddressHeader(values: string[]): string {
+  return values.map(formatMailboxHeader).join(', ');
+}
+
+function wrapBase64(value: string): string {
+  return (value.match(/.{1,76}/g) ?? []).join('\r\n');
+}
+
+export interface BuildMimeMessageInput {
+  from: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  text?: string;
+  html?: string;
+  messageId: string;
+  inReplyTo?: string;
+  references?: string[];
+  headers?: Record<string, string>;
+  attachments?: SendAccountMailAttachment[];
+}
+
+/**
+ * Builds an RFC 5322 / MIME 1.0 message with optional multipart/alternative body
+ * and multipart/mixed base64 attachments. Zero dependencies.
+ */
+export function buildMimeMessage(input: BuildMimeMessageInput): string {
+  const lines: string[] = [
+    `From: ${formatMailboxHeader(input.from)}`,
+    `To: ${formatAddressHeader(input.to)}`,
+  ];
+  if (input.cc && input.cc.length > 0) lines.push(`Cc: ${formatAddressHeader(input.cc)}`);
+  if (input.bcc && input.bcc.length > 0) lines.push(`Bcc: ${formatAddressHeader(input.bcc)}`);
+  lines.push(`Date: ${new Date().toUTCString()}`);
+  lines.push(`Subject: ${encodeMimeHeader(input.subject)}`);
+  lines.push(`Message-ID: ${stripCrLf(input.messageId)}`);
+  if (input.inReplyTo) lines.push(`In-Reply-To: ${stripCrLf(input.inReplyTo)}`);
+  if (input.references && input.references.length > 0) {
+    lines.push(`References: ${input.references.map(stripCrLf).join(' ')}`);
+  }
+  for (const [key, value] of Object.entries(input.headers ?? {})) {
+    const safeKey = key.replace(/[^A-Za-z0-9-]/g, '');
+    if (!safeKey) continue;
+    lines.push(`${safeKey}: ${stripCrLf(value)}`);
+  }
+  lines.push('MIME-Version: 1.0');
+
+  const text = input.text ?? '';
+  const html = input.html;
+  const attachments = input.attachments ?? [];
+
+  const alternative = (): { headers: string[]; body: string } => {
+    if (html) {
+      const boundary = `quant-alt-${randomUUID()}`;
+      const body = [
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64(Buffer.from(text, 'utf8').toString('base64')),
+        `--${boundary}`,
+        'Content-Type: text/html; charset="utf-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64(Buffer.from(html, 'utf8').toString('base64')),
+        `--${boundary}--`,
+        '',
+      ].join('\r\n');
+      return {
+        headers: ['Content-Type: multipart/alternative; boundary="' + boundary + '"'],
+        body,
+      };
+    }
+    return {
+      headers: [
+        'Content-Type: text/plain; charset="utf-8"',
+        'Content-Transfer-Encoding: base64',
+      ],
+      body: wrapBase64(Buffer.from(text, 'utf8').toString('base64')),
+    };
+  };
+
+  if (attachments.length === 0) {
+    const alt = alternative();
+    lines.push(...alt.headers, '', alt.body);
+    return lines.join('\r\n');
+  }
+
+  const mixedBoundary = `quant-mixed-${randomUUID()}`;
+  const alt = alternative();
+  const parts: string[] = [
+    `--${mixedBoundary}`,
+    ...alt.headers,
+    '',
+    alt.body,
+  ];
+
+  for (const attachment of attachments) {
+    const contentType = stripCrLf(attachment.contentType || 'application/octet-stream');
+    const filename = stripCrLf(attachment.filename || 'attachment.bin');
+    parts.push(
+      `--${mixedBoundary}`,
+      `Content-Type: ${contentType}; name="${filename.replace(/"/g, "'")}"`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: attachment; filename="${filename.replace(/"/g, "'")}"`,
+      '',
+      wrapBase64(attachment.contentBase64.replace(/\s+/g, '')),
+    );
+  }
+  parts.push(`--${mixedBoundary}--`, '');
+
+  lines.push(`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`, '', ...parts);
+  return lines.join('\r\n');
+}
+
+// ---------------------------------------------------------------------------
+// IMAP4rev1 TLS / STARTTLS client (zero dependencies)
+// ---------------------------------------------------------------------------
+
+export interface ImapTlsClientOptions {
+  host: string;
+  port?: number;
+  username: string;
+  password: string;
+  /** `true` = implicit TLS (993), `false` = cleartext; omitted = STARTTLS on 143 */
+  tls?: boolean;
+  implicitTls?: boolean;
+  starttls?: boolean;
+  servername?: string;
+  rejectUnauthorized?: boolean;
+  timeoutMs?: number;
+}
+
+export interface ImapFetchResult {
+  uid: number;
+  flags: string[];
+  raw: string;
+}
+
+interface ImapFrame {
+  text: string;
+  literal?: Buffer;
+}
+
+interface ImapCommandResult {
+  ok: boolean;
+  status: string;
+  frames: ImapFrame[];
+}
+
+/**
+ * Lightweight IMAP4rev1 client supporting implicit TLS and STARTTLS upgrade,
+ * `LOGIN`, `SELECT`, `UID SEARCH`, `UID FETCH ... BODY.PEEK[]`, and `LOGOUT`
+ * with a hard per-command deadline.
+ */
+export class ImapTlsClient implements ImapClientLike {
+  private readonly host: string;
+  private readonly port: number;
+  private readonly username: string;
+  private readonly password: string;
+  private readonly implicitTls: boolean;
+  private readonly useStarttls: boolean;
+  private readonly servername: string;
+  private readonly rejectUnauthorized: boolean;
+  private readonly timeoutMs: number;
+  private readonly reader = new SocketLineBuffer();
+  private socket: Socket | TLSSocket | null = null;
+  private tagCounter = 0;
+
+  constructor(options: ImapTlsClientOptions) {
+    if (!options.host?.trim()) {
+      throw new MultiAccountSyncError('INVALID_IMAP_CONFIG', 'IMAP host is required', 400);
+    }
+    if (!options.username?.trim() || !options.password) {
+      throw new MultiAccountSyncError('INVALID_IMAP_CONFIG', 'IMAP username and password are required', 400);
+    }
+    const port = options.port ?? (options.tls === true ? 993 : 143);
+    this.host = options.host.trim();
+    this.port = port;
+    this.username = options.username;
+    this.password = options.password;
+    this.implicitTls = (options.implicitTls ?? (options.tls === true && port !== 143)) || port === 993;
+    this.useStarttls =
+      options.starttls ?? (!this.implicitTls && options.tls !== false && (port === 143 || options.tls === true));
+    this.servername = options.servername ?? this.host;
+    this.rejectUnauthorized = options.rejectUnauthorized ?? true;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  async connect(): Promise<void> {
+    const implicit = this.implicitTls;
+    const socket = implicit
+      ? tlsConnect({
+          host: this.host,
+          port: this.port,
+          servername: this.servername,
+          rejectUnauthorized: this.rejectUnauthorized,
+        })
+      : createConnection({ host: this.host, port: this.port });
+
+    socket.setNoDelay(true);
+    this.socket = socket;
+    this.reader.attach(socket);
+
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        const event = implicit ? 'secureConnect' : 'connect';
+        socket.once(event as 'connect', () => resolve());
+        socket.once('error', reject);
+      }),
+      this.timeoutMs,
+      'IMAP_CONNECT_FAILED',
+      `Unable to connect to IMAP server ${this.host}:${this.port}`,
+    );
+
+    const greeting = await this.readFrame();
+    if (!/^\* (?:OK|PREAUTH)\b/i.test(greeting.text)) {
+      throw new MultiAccountSyncError(
+        'IMAP_GREETING_REJECTED',
+        `IMAP server rejected the connection: ${greeting.text}`,
+        502,
+      );
+    }
+
+    if (this.useStarttls) {
+      await this.commandOk('CAPABILITY');
+      await this.commandOk('STARTTLS');
+      const upgraded = tlsConnect({
+        socket: socket as TLSSocket,
+        servername: this.servername,
+        rejectUnauthorized: this.rejectUnauthorized,
+      });
+      upgraded.setNoDelay(true);
+      this.socket = upgraded;
+      this.reader.resetFailure();
+      this.reader.attach(upgraded);
+      await withTimeout(
+        new Promise<void>((resolve, reject) => {
+          upgraded.once('secureConnect', () => resolve());
+          upgraded.once('error', reject);
+        }),
+        this.timeoutMs,
+        'IMAP_STARTTLS_FAILED',
+        'IMAP STARTTLS upgrade failed',
+      );
+    }
+  }
+
+  async login(): Promise<void> {
+    if (!this.socket) {
+      throw new MultiAccountSyncError('IMAP_NOT_CONNECTED', 'IMAP client is not connected', 409);
+    }
+    const user = escapeImapQuoted(this.username);
+    const pass = escapeImapQuoted(this.password);
+    await this.commandOk(`LOGIN "${user}" "${pass}"`);
+  }
+
+  async selectMailbox(mailbox: string): Promise<{ exists: number; uidValidity: number }> {
+    const safeMailbox = escapeImapQuoted(mailbox || 'INBOX');
+    const result = await this.commandOk(`SELECT "${safeMailbox}"`);
+    let exists = 0;
+    let uidValidity = 0;
+    for (const frame of result.frames) {
+      const existsMatch = /^\* (\d+) EXISTS\b/i.exec(frame.text);
+      if (existsMatch?.[1]) {
+        exists = Number.parseInt(existsMatch[1], 10);
+      }
+      const uidMatch = /\[UIDVALIDITY (\d+)\]/i.exec(frame.text);
+      if (uidMatch?.[1]) {
+        uidValidity = Number.parseInt(uidMatch[1], 10);
+      }
+    }
+    return { exists, uidValidity };
+  }
+
+  async searchUids(minUid: number): Promise<number[]> {
+    const range = minUid > 1 ? `${minUid}:*` : '1:*';
+    const result = await this.commandOk(`UID SEARCH UID ${range}`);
+    const uids = new Set<number>();
+    for (const frame of result.frames) {
+      const match = /^\* SEARCH\b(.*)$/i.exec(frame.text);
+      if (!match) continue;
+      for (const token of (match[1] ?? '').trim().split(/\s+/)) {
+        if (!/^\d+$/.test(token)) continue;
+        const uid = Number.parseInt(token, 10);
+        if (uid >= minUid) uids.add(uid);
+      }
+    }
+    return [...uids].sort((a, b) => a - b);
+  }
+
+  async fetchMessages(uids: number[]): Promise<ImapFetchResult[]> {
+    const results: ImapFetchResult[] = [];
+    for (const uid of uids) {
+      const result = await this.commandOk(`UID FETCH ${uid} (UID FLAGS BODY.PEEK[])`);
+      for (const frame of result.frames) {
+        if (!/^\* \d+ FETCH\b/i.test(frame.text)) continue;
+        const uidMatch = /\bUID (\d+)/i.exec(frame.text);
+        const flagsMatch = /\bFLAGS \(([^)]*)\)/i.exec(frame.text);
+        const resolvedUid = uidMatch?.[1] ? Number.parseInt(uidMatch[1], 10) : uid;
+        results.push({
+          uid: resolvedUid,
+          flags: (flagsMatch?.[1] ?? '')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean),
+          raw: frame.literal ? frame.literal.toString('utf8') : '',
+        });
+      }
+    }
+    return results;
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.commandOk('LOGOUT');
+    } catch {
+      // A dropped socket after LOGOUT is the normal case; never surface it.
+    }
+    await this.close();
+  }
+
+  async close(): Promise<void> {
+    const socket = this.socket;
+    this.socket = null;
+    if (socket && !socket.destroyed) {
+      socket.destroy();
+    }
+    await Promise.resolve();
+  }
+
+  private async commandOk(command: string): Promise<ImapCommandResult> {
+    const result = await this.command(command);
+    if (!result.ok) {
+      throw new MultiAccountSyncError(
+        'IMAP_COMMAND_FAILED',
+        `IMAP ${command.split(' ')[0]} failed: ${result.status}`,
+        502,
+      );
+    }
+    return result;
+  }
+
+  private async command(command: string): Promise<ImapCommandResult> {
+    const socket = this.socket;
+    if (!socket || socket.destroyed) {
+      throw new MultiAccountSyncError('IMAP_NOT_CONNECTED', 'IMAP client is not connected', 409);
+    }
+    const tag = `Q${++this.tagCounter}`;
+    const deadline = deadlineFor(this.timeoutMs);
+    socket.write(`${tag} ${command}\r\n`);
+
+    const frames: ImapFrame[] = [];
+    for (;;) {
+      const frame = await this.readFrame(deadline);
+      frames.push(frame);
+      if (frame.text.startsWith(`${tag} `)) {
+        const status = frame.text.slice(tag.length + 1).trim();
+        return { ok: /^OK\b/i.test(status), status, frames };
+      }
+      if (/^\* BYE\b/i.test(frame.text)) {
+        return { ok: false, status: frame.text, frames };
+      }
+    }
+  }
+
+  private async readFrame(deadline = deadlineFor(this.timeoutMs)): Promise<ImapFrame> {
+    const line = await this.reader.readLine(deadline, 'IMAP_TIMEOUT', 'Reading IMAP response');
+    const literalMatch = /\{(\d+)\}$/.exec(line);
+    if (!literalMatch?.[1]) {
+      return { text: line };
+    }
+    const size = Number.parseInt(literalMatch[1], 10);
+    const literal = await this.reader.readBytes(size, deadline, 'IMAP_TIMEOUT', 'Reading IMAP literal');
+    // RFC 3501 terminates every literal with CRLF before the next response line.
+    await this.reader.discard(2, deadline, 'IMAP_TIMEOUT', 'Reading IMAP literal terminator');
+    return { text: line, literal };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SMTP TLS / STARTTLS client (zero dependencies)
+// ---------------------------------------------------------------------------
+
+export interface SmtpOutboundMessage {
+  from: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  text?: string;
+  html?: string;
+  messageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+  headers?: Record<string, string>;
+  attachments?: SendAccountMailAttachment[];
+}
+
+export interface SmtpSendResult {
+  messageId: string;
+  accepted: string[];
+  rejected: Array<{ recipient: string; code: string; message: string }>;
+  provider: 'smtp';
+}
+
+export interface SmtpTlsClientOptions {
+  host: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  tls?: boolean;
+  implicitTls?: boolean;
+  servername?: string;
+  rejectUnauthorized?: boolean;
+  timeoutMs?: number;
+  heloName?: string;
+}
+
+/**
+ * Lightweight SMTP relay supporting `EHLO`, `AUTH PLAIN` / `AUTH LOGIN`,
+ * `MAIL FROM`, `RCPT TO`, `DATA`, and `QUIT` over implicit TLS or STARTTLS.
+ */
+export class SmtpTlsClient implements SmtpClientLike {
+  private readonly host: string;
+  private readonly port: number;
+  private readonly username?: string;
+  private readonly password?: string;
+  private readonly implicitTls: boolean;
+  private readonly useStarttls: boolean;
+  private readonly servername: string;
+  private readonly rejectUnauthorized: boolean;
+  private readonly timeoutMs: number;
+  private readonly heloName: string;
+  private readonly reader = new SocketLineBuffer();
+  private socket: Socket | TLSSocket | null = null;
+
+  constructor(options: SmtpTlsClientOptions) {
+    if (!options.host?.trim()) {
+      throw new MultiAccountSyncError('INVALID_SMTP_CONFIG', 'SMTP host is required', 400);
+    }
+    const port = options.port ?? (options.tls === false ? 25 : 587);
+    this.host = options.host.trim();
+    this.port = port;
+    this.username = options.username;
+    this.password = options.password;
+    this.implicitTls = options.implicitTls ?? port === 465;
+    this.useStarttls = !this.implicitTls && options.tls !== false;
+    this.servername = options.servername ?? this.host;
+    this.rejectUnauthorized = options.rejectUnauthorized ?? true;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.heloName = options.heloName ?? hostname() ?? 'quantmail.local';
+  }
+
+  async send(request: SmtpOutboundMessage): Promise<SmtpSendResult> {
+    if (!Array.isArray(request.to) || request.to.length === 0) {
+      throw new MultiAccountSyncError('INVALID_RECIPIENTS', 'At least one SMTP recipient is required', 400);
+    }
+    const messageId = request.messageId ?? `<${randomUUID()}@${this.localDomain(request.from)}>`;
+    try {
+      await this.open();
+      await this.expect(220, 'SMTP greeting');
+
+      let ehlo = await this.ehlo();
+      if (this.useStarttls) {
+        await this.expectCode(220, await this.request('STARTTLS'), 'STARTTLS');
+        await this.upgrade();
+        ehlo = await this.ehlo();
+      }
+
+      if (this.username && this.password) {
+        await this.authenticate(ehlo);
+      }
+
+      const fromAddress = parseEmailAddress(request.from)?.address ?? request.from;
+      await this.expectCode(250, await this.request(`MAIL FROM:<${stripCrLf(fromAddress)}>`), 'MAIL FROM');
+
+      const recipients = [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])]
+        .map((value) => parseEmailAddress(value)?.address ?? value)
+        .filter(Boolean);
+      const accepted: string[] = [];
+      const rejected: Array<{ recipient: string; code: string; message: string }> = [];
+      for (const recipient of recipients) {
+        const response = await this.request(`RCPT TO:<${stripCrLf(recipient)}>`);
+        if (response.code === 250 || response.code === 251) {
+          accepted.push(recipient);
+        } else {
+          rejected.push({ recipient, code: String(response.code), message: response.lines.join(' ') });
+        }
+      }
+      if (accepted.length === 0) {
+        throw new MultiAccountSyncError(
+          'SMTP_ALL_RECIPIENTS_REJECTED',
+          `SMTP relay rejected every recipient: ${rejected.map((r) => r.recipient).join(', ')}`,
+          422,
+        );
+      }
+
+      await this.expectCode(354, await this.request('DATA'), 'DATA');
+      const mime = buildMimeMessage({
+        from: request.from,
+        to: request.to,
+        cc: request.cc,
+        bcc: request.bcc,
+        subject: request.subject,
+        text: request.text,
+        html: request.html,
+        messageId,
+        inReplyTo: request.inReplyTo,
+        references: request.references,
+        headers: request.headers,
+        attachments: request.attachments,
+      });
+      const stuffed = mime
+        .replace(/\r\n$/, '')
+        .split('\r\n')
+        .map((line) => (line.startsWith('.') ? `.${line}` : line))
+        .join('\r\n');
+      await this.expectCode(250, await this.writeAndRead(`${stuffed}\r\n.\r\n`), 'message body');
+      await this.quit();
+
+      return { messageId, accepted, rejected, provider: 'smtp' };
+    } finally {
+      await this.close();
+    }
+  }
+
+  private localDomain(from: string): string {
+    const address = parseEmailAddress(from)?.address ?? from;
+    const at = address.lastIndexOf('@');
+    return at >= 0 ? address.slice(at + 1) : 'quantmail.local';
+  }
+
+  private async open(): Promise<void> {
+    const socket = this.implicitTls
+      ? tlsConnect({
+          host: this.host,
+          port: this.port,
+          servername: this.servername,
+          rejectUnauthorized: this.rejectUnauthorized,
+        })
+      : createConnection({ host: this.host, port: this.port });
+    socket.setNoDelay(true);
+    this.socket = socket;
+    this.reader.attach(socket);
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        const event = this.implicitTls ? 'secureConnect' : 'connect';
+        socket.once(event as 'connect', () => resolve());
+        socket.once('error', reject);
+      }),
+      this.timeoutMs,
+      'SMTP_CONNECT_FAILED',
+      `Unable to connect to SMTP server ${this.host}:${this.port}`,
+    );
+  }
+
+  private async upgrade(): Promise<void> {
+    const base = this.socket;
+    if (!base) {
+      throw new MultiAccountSyncError('SMTP_NOT_CONNECTED', 'SMTP client is not connected', 409);
+    }
+    const upgraded = tlsConnect({
+      socket: base as TLSSocket,
+      servername: this.servername,
+      rejectUnauthorized: this.rejectUnauthorized,
+    });
+    upgraded.setNoDelay(true);
+    this.socket = upgraded;
+    this.reader.resetFailure();
+    this.reader.attach(upgraded);
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        upgraded.once('secureConnect', () => resolve());
+        upgraded.once('error', reject);
+      }),
+      this.timeoutMs,
+      'SMTP_STARTTLS_FAILED',
+      'SMTP STARTTLS upgrade failed',
+    );
+  }
+
+  private async ehlo(): Promise<string[]> {
+    const response = await this.request(`EHLO ${this.heloName}`);
+    if (response.code !== 250) {
+      throw new MultiAccountSyncError('SMTP_EHLO_FAILED', `SMTP EHLO failed: ${response.lines.join(' ')}`, 502);
+    }
+    return response.lines;
+  }
+
+  private async authenticate(ehloLines: string[]): Promise<void> {
+    const capabilities = ehloLines.join(' ').toUpperCase();
+    const user = this.username ?? '';
+    const pass = this.password ?? '';
+
+    if (capabilities.includes('AUTH') && capabilities.includes('PLAIN')) {
+      const token = Buffer.from(`\u0000${user}\u0000${pass}`, 'utf8').toString('base64');
+      await this.expectCode(235, await this.request(`AUTH PLAIN ${token}`), 'AUTH PLAIN');
+      return;
+    }
+
+    await this.expectCode(334, await this.request('AUTH LOGIN'), 'AUTH LOGIN username prompt');
+    await this.expectCode(334, await this.request(Buffer.from(user, 'utf8').toString('base64')), 'AUTH LOGIN username');
+    await this.expectCode(
+      235,
+      await this.request(Buffer.from(pass, 'utf8').toString('base64')),
+      'AUTH LOGIN password',
+    );
+  }
+
+  private async quit(): Promise<void> {
+    try {
+      await this.request('QUIT');
+    } catch {
+      // Server may close immediately after accepting the message.
+    }
+  }
+
+  private async close(): Promise<void> {
+    const socket = this.socket;
+    this.socket = null;
+    if (socket && !socket.destroyed) {
+      socket.destroy();
+    }
+    await Promise.resolve();
+  }
+
+  private async expect(expected: number, description: string): Promise<void> {
+    const response = await this.readResponse(description);
+    this.expectCode(expected, response, description);
+  }
+
+  private expectCode(expected: number, response: SmtpResponse, description: string): void {
+    if (response.code !== expected) {
+      throw new MultiAccountSyncError(
+        'SMTP_PROTOCOL_ERROR',
+        `${description} expected ${expected} but received ${response.code}: ${response.lines.join(' ')}`,
+        502,
+      );
+    }
+  }
+
+  private async request(command: string): Promise<SmtpResponse> {
+    return this.writeAndRead(`${command}\r\n`);
+  }
+
+  private async writeAndRead(payload: string): Promise<SmtpResponse> {
+    const socket = this.socket;
+    if (!socket || socket.destroyed) {
+      throw new MultiAccountSyncError('SMTP_NOT_CONNECTED', 'SMTP client is not connected', 409);
+    }
+    socket.write(payload);
+    return this.readResponse('SMTP response');
+  }
+
+  private async readResponse(description: string): Promise<SmtpResponse> {
+    const deadline = deadlineFor(this.timeoutMs);
+    const lines: string[] = [];
+    let code = 0;
+    for (;;) {
+      const line = await this.reader.readLine(deadline, 'SMTP_TIMEOUT', description);
+      lines.push(line);
+      const match = /^(\d{3})([ -])?/.exec(line);
+      if (!match?.[1]) {
+        throw new MultiAccountSyncError('SMTP_PROTOCOL_ERROR', `Malformed SMTP response: ${line}`, 502);
+      }
+      code = Number.parseInt(match[1], 10);
+      if (match[2] !== '-') break;
+    }
+    return { code, lines };
+  }
+}
+
+interface SmtpResponse {
+  code: number;
+  lines: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Provider payload helpers
+// ---------------------------------------------------------------------------
+
+function decodeBase64Url(value: string): string {
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(normalized, 'base64').toString('utf8');
+}
+
+function toPositiveInt(value: unknown): number | undefined {
+  const num = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : undefined;
+}
+
+function clampMaxMessages(value: number | undefined): number {
+  if (value === undefined) return 50;
+  if (!Number.isFinite(value)) return 50;
+  return Math.min(500, Math.max(1, Math.floor(value)));
+}
+
+function resolveTimeout(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(value)) return DEFAULT_TIMEOUT_MS;
+  return Math.min(120_000, Math.max(1_000, Math.floor(value)));
+}
+
+interface GraphEmailAddress {
+  emailAddress?: { name?: string; address?: string };
+}
+
+interface GraphMessage {
+  id?: string;
+  internetMessageId?: string;
+  subject?: string;
+  body?: { contentType?: string; content?: string };
+  from?: GraphEmailAddress;
+  toRecipients?: GraphEmailAddress[];
+  ccRecipients?: GraphEmailAddress[];
+  bccRecipients?: GraphEmailAddress[];
+  replyTo?: GraphEmailAddress[];
+  receivedDateTime?: string;
+  hasAttachments?: boolean;
+}
+
+function graphAddress(value: GraphEmailAddress | undefined): { name?: string; address: string } {
+  const address = value?.emailAddress?.address?.trim() ?? '';
+  const name = value?.emailAddress?.name?.trim();
+  return name ? { name, address } : { address };
+}
+
+function graphHeader(value: { name?: string; address: string }): string {
+  if (!value.address) return '';
+  return value.name ? `"${value.name.replace(/"/g, "'")}" <${value.address}>` : value.address;
+}
+
+function buildRawFromGraphMessage(message: GraphMessage): string {
+  const from = graphHeader(graphAddress(message.from));
+  const to = (message.toRecipients ?? []).map((entry) => graphHeader(graphAddress(entry))).filter(Boolean);
+  const cc = (message.ccRecipients ?? []).map((entry) => graphHeader(graphAddress(entry))).filter(Boolean);
+  const replyTo = (message.replyTo ?? []).map((entry) => graphHeader(graphAddress(entry))).filter(Boolean);
+  const isHtml = (message.body?.contentType ?? '').toLowerCase() === 'html';
+  const content = message.body?.content ?? '';
+  const contentType = isHtml ? 'text/html; charset="utf-8"' : 'text/plain; charset="utf-8"';
+
+  const lines = [
+    `From: ${from || 'unknown@invalid.local'}`,
+    `To: ${to.join(', ')}`,
+  ];
+  if (cc.length > 0) lines.push(`Cc: ${cc.join(', ')}`);
+  if (replyTo.length > 0) lines.push(`Reply-To: ${replyTo.join(', ')}`);
+  lines.push(
+    `Subject: ${encodeMimeHeader(message.subject ?? '')}`,
+    `Message-ID: ${stripCrLf(message.internetMessageId ?? `<graph-${message.id ?? randomUUID()}@outlook.invalid>`)}`,
+    `Date: ${message.receivedDateTime ? new Date(message.receivedDateTime).toUTCString() : new Date().toUTCString()}`,
+    'MIME-Version: 1.0',
+    `Content-Type: ${contentType}`,
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrapBase64(Buffer.from(content, 'utf8').toString('base64')),
+  );
+  return lines.join('\r\n');
+}
+
+// ---------------------------------------------------------------------------
+// Sync engine
+// ---------------------------------------------------------------------------
 
 /**
  * Multi-Account Unified Mail Sync Engine supporting `QUANT_MOX`, `GMAIL_OAUTH`,
@@ -368,9 +1419,22 @@ export interface MultiAccountSyncEngineOptions {
 export class MultiAccountSyncEngine {
   private readonly vault: CredentialVault;
   private readonly accounts = new Map<string, StoredAccountRecord>();
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => Date;
+  private readonly imapFactory: ImapClientFactory;
+  private readonly smtpFactory: SmtpClientFactory;
+  private readonly moxInbox?: MoxInboxPort;
+  /** Internal ingest cursor for providers without a readable inbox API */
+  private readonly pendingIngest = new Map<string, Array<{ raw: string; folder?: string }>>();
+  private readonly pendingSequence = new Map<string, number>();
 
   constructor(options: MultiAccountSyncEngineOptions = {}) {
     this.vault = options.vault ?? new CredentialVault({ masterKey: options.masterKey });
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.now = options.now ?? (() => new Date());
+    this.imapFactory = options.imapClientFactory ?? ((config) => new ImapTlsClient(config));
+    this.smtpFactory = options.smtpClientFactory ?? ((config) => new SmtpTlsClient(config));
+    this.moxInbox = options.moxInbox;
   }
 
   connectAccount(request: ConnectAccountRequest): RedactedMailAccount {
@@ -706,6 +1770,894 @@ export class MultiAccountSyncEngine {
       chosenAccount.displayName,
       request.accountId ? 'ACCOUNT_DEFAULT' : 'PRIMARY_ACCOUNT',
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Account lifecycle & live transports
+  // -------------------------------------------------------------------------
+
+  /** Updates the observable account status (never touches credentials). */
+  updateAccountStatus(
+    accountId: string,
+    ownerId: string,
+    status: AccountStatus,
+    lastError: string | null = null,
+  ): RedactedMailAccount {
+    if (status !== 'CONNECTED' && status !== 'SYNC_ERROR' && status !== 'DISCONNECTED') {
+      throw new MultiAccountSyncError('INVALID_ACCOUNT_STATUS', `Invalid account status '${String(status)}'`, 400);
+    }
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    record.status = status;
+    record.syncCursor.syncState = status === 'SYNC_ERROR' ? 'ERROR' : 'IDLE';
+    record.syncCursor.lastError = lastError;
+    record.updatedAt = this.now().toISOString();
+    return this.toRedactedAccount(record);
+  }
+
+  /**
+   * Marks an account disconnected. Credentials are retained in the AES-256-GCM
+   * vault so the account can be resumed by a later credential rotation.
+   */
+  disconnectAccount(accountId: string, ownerId: string): RedactedMailAccount {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    record.status = 'DISCONNECTED';
+    record.syncCursor.syncState = 'IDLE';
+    record.syncCursor.lastError = null;
+    record.updatedAt = this.now().toISOString();
+    return this.toRedactedAccount(record);
+  }
+
+  /**
+   * Enqueues a raw RFC 5322 message for internal-ingest providers (QUANT_MOX).
+   * Returns the pending queue depth for the account.
+   */
+  enqueueInboundRaw(accountId: string, ownerId: string, raw: string, folder?: string): number {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new MultiAccountSyncError('INVALID_RAW_EMAIL', 'Raw RFC 5322 message must be a non-empty string', 400);
+    }
+    const queue = this.pendingIngest.get(record.accountId) ?? [];
+    queue.push({ raw, folder });
+    this.pendingIngest.set(record.accountId, queue);
+    this.pendingSequence.set(record.accountId, (this.pendingSequence.get(record.accountId) ?? 0) + 1);
+    return queue.length;
+  }
+
+  getPendingIngestCount(accountId: string, ownerId: string): number {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    return this.pendingIngest.get(record.accountId)?.length ?? 0;
+  }
+
+  /**
+   * Executes a real provider sync pass, advancing the incremental cursor.
+   *
+   * - `GMAIL_OAUTH`: Gmail REST `messages.list` / `history.list` (`format=raw`), OAuth refresh
+   * - `OUTLOOK_GRAPH`: Microsoft Graph `/messages/delta`, OAuth refresh
+   * - `CUSTOM_IMAP`: IMAP4rev1 TLS/STARTTLS `UID SEARCH` + `UID FETCH BODY.PEEK[]`
+   * - `QUANT_MOX`: `MoxWebApiClient` health probe + internal ingest cursor
+   */
+  async syncAccountLive(
+    accountId: string,
+    ownerId: string,
+    options: LiveSyncOptions = {},
+  ): Promise<LiveSyncResult> {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    if (record.status === 'DISCONNECTED') {
+      throw new MultiAccountSyncError(
+        'ACCOUNT_DISCONNECTED',
+        `Account '${accountId}' is disconnected; reconnect it before syncing`,
+        409,
+      );
+    }
+
+    const startedAt = this.now().toISOString();
+    const maxMessages = clampMaxMessages(options.maxMessages);
+    const warnings: string[] = [];
+    record.syncCursor.syncState = 'SYNCING';
+    record.updatedAt = startedAt;
+
+    try {
+      const credentials = this.vault.decrypt(record.encryptedCredentials, accountId, ownerId);
+      const outcome = await this.dispatchLiveSync(record, credentials, options, warnings, maxMessages);
+      const finishedAt = this.now().toISOString();
+      const patch: SyncCursorPatch = {
+        ...outcome.patch,
+        syncState: 'IDLE',
+        lastError: null,
+        syncedAt: finishedAt,
+        syncedDeltaCount: outcome.messages.length,
+      };
+      this.updateSyncCursor(accountId, ownerId, patch);
+      record.status = 'CONNECTED';
+
+      return {
+        accountId,
+        provider: record.provider,
+        messages: outcome.messages,
+        syncedCount: outcome.messages.length,
+        cursor: { ...patch },
+        requiresFullResync: outcome.requiresFullResync,
+        warnings,
+        startedAt,
+        finishedAt,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      record.syncCursor.syncState = 'ERROR';
+      record.syncCursor.lastError = message;
+      record.status = 'SYNC_ERROR';
+      record.updatedAt = this.now().toISOString();
+      throw err instanceof MultiAccountSyncError
+        ? err
+        : new MultiAccountSyncError('SYNC_FAILED', message, 502);
+    }
+  }
+
+  /**
+   * Sends outbound mail through the account's native transport:
+   * SMTP for `CUSTOM_IMAP`, Gmail REST `messages.send`, Graph `sendMail`, or Mox WebAPI.
+   */
+  async sendAccountMail(
+    accountId: string,
+    ownerId: string,
+    request: SendAccountMailRequest,
+  ): Promise<SendAccountMailResult> {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    if (record.status === 'DISCONNECTED') {
+      throw new MultiAccountSyncError('ACCOUNT_DISCONNECTED', `Account '${accountId}' is disconnected`, 409);
+    }
+    if (!request.from?.trim()) {
+      throw new MultiAccountSyncError('INVALID_FROM', 'Sender "from" address is required', 400);
+    }
+    if (!Array.isArray(request.to) || request.to.length === 0) {
+      throw new MultiAccountSyncError('INVALID_RECIPIENTS', 'At least one "to" recipient is required', 400);
+    }
+
+    const credentials = this.vault.decrypt(record.encryptedCredentials, accountId, ownerId);
+    const messageId =
+      request.messageId ?? `<${randomUUID()}@${(parseEmailAddress(request.from)?.address ?? request.from).split('@')[1] ?? 'quantmail.in'}>`;
+
+    if (record.provider === 'CUSTOM_IMAP') {
+      if (!credentials.smtpHost?.trim()) {
+        throw new MultiAccountSyncError('INVALID_SMTP_CREDENTIALS', 'CUSTOM_IMAP requires an SMTP host for outbound mail', 400);
+      }
+      if (!credentials.username?.trim() || !credentials.password) {
+        throw new MultiAccountSyncError('INVALID_SMTP_CREDENTIALS', 'SMTP auth requires username and password', 400);
+      }
+      const port = credentials.smtpPort ?? (credentials.tls === false ? 25 : 587);
+      const client = this.smtpFactory({
+        host: credentials.smtpHost.trim(),
+        port,
+        username: credentials.username,
+        password: credentials.password,
+        tls: credentials.tls !== false,
+        timeoutMs: resolveTimeout(undefined),
+      });
+      const result = await client.send({
+        from: request.from,
+        to: request.to,
+        cc: request.cc,
+        bcc: request.bcc,
+        subject: request.subject,
+        text: request.body,
+        html: request.htmlBody,
+        messageId,
+        inReplyTo: request.inReplyTo,
+        references: request.references,
+        headers: request.headers,
+        attachments: request.attachments,
+      });
+      return {
+        provider: record.provider,
+        messageId: result.messageId,
+        accepted: result.accepted,
+        rejected: result.rejected,
+      };
+    }
+
+    if (record.provider === 'GMAIL_OAUTH') {
+      const token = await this.ensureAccessToken(record, credentials, 'GMAIL_OAUTH', {});
+      const mime = buildMimeMessage({
+        from: request.from,
+        to: request.to,
+        cc: request.cc,
+        bcc: request.bcc,
+        subject: request.subject,
+        text: request.body,
+        html: request.htmlBody,
+        messageId,
+        inReplyTo: request.inReplyTo,
+        references: request.references,
+        headers: request.headers,
+        attachments: request.attachments,
+      });
+      const payload = await this.requestJson<{ id?: string }>(
+        'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token.accessToken ?? ''}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify({ raw: Buffer.from(mime, 'utf8').toString('base64url') }),
+        },
+        {},
+        'Gmail messages.send',
+      );
+      return {
+        provider: record.provider,
+        messageId,
+        accepted: [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])],
+        rejected: [],
+        submitId: payload.id,
+      };
+    }
+
+    if (record.provider === 'OUTLOOK_GRAPH') {
+      const token = await this.ensureAccessToken(record, credentials, 'OUTLOOK_GRAPH', {});
+      const payload = {
+        message: {
+          subject: request.subject,
+          body: {
+            contentType: request.htmlBody ? 'HTML' : 'Text',
+            content: request.htmlBody ?? request.body ?? '',
+          },
+          toRecipients: request.to.map((address) => ({ emailAddress: { address } })),
+          ccRecipients: (request.cc ?? []).map((address) => ({ emailAddress: { address } })),
+          bccRecipients: (request.bcc ?? []).map((address) => ({ emailAddress: { address } })),
+          internetMessageHeaders: [
+            { name: 'Message-ID', value: messageId },
+            ...(request.inReplyTo ? [{ name: 'In-Reply-To', value: request.inReplyTo }] : []),
+            ...(request.references && request.references.length > 0
+              ? [{ name: 'References', value: request.references.join(' ') }]
+              : []),
+          ].concat(
+            Object.entries(request.headers ?? {}).map(([name, value]) => ({ name, value })),
+          ),
+          attachments: (request.attachments ?? []).map((attachment) => ({
+            '@odata.type': '#microsoft.graph.fileAttachment',
+            name: attachment.filename,
+            contentType: attachment.contentType ?? 'application/octet-stream',
+            contentBytes: attachment.contentBase64,
+          })),
+        },
+        saveToSentItems: true,
+      };
+      const response = await this.requestText(
+        'https://graph.microsoft.com/v1.0/me/sendMail',
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token.accessToken ?? ''}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(payload),
+        },
+        {},
+      );
+      if (!response.ok) {
+        throw new MultiAccountSyncError(
+          'GRAPH_SEND_FAILED',
+          `Microsoft Graph sendMail failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+          502,
+        );
+      }
+      return {
+        provider: record.provider,
+        messageId,
+        accepted: [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])],
+        rejected: [],
+      };
+    }
+
+    const mox = this.createMoxClient(credentials);
+    const sent = await mox.sendMessage({
+      from: request.from,
+      to: request.to,
+      cc: request.cc,
+      bcc: request.bcc,
+      subject: request.subject,
+      text: request.body,
+      html: request.htmlBody,
+      messageId,
+      inReplyTo: request.inReplyTo,
+      references: request.references,
+      headers: request.headers,
+    });
+    return {
+      provider: record.provider,
+      messageId: sent.messageId,
+      accepted: [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])],
+      rejected: [],
+      submitId: sent.submitId,
+    };
+  }
+
+  private async dispatchLiveSync(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    options: LiveSyncOptions,
+    warnings: string[],
+    maxMessages: number,
+  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    switch (record.provider) {
+      case 'GMAIL_OAUTH':
+        return this.syncGmail(record, credentials, options, warnings, maxMessages);
+      case 'OUTLOOK_GRAPH':
+        return this.syncOutlook(record, credentials, options, warnings, maxMessages);
+      case 'CUSTOM_IMAP':
+        return this.syncImap(record, credentials, options, warnings, maxMessages);
+      case 'QUANT_MOX':
+        return this.syncMox(record, credentials, options, warnings, maxMessages);
+      default:
+        throw new MultiAccountSyncError(
+          'UNSUPPORTED_PROVIDER',
+          `Unsupported mail provider '${String(record.provider)}'`,
+          400,
+        );
+    }
+  }
+
+  // ---- Gmail REST ---------------------------------------------------------
+
+  private async syncGmail(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    options: LiveSyncOptions,
+    warnings: string[],
+    maxMessages: number,
+  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    const token = await this.ensureAccessToken(record, credentials, 'GMAIL_OAUTH', options);
+    const headers = {
+      authorization: `Bearer ${token.accessToken ?? ''}`,
+      accept: 'application/json',
+    };
+    const mailbox = options.mailbox?.trim() || 'INBOX';
+    const storedHistoryId = options.forceFullResync ? undefined : record.syncCursor.historyId;
+
+    const ids = new Set<string>();
+    let requiresFullResync = Boolean(options.forceFullResync);
+    let historyId: string | undefined;
+
+    if (storedHistoryId) {
+      const historyUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/history');
+      historyUrl.searchParams.set('startHistoryId', storedHistoryId);
+      historyUrl.searchParams.set('historyTypes', 'messageAdded');
+      historyUrl.searchParams.set('maxResults', String(maxMessages));
+      const response = await this.requestText(historyUrl.toString(), { headers }, options);
+      if (response.status === 404 || response.status === 410) {
+        requiresFullResync = true;
+      } else if (!response.ok) {
+        throw new MultiAccountSyncError(
+          'GMAIL_HISTORY_SYNC_FAILED',
+          `Gmail history.list failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+          502,
+        );
+      } else {
+        const payload = this.parseJson<{
+          history?: Array<{ messages?: Array<{ id?: string }>; messagesAdded?: Array<{ message?: { id?: string } }> }>;
+          historyId?: string;
+        }>(response.text, 'Gmail history.list');
+        for (const entry of payload.history ?? []) {
+          for (const message of entry.messages ?? []) {
+            if (message.id) ids.add(message.id);
+          }
+          for (const addition of entry.messagesAdded ?? []) {
+            if (addition.message?.id) ids.add(addition.message.id);
+          }
+        }
+        historyId = payload.historyId;
+      }
+    }
+
+    if (!storedHistoryId || requiresFullResync) {
+      const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
+      listUrl.searchParams.set('maxResults', String(maxMessages));
+      listUrl.searchParams.set('labelIds', mailbox);
+      const response = await this.requestText(listUrl.toString(), { headers }, options);
+      if (!response.ok) {
+        throw new MultiAccountSyncError(
+          'GMAIL_LIST_FAILED',
+          `Gmail messages.list failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+          502,
+        );
+      }
+      const payload = this.parseJson<{ messages?: Array<{ id?: string }> }>(response.text, 'Gmail messages.list');
+      for (const message of payload.messages ?? []) {
+        if (message.id) ids.add(message.id);
+      }
+      const profile = await this.requestJson<{ historyId?: string }>(
+        'https://gmail.googleapis.com/gmail/v1/users/me/profile',
+        { headers },
+        options,
+        'Gmail profile',
+      );
+      historyId = profile.historyId ?? historyId;
+    }
+
+    const messages: SyncMessageEnvelope[] = [];
+    for (const id of [...ids].slice(0, maxMessages)) {
+      const url = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=raw`;
+      const response = await this.requestText(url, { headers }, options);
+      if (!response.ok) {
+        warnings.push(`Gmail message ${id} fetch failed with HTTP ${response.status}`);
+        continue;
+      }
+      const payload = this.parseJson<{ raw?: string; historyId?: string }>(response.text, `Gmail message ${id}`);
+      if (!payload.raw) {
+        warnings.push(`Gmail message ${id} returned no raw RFC 5322 payload`);
+        continue;
+      }
+      const raw = decodeBase64Url(payload.raw);
+      const envelope = this.buildEnvelope('GMAIL_OAUTH', id, raw, mailbox, undefined, []);
+      if (envelope) messages.push(envelope);
+      else warnings.push(`Gmail message ${id} could not be parsed as RFC 5322`);
+      historyId = historyId ?? payload.historyId;
+    }
+
+    const patch: SyncCursorPatch = {};
+    if (historyId) patch.historyId = historyId;
+    return { messages, patch, requiresFullResync };
+  }
+
+  // ---- Microsoft Graph ----------------------------------------------------
+
+  private async syncOutlook(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    options: LiveSyncOptions,
+    warnings: string[],
+    maxMessages: number,
+  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    const token = await this.ensureAccessToken(record, credentials, 'OUTLOOK_GRAPH', options);
+    const headers = {
+      authorization: `Bearer ${token.accessToken ?? ''}`,
+      accept: 'application/json',
+    };
+    const mailbox = options.mailbox?.trim() || 'inbox';
+    const baseDelta =
+      `https://graph.microsoft.com/v1.0/me/mailFolders/${encodeURIComponent(mailbox)}/messages/delta` +
+      '?$select=id,internetMessageId,subject,body,from,toRecipients,ccRecipients,replyTo,receivedDateTime';
+    const storedDelta = options.forceFullResync ? undefined : record.syncCursor.deltaToken;
+
+    const messages: SyncMessageEnvelope[] = [];
+    const seen = new Set<string>();
+    let deltaToken: string | undefined;
+    let requiresFullResync = Boolean(options.forceFullResync);
+    let startUrl: string =
+      storedDelta && /^https?:\/\//i.test(storedDelta) ? storedDelta : baseDelta;
+
+    for (let attempt = 0; attempt < 2 && messages.length < maxMessages; attempt += 1) {
+      let nextUrl: string | undefined = startUrl;
+      let pages = 0;
+      let retryFull = false;
+
+      while (nextUrl && messages.length < maxMessages && pages < 20) {
+        pages += 1;
+        const response = await this.requestText(nextUrl, { headers }, options);
+        if (response.status === 410 || response.status === 404) {
+          requiresFullResync = true;
+          retryFull = true;
+          break;
+        }
+        if (!response.ok) {
+          throw new MultiAccountSyncError(
+            'GRAPH_DELTA_SYNC_FAILED',
+            `Microsoft Graph delta failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+            502,
+          );
+        }
+        const payload = this.parseJson<{
+          value?: GraphMessage[];
+          '@odata.nextLink'?: string;
+          '@odata.deltaLink'?: string;
+        }>(response.text, 'Microsoft Graph delta');
+
+        for (const message of payload.value ?? []) {
+          if (messages.length >= maxMessages) break;
+          const id = message.id?.trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const raw = await this.fetchGraphRawMessage(id, headers, options, warnings);
+          const envelope = this.buildEnvelope(
+            'OUTLOOK_GRAPH',
+            id,
+            raw ?? buildRawFromGraphMessage(message),
+            mailbox,
+            undefined,
+            [],
+          );
+          if (envelope) messages.push(envelope);
+          else warnings.push(`Graph message ${id} could not be parsed as RFC 5322`);
+        }
+
+        nextUrl = payload['@odata.nextLink'];
+        if (payload['@odata.deltaLink']) {
+          deltaToken = payload['@odata.deltaLink'];
+        }
+      }
+
+      if (!retryFull) break;
+      seen.clear();
+      messages.length = 0;
+      deltaToken = undefined;
+      startUrl = baseDelta;
+    }
+
+    const patch: SyncCursorPatch = {};
+    if (deltaToken) patch.deltaToken = deltaToken;
+    return { messages, patch, requiresFullResync };
+  }
+
+  private async fetchGraphRawMessage(
+    id: string,
+    headers: Record<string, string>,
+    options: LiveSyncOptions,
+    warnings: string[],
+  ): Promise<string | null> {
+    const url = `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(id)}/$value`;
+    const response = await this.requestText(url, { headers: { ...headers, accept: 'message/rfc822' } }, options);
+    if (!response.ok || !response.text.trim()) {
+      warnings.push(`Graph message ${id} raw MIME unavailable (HTTP ${response.status}); using JSON projection`);
+      return null;
+    }
+    return response.text;
+  }
+
+  // ---- IMAP4rev1 ----------------------------------------------------------
+
+  private async syncImap(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    options: LiveSyncOptions,
+    warnings: string[],
+    maxMessages: number,
+  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    if (!credentials.imapHost?.trim() || !credentials.username?.trim() || !credentials.password) {
+      throw new MultiAccountSyncError(
+        'INVALID_IMAP_CREDENTIALS',
+        'CUSTOM_IMAP requires imapHost, username, and password',
+        400,
+      );
+    }
+    const port = credentials.imapPort ?? (credentials.tls === false ? 143 : 993);
+    const client = (options.imapClientFactory ?? this.imapFactory)({
+      host: credentials.imapHost.trim(),
+      port,
+      username: credentials.username,
+      password: credentials.password,
+      tls: credentials.tls !== false,
+      timeoutMs: resolveTimeout(options.timeoutMs),
+    });
+
+    try {
+      await client.connect();
+      await client.login();
+      const mailbox = options.mailbox?.trim() || 'INBOX';
+      const { uidValidity } = await client.selectMailbox(mailbox);
+      const previousUidValidity = record.syncCursor.uidValidity;
+      const requiresFullResync =
+        Boolean(options.forceFullResync) ||
+        (previousUidValidity !== undefined && uidValidity > 0 && previousUidValidity !== uidValidity);
+
+      const minUid = requiresFullResync ? 1 : (record.syncCursor.lastUid ?? 0) + 1;
+      const uids = (await client.searchUids(minUid)).slice(0, maxMessages);
+      const fetched = uids.length > 0 ? await client.fetchMessages(uids) : [];
+
+      const messages: SyncMessageEnvelope[] = [];
+      let highestUid = requiresFullResync ? 0 : (record.syncCursor.lastUid ?? 0);
+      for (const item of fetched) {
+        if (!item.raw.trim()) {
+          warnings.push(`IMAP UID ${item.uid} returned an empty body`);
+          continue;
+        }
+        const envelope = this.buildEnvelope(
+          'CUSTOM_IMAP',
+          String(item.uid),
+          item.raw,
+          mailbox,
+          item.uid,
+          item.flags,
+        );
+        if (envelope) messages.push(envelope);
+        else warnings.push(`IMAP UID ${item.uid} could not be parsed as RFC 5322`);
+        highestUid = Math.max(highestUid, item.uid);
+      }
+
+      const patch: SyncCursorPatch = {
+        uidValidity: uidValidity > 0 ? uidValidity : previousUidValidity,
+        lastUid: highestUid > 0 ? highestUid : undefined,
+      };
+      return { messages, patch, requiresFullResync };
+    } finally {
+      try {
+        await client.logout();
+      } catch {
+        await client.close().catch(() => undefined);
+      }
+    }
+  }
+
+  // ---- QuantMail Sovereign (Mox) ------------------------------------------
+
+  private async syncMox(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    options: LiveSyncOptions,
+    warnings: string[],
+    maxMessages: number,
+  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    if (credentials.moxBaseUrl?.trim()) {
+      try {
+        const health = await this.createMoxClient(credentials).healthCheck();
+        if (!health.reachable) {
+          warnings.push(`Mox WebAPI at ${health.baseUrl} is unreachable; using the internal ingest cursor`);
+        }
+      } catch (err) {
+        warnings.push(`Mox WebAPI probe failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const cursor = record.syncCursor.lastUid ?? 0;
+    let drained: Array<{ raw: string; folder?: string }>;
+
+    if (this.moxInbox) {
+      const page = await this.moxInbox.listInbox({ cursor, maxMessages });
+      drained = page.messages.slice(0, maxMessages);
+      const messages: SyncMessageEnvelope[] = [];
+      for (const entry of drained) {
+        const envelope = this.buildEnvelope('QUANT_MOX', `mox-${cursor + messages.length + 1}`, entry.raw, entry.folder ?? 'INBOX');
+        if (envelope) messages.push(envelope);
+        else warnings.push('Mox inbox entry could not be parsed as RFC 5322');
+      }
+      const nextCursor = toPositiveInt(page.nextCursor) ?? cursor + messages.length;
+      return {
+        messages,
+        patch: { lastUid: nextCursor },
+        requiresFullResync: Boolean(options.forceFullResync),
+      };
+    }
+
+    const queue = this.pendingIngest.get(record.accountId) ?? [];
+    drained = queue.splice(0, maxMessages);
+    this.pendingIngest.set(record.accountId, queue);
+    const sequence = this.pendingSequence.get(record.accountId) ?? 0;
+
+    const messages: SyncMessageEnvelope[] = [];
+    for (const entry of drained) {
+      const envelope = this.buildEnvelope(
+        'QUANT_MOX',
+        `mox-${cursor + messages.length + 1}`,
+        entry.raw,
+        entry.folder ?? 'INBOX',
+      );
+      if (envelope) messages.push(envelope);
+      else warnings.push('Queued Mox message could not be parsed as RFC 5322');
+    }
+
+    return {
+      messages,
+      patch: { lastUid: sequence > 0 ? sequence : cursor },
+      requiresFullResync: Boolean(options.forceFullResync),
+    };
+  }
+
+  // ---- Shared transport helpers -------------------------------------------
+
+  private buildEnvelope(
+    provider: MailProviderType,
+    providerMessageId: string,
+    raw: string,
+    folder: string,
+    uid?: number,
+    flags: string[] = [],
+  ): SyncMessageEnvelope | null {
+    try {
+      const parsed = parseRawEmail(raw);
+      return {
+        provider,
+        providerMessageId,
+        messageId: parsed.messageId,
+        raw,
+        parsed,
+        folder,
+        uid,
+        flags: [...flags],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private createMoxClient(credentials: AccountCredentials): MoxWebApiClient {
+    if (!credentials.moxBaseUrl?.trim()) {
+      throw new MultiAccountSyncError('INVALID_MOX_CONFIG', 'QUANT_MOX requires moxBaseUrl', 400);
+    }
+    const username = credentials.username?.trim() || 'quantmail';
+    const password = credentials.moxApiKey?.trim() || credentials.password;
+    if (!password) {
+      throw new MultiAccountSyncError('INVALID_MOX_CREDENTIALS', 'QUANT_MOX requires moxApiKey or password', 400);
+    }
+    return new MoxWebApiClient({
+      baseUrl: credentials.moxBaseUrl,
+      username,
+      password,
+      fetchImpl: this.fetchImpl,
+    });
+  }
+
+  private async ensureAccessToken(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    provider: 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH',
+    options: LiveSyncOptions,
+  ): Promise<AccountCredentials> {
+    const expiresAt = credentials.tokenExpiresAt ? Date.parse(credentials.tokenExpiresAt) : Number.NaN;
+    const stillValid =
+      Boolean(credentials.accessToken?.trim()) && (Number.isNaN(expiresAt) || expiresAt - this.now().getTime() > 60_000);
+    if (stillValid) {
+      return credentials;
+    }
+    if (!credentials.refreshToken?.trim()) {
+      throw new MultiAccountSyncError(
+        'OAUTH_REFRESH_REQUIRED',
+        `${provider} access token is expired and no refreshToken is available`,
+        401,
+      );
+    }
+
+    if (provider === 'GMAIL_OAUTH') {
+      return this.refreshOAuthToken(record, credentials, {
+        endpoint: 'https://oauth2.googleapis.com/token',
+        clientId: credentials.clientId?.trim() || process.env.GOOGLE_CLIENT_ID?.trim(),
+        scope: undefined,
+        options,
+      });
+    }
+
+    const tenant = credentials.tenantId?.trim() || process.env.MS_TENANT_ID?.trim() || 'common';
+    return this.refreshOAuthToken(record, credentials, {
+      endpoint: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
+      clientId:
+        credentials.clientId?.trim() ||
+        process.env.MS_CLIENT_ID?.trim() ||
+        process.env.AZURE_CLIENT_ID?.trim(),
+      scope: 'https://graph.microsoft.com/.default offline_access',
+      options,
+    });
+  }
+
+  private async refreshOAuthToken(
+    record: StoredAccountRecord,
+    credentials: AccountCredentials,
+    config: { endpoint: string; clientId?: string; scope?: string; options: LiveSyncOptions },
+  ): Promise<AccountCredentials> {
+    if (!config.clientId) {
+      throw new MultiAccountSyncError(
+        'OAUTH_CLIENT_ID_REQUIRED',
+        `OAuth token refresh requires a clientId for account '${record.accountId}'`,
+        400,
+      );
+    }
+    const form = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: credentials.refreshToken ?? '',
+      client_id: config.clientId,
+    });
+    if (credentials.clientSecret) form.set('client_secret', credentials.clientSecret);
+    if (config.scope) form.set('scope', config.scope);
+
+    const response = await this.requestText(
+      config.endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+        },
+        body: form.toString(),
+      },
+      config.options,
+    );
+
+    if (!response.ok) {
+      throw new MultiAccountSyncError(
+        'OAUTH_REFRESH_FAILED',
+        `OAuth token refresh failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+        401,
+      );
+    }
+
+    const payload = this.parseJson<{
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      token_type?: string;
+    }>(response.text, 'OAuth token refresh');
+
+    if (!payload.access_token) {
+      throw new MultiAccountSyncError('OAUTH_REFRESH_FAILED', 'OAuth token refresh returned no access_token', 401);
+    }
+
+    const expiresIn = Number.isFinite(payload.expires_in) ? Number(payload.expires_in) : 3600;
+    const updated: AccountCredentials = {
+      ...credentials,
+      accessToken: payload.access_token,
+      refreshToken: payload.refresh_token?.trim() || credentials.refreshToken,
+      tokenExpiresAt: new Date(this.now().getTime() + expiresIn * 1000).toISOString(),
+    };
+    this.persistCredentials(record, updated);
+    return updated;
+  }
+
+  private persistCredentials(record: StoredAccountRecord, credentials: AccountCredentials): void {
+    const encrypted = this.vault.encrypt(credentials, record.accountId, record.ownerId);
+    record.encryptedCredentials = encrypted;
+    record.credentialFingerprint = createHash('sha256')
+      .update(`${encrypted.keyId}:${encrypted.ivHex}:${encrypted.authTagHex}`)
+      .digest('hex')
+      .slice(0, 16);
+    record.updatedAt = this.now().toISOString();
+  }
+
+  private parseJson<T>(text: string, label: string): T {
+    if (!text.trim()) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new MultiAccountSyncError('PROVIDER_INVALID_RESPONSE', `${label} returned non-JSON content`, 502);
+    }
+  }
+
+  private async requestJson<T>(
+    url: string,
+    init: RequestInit,
+    options: LiveSyncOptions,
+    label: string,
+  ): Promise<T> {
+    const response = await this.requestText(url, init, options);
+    if (!response.ok) {
+      throw new MultiAccountSyncError(
+        'PROVIDER_HTTP_ERROR',
+        `${label} failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+        502,
+      );
+    }
+    return this.parseJson<T>(response.text, label);
+  }
+
+  private async requestText(
+    url: string,
+    init: RequestInit,
+    options: LiveSyncOptions,
+  ): Promise<{ ok: boolean; status: number; text: string; headers: Headers }> {
+    const fetchImpl = options.fetchImpl ?? this.fetchImpl;
+    const timeoutMs = resolveTimeout(options.timeoutMs);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
+
+    try {
+      const response = await fetchImpl(url, { ...init, signal });
+      const text = await response.text();
+      return { ok: response.ok, status: response.status, text, headers: response.headers };
+    } catch (err) {
+      if (err instanceof MultiAccountSyncError) throw err;
+      let host = url;
+      try {
+        host = new URL(url).host;
+      } catch {
+        // keep the raw url
+      }
+      throw new MultiAccountSyncError(
+        'PROVIDER_NETWORK_ERROR',
+        `Request to ${host} failed: ${err instanceof Error ? err.message : String(err)}`,
+        502,
+      );
+    }
   }
 
   private requireOwnedRecord(accountId: string, ownerId: string): StoredAccountRecord {

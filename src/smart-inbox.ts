@@ -355,6 +355,231 @@ export function scanEmailForPhishing(input: PhishingScanInput): PhishingScanRepo
   };
 }
 
+export interface SanitizeMailHtmlOptions {
+  /** Replace remote `<img src>` and CSS `url(http...)` with a blocked marker */
+  blockRemoteImages?: boolean;
+}
+
+export interface SanitizeMailHtmlResult {
+  safeHtml: string;
+  blockedTrackersCount: number;
+}
+
+const BLOCKED_SRC_ATTR = 'data-quant-blocked-src';
+const URL_BEARING_ATTRIBUTES = new Set([
+  'href',
+  'src',
+  'action',
+  'formaction',
+  'poster',
+  'background',
+  'srcset',
+  'xlink:href',
+  'data-src',
+]);
+const DANGEROUS_ELEMENTS = ['script', 'iframe', 'object', 'embed', 'applet', 'template', 'noscript'];
+
+function escapeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isUnsafeUrl(value: string): boolean {
+  const normalized = value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+  return (
+    normalized.startsWith('javascript:') ||
+    normalized.startsWith('vbscript:') ||
+    normalized.startsWith('data:text/html') ||
+    normalized.startsWith('data:application/xhtml') ||
+    normalized.startsWith('data:image/svg+xml')
+  );
+}
+
+function isRemoteUrl(value: string): boolean {
+  const trimmed = value.trim();
+  return /^https?:\/\//i.test(trimmed) || trimmed.startsWith('//');
+}
+
+function attrValue(attrs: Map<string, string>, name: string): string {
+  return attrs.get(name)?.trim().toLowerCase() ?? '';
+}
+
+function isTrackingPixel(tagName: string, attrs: Map<string, string>): boolean {
+  if (tagName !== 'img') return false;
+  const dimension = (name: string): number | null => {
+    const raw = attrValue(attrs, name).replace(/px$/, '');
+    if (!/^\d+$/.test(raw)) return null;
+    return Number.parseInt(raw, 10);
+  };
+  const width = dimension('width');
+  const height = dimension('height');
+  if ((width !== null && width <= 1) || (height !== null && height <= 1)) {
+    return true;
+  }
+  const style = attrValue(attrs, 'style');
+  return (
+    /(?:width|height)\s*:\s*(?:0|1)(?:px)?\b/.test(style) ||
+    /display\s*:\s*none\b/.test(style) ||
+    /visibility\s*:\s*hidden\b/.test(style)
+  );
+}
+
+const HTML_TAG_RE = /<([a-zA-Z][A-Za-z0-9:_-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
+const HTML_ATTR_RE = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+
+/**
+ * Sanitizes untrusted mail HTML for safe rendering:
+ * - Removes `<script>`, `<iframe>`, `<object>`, `<embed>`, `<template>`, `<noscript>`, `<base>`, `<link>`, `<meta>`
+ * - Unwraps `<form>` (tags removed, content preserved)
+ * - Strips `on*` event handlers, `javascript:` / `vbscript:` / `data:text/html` URLs
+ * - Blocks 1x1 tracking pixels unconditionally and, optionally, all remote images
+ */
+export function sanitizeMailHtml(
+  rawHtml: string,
+  options: SanitizeMailHtmlOptions = {},
+): SanitizeMailHtmlResult {
+  if (typeof rawHtml !== 'string' || rawHtml.trim() === '') {
+    return { safeHtml: '', blockedTrackersCount: 0 };
+  }
+
+  const blockRemoteImages = options.blockRemoteImages ?? false;
+  let blockedTrackersCount = 0;
+  let html = rawHtml;
+
+  // Comments can hide conditional payloads.
+  html = html.replace(/<!--[\s\S]*?-->/g, '');
+
+  for (const tag of DANGEROUS_ELEMENTS) {
+    html = html.replace(new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}\\s*>`, 'gi'), '');
+    html = html.replace(new RegExp(`<\\/?${tag}\\b[^>]*>`, 'gi'), '');
+  }
+  html = html.replace(/<\/?(?:base|link|meta)\b[^>]*>/gi, '');
+  html = html.replace(/<\/?form\b[^>]*>/gi, '');
+
+  html = html.replace(HTML_TAG_RE, (full, rawTagName: string, rawAttrs: string) => {
+    const tagName = rawTagName.toLowerCase();
+    const selfClosing = /\/\s*$/.test(rawAttrs);
+    const attrs = new Map<string, string>();
+    const ordered: Array<{ name: string; value?: string }> = [];
+
+    for (const match of rawAttrs.matchAll(HTML_ATTR_RE)) {
+      const name = match[1] ?? '';
+      if (!name) continue;
+      const value = match[2] ?? match[3] ?? match[4];
+      const lower = name.toLowerCase();
+      if (lower.startsWith('on')) continue;
+      ordered.push({ name, value });
+      if (value !== undefined) attrs.set(lower, value);
+    }
+
+    const trackerPixel = isTrackingPixel(tagName, attrs);
+    const blockedNames = new Set<string>();
+    let blockedSrc: string | undefined;
+    let countedThisTag = false;
+
+    const markBlocked = (name: string, value: string): void => {
+      blockedNames.add(name);
+      blockedSrc = blockedSrc ?? value;
+      if (!countedThisTag) {
+        blockedTrackersCount += 1;
+        countedThisTag = true;
+      }
+    };
+
+    const imageAttributes = new Set(['src', 'srcset', 'poster', 'background', 'data-src', 'xlink:href']);
+
+    for (const attr of ordered) {
+      const lower = attr.name.toLowerCase();
+      if (attr.value === undefined || blockedNames.has(lower)) continue;
+
+      if (lower === 'style') {
+        let style = attr.value;
+        style = style.replace(/expression\s*\([^)]*\)/gi, '');
+        if (blockRemoteImages) {
+          style = style.replace(/url\(\s*(['"]?)(?:https?:)?\/\/[^)]*\1\s*\)/gi, () => {
+            if (!countedThisTag) {
+              blockedTrackersCount += 1;
+              countedThisTag = true;
+            }
+            return `url("${BLOCKED_SRC_ATTR}")`;
+          });
+        }
+        attr.value = style;
+        continue;
+      }
+
+      if (isUnsafeUrl(attr.value)) {
+        attr.value = undefined;
+        blockedNames.add(lower);
+        continue;
+      }
+
+      if (!URL_BEARING_ATTRIBUTES.has(lower)) continue;
+
+      const value = attr.value ?? '';
+      if (!imageAttributes.has(lower)) continue;
+
+      const remoteCandidates =
+        lower === 'srcset'
+          ? value.split(',').map((part) => part.trim().split(/\s+/)[0] ?? '')
+          : [value.trim()];
+      const hasRemote = remoteCandidates.some((candidate) => isRemoteUrl(candidate));
+
+      if ((blockRemoteImages && hasRemote) || (trackerPixel && lower === 'src')) {
+        attr.value = undefined;
+        markBlocked(lower, value);
+      }
+    }
+
+    if (trackerPixel && !countedThisTag) {
+      blockedTrackersCount += 1;
+      countedThisTag = true;
+      if (attrs.has('src') && !blockedNames.has('src')) {
+        blockedSrc = blockedSrc ?? attrs.get('src');
+        blockedNames.add('src');
+        for (const attr of ordered) {
+          if (attr.name.toLowerCase() === 'src') attr.value = undefined;
+        }
+      }
+    }
+
+    const parts: string[] = [];
+    for (const attr of ordered) {
+      if (blockedNames.has(attr.name.toLowerCase()) && attr.value === undefined) continue;
+      if (attr.value === undefined) {
+        parts.push(attr.name);
+      } else {
+        parts.push(`${attr.name}="${escapeHtmlAttribute(attr.value)}"`);
+      }
+    }
+    if (blockedSrc !== undefined) {
+      parts.push(`${BLOCKED_SRC_ATTR}="${escapeHtmlAttribute(blockedSrc)}"`);
+    }
+
+    const rendered = parts.length > 0 ? ` ${parts.join(' ')}` : '';
+    return `<${rawTagName}${rendered}${selfClosing ? ' /' : ''}>`;
+  });
+
+  // CSS in <style> blocks: strip remote imports and remote url() references.
+  html = html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (full, css: string) => {
+    if (!css.trim()) return full;
+    let safeCss = css.replace(/expression\s*\([^)]*\)/gi, '');
+    if (blockRemoteImages) {
+      safeCss = safeCss.replace(/@import\s+[^;]+;?/gi, '');
+      safeCss = safeCss.replace(/url\(\s*(['"]?)(?:https?:)?\/\/[^)]*\1\s*\)/gi, () => {
+        blockedTrackersCount += 1;
+        return `url("${BLOCKED_SRC_ATTR}")`;
+      });
+    }
+    return full.replace(css, () => safeCss);
+  });
+
+  return { safeHtml: html, blockedTrackersCount };
+}
+
 export interface SenderCategoryOverride {
   ownerId: string;
   senderEmail: string;
@@ -369,6 +594,53 @@ export interface ClassificationResult {
   source: 'USER_OVERRIDE' | 'HEURISTIC';
   matchedRule: string;
   confidence: number;
+}
+
+export interface MailAttachment {
+  id: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  contentBase64?: string;
+}
+
+export interface MailAttachmentInput {
+  id?: string;
+  filename: string;
+  contentType?: string;
+  sizeBytes?: number;
+  contentBase64?: string;
+}
+
+function normalizeAttachments(inputs: MailAttachmentInput[] | undefined): MailAttachment[] | undefined {
+  if (!inputs || inputs.length === 0) {
+    return undefined;
+  }
+  return inputs.map((item) => {
+    const filename = item.filename?.trim();
+    if (!filename) {
+      throw new SmartInboxError('INVALID_ATTACHMENT', 'Attachment filename is required', 400);
+    }
+    const contentBase64 = item.contentBase64?.replace(/\s+/g, '');
+    const declaredSize = typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) && item.sizeBytes >= 0
+      ? Math.floor(item.sizeBytes)
+      : undefined;
+    const sizeBytes = declaredSize ?? (contentBase64 ? Buffer.from(contentBase64, 'base64').length : 0);
+    return {
+      id: item.id?.trim() || `att_${randomUUID()}`,
+      filename,
+      contentType: item.contentType?.trim() || 'application/octet-stream',
+      sizeBytes,
+      ...(contentBase64 ? { contentBase64 } : {}),
+    };
+  });
+}
+
+function cloneAttachments(attachments: MailAttachment[] | undefined): MailAttachment[] | undefined {
+  if (!attachments || attachments.length === 0) {
+    return undefined;
+  }
+  return attachments.map((item) => ({ ...item }));
 }
 
 export interface StoredMailMessage {
@@ -386,6 +658,7 @@ export interface StoredMailMessage {
   subject: string;
   body: string;
   htmlBody?: string;
+  attachments?: MailAttachment[];
   date: string;
   folder: MailFolder;
   category: MailCategory;
@@ -440,7 +713,11 @@ export interface IngestEmailInput {
   listId?: string;
   precedence?: string;
   autoSubmitted?: string;
-  attachments?: Array<{ filename: string; contentType?: string }>;
+  attachments?: MailAttachmentInput[];
+  /** Override the phishing auto-spam threshold (default 60) */
+  phishingSpamThreshold?: number;
+  /** Keep PHISHING verdicts in INBOX instead of auto-moving to SPAM */
+  disablePhishingAutoSpam?: boolean;
 }
 
 export interface IngestEmailResult {
@@ -472,11 +749,26 @@ export interface MailDraft {
   subject: string;
   body: string;
   htmlBody?: string;
+  attachments?: MailAttachment[];
   inReplyTo?: string;
   references?: string[];
   threadId?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UpdateDraftInput {
+  from?: string;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject?: string;
+  body?: string;
+  htmlBody?: string;
+  attachments?: MailAttachmentInput[];
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
 }
 
 export interface CreateDraftInput {
@@ -489,6 +781,7 @@ export interface CreateDraftInput {
   subject?: string;
   body?: string;
   htmlBody?: string;
+  attachments?: MailAttachmentInput[];
   inReplyTo?: string;
   references?: string[];
   threadId?: string;
@@ -505,6 +798,7 @@ export interface ScheduledSendJob {
   subject: string;
   body: string;
   htmlBody?: string;
+  attachments?: MailAttachment[];
   inReplyTo?: string;
   references?: string[];
   draftId?: string;
@@ -527,12 +821,16 @@ export interface SendMailInput {
   subject: string;
   body: string;
   htmlBody?: string;
+  attachments?: MailAttachmentInput[];
   inReplyTo?: string;
   references?: string[];
   draftId?: string;
   scheduledAt?: string;
   approvalGrantId?: string;
 }
+
+/** Backwards-compatible alias requested by external callers. */
+export type SendEmailInput = SendMailInput;
 
 export type SendMailResult =
   | {
@@ -913,7 +1211,9 @@ export class SmartInboxEngine {
       throw new SmartInboxError('INVALID_FROM', 'Valid "from" email address is required', 400);
     }
 
-    const folder: MailFolder = input.folder && isValidMailFolder(input.folder) ? input.folder : 'INBOX';
+    const explicitFolder: MailFolder | undefined =
+      input.folder && isValidMailFolder(input.folder) ? input.folder : undefined;
+    const attachments = normalizeAttachments(input.attachments);
 
     const classification = this.classifyEmail({
       ownerId,
@@ -932,8 +1232,18 @@ export class SmartInboxEngine {
       subject,
       body,
       htmlBody,
-      attachments: input.attachments,
+      attachments,
     });
+
+    // Phishing consistency: a PHISHING verdict at/above the threshold is quarantined into
+    // SPAM unless the caller pinned an explicit folder. SUSPICIOUS stays in INBOX.
+    const phishingSpamThreshold = input.phishingSpamThreshold ?? 60;
+    const autoQuarantined =
+      !explicitFolder &&
+      input.disablePhishingAutoSpam !== true &&
+      phishing.verdict === 'PHISHING' &&
+      phishing.riskScore >= phishingSpamThreshold;
+    const folder: MailFolder = explicitFolder ?? (autoQuarantined ? 'SPAM' : 'INBOX');
 
     const threadId = this.resolveOrCreateThreadId({
       ownerId,
@@ -961,6 +1271,7 @@ export class SmartInboxEngine {
       subject,
       body,
       htmlBody,
+      attachments,
       date,
       folder,
       category: classification.category,
@@ -987,6 +1298,7 @@ export class SmartInboxEngine {
         participants: [...participants],
         primarySender: from.address,
         folder,
+        previousFolder: autoQuarantined ? 'INBOX' : undefined,
         category: storedMessage.category,
         focus: storedMessage.focus,
         unread: storedMessage.unread,
@@ -1023,6 +1335,11 @@ export class SmartInboxEngine {
         existingThread.focus = storedMessage.focus;
         if (existingThread.folder === 'ARCHIVE' || existingThread.folder === 'SNOOZED') {
           existingThread.folder = 'INBOX';
+          existingThread.snoozedUntil = null;
+        }
+        if (autoQuarantined && existingThread.folder === 'INBOX') {
+          existingThread.previousFolder = 'INBOX';
+          existingThread.folder = 'SPAM';
           existingThread.snoozedUntil = null;
         }
       }
@@ -1248,6 +1565,7 @@ export class SmartInboxEngine {
       subject: input.subject ?? '',
       body: input.body ?? '',
       htmlBody: input.htmlBody,
+      attachments: normalizeAttachments(input.attachments),
       inReplyTo: input.inReplyTo,
       references: input.references ? [...input.references] : undefined,
       threadId: input.threadId,
@@ -1256,21 +1574,21 @@ export class SmartInboxEngine {
     };
 
     this.drafts.set(draft.draftId, draft);
-    return { ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] };
+    return this.cloneDraft(draft);
   }
 
   getDraft(draftId: string, ownerId?: string): MailDraft | null {
     const draft = this.drafts.get(draftId);
     if (!draft) return null;
     if (ownerId && draft.ownerId !== ownerId) return null;
-    return { ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] };
+    return this.cloneDraft(draft);
   }
 
   listDrafts(ownerId?: string): MailDraft[] {
     const out: MailDraft[] = [];
     for (const draft of this.drafts.values()) {
       if (ownerId && draft.ownerId !== ownerId) continue;
-      out.push({ ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] });
+      out.push(this.cloneDraft(draft));
     }
     out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     return out;
@@ -1283,6 +1601,45 @@ export class SmartInboxEngine {
       throw new SmartInboxError('OWNER_MISMATCH', `Draft '${draftId}' does not belong to owner '${ownerId}'`, 403);
     }
     return this.drafts.delete(draftId);
+  }
+
+  /**
+   * Patches an existing draft in place, preserving immutable ownership fields and
+   * refreshing `updatedAt`. Enforces strict owner isolation.
+   */
+  updateDraft(draftId: string, ownerId: string, patch: UpdateDraftInput): MailDraft {
+    const draft = this.drafts.get(draftId);
+    if (!draft) {
+      throw new SmartInboxError('DRAFT_NOT_FOUND', `Draft '${draftId}' not found`, 404);
+    }
+    if (draft.ownerId !== ownerId) {
+      throw new SmartInboxError('OWNER_MISMATCH', `Draft '${draftId}' does not belong to owner '${ownerId}'`, 403);
+    }
+
+    if (patch.from !== undefined) {
+      const from = patch.from.trim();
+      if (!from) {
+        throw new SmartInboxError('INVALID_FROM', 'from address is required', 400);
+      }
+      draft.from = from;
+    }
+    if (patch.to !== undefined) draft.to = [...patch.to];
+    if (patch.cc !== undefined) draft.cc = [...patch.cc];
+    if (patch.bcc !== undefined) draft.bcc = [...patch.bcc];
+    if (patch.subject !== undefined) draft.subject = patch.subject;
+    if (patch.body !== undefined) draft.body = patch.body;
+    if (patch.htmlBody !== undefined) {
+      draft.htmlBody = patch.htmlBody;
+    }
+    if (patch.attachments !== undefined) {
+      draft.attachments = normalizeAttachments(patch.attachments);
+    }
+    if (patch.inReplyTo !== undefined) draft.inReplyTo = patch.inReplyTo;
+    if (patch.references !== undefined) draft.references = [...patch.references];
+    if (patch.threadId !== undefined) draft.threadId = patch.threadId;
+
+    draft.updatedAt = this.now().toISOString();
+    return this.cloneDraft(draft);
   }
 
   // ---- Scheduled-Send Queue & Immediate Outbound Dispatch ----
@@ -1300,6 +1657,13 @@ export class SmartInboxEngine {
     if (!Array.isArray(input.to) || input.to.length === 0) {
       throw new SmartInboxError('INVALID_RECIPIENTS', 'At least one "to" recipient is required', 400);
     }
+
+    const draft = input.draftId ? this.drafts.get(input.draftId) : undefined;
+    const inheritedAttachments =
+      input.attachments === undefined && draft && draft.ownerId === input.ownerId.trim()
+        ? draft.attachments
+        : undefined;
+    const effectiveAttachments = input.attachments ?? inheritedAttachments;
 
     const nowDate = this.now();
     if (input.scheduledAt) {
@@ -1320,6 +1684,7 @@ export class SmartInboxEngine {
           subject: input.subject,
           body: input.body,
           htmlBody: input.htmlBody,
+          attachments: normalizeAttachments(effectiveAttachments),
           inReplyTo: input.inReplyTo,
           references: input.references ? [...input.references] : undefined,
           draftId: input.draftId,
@@ -1339,7 +1704,7 @@ export class SmartInboxEngine {
       }
     }
 
-    return this.executeImmediateSend(input, sender);
+    return this.executeImmediateSend({ ...input, attachments: effectiveAttachments }, sender);
   }
 
   cancelScheduledSend(jobId: string, ownerId: string): ScheduledSendJob {
@@ -1391,6 +1756,7 @@ export class SmartInboxEngine {
             subject: job.subject,
             body: job.body,
             htmlBody: job.htmlBody,
+            attachments: job.attachments,
             inReplyTo: job.inReplyTo,
             references: job.references,
             approvalGrantId: job.approvalGrantId,
@@ -1463,6 +1829,7 @@ export class SmartInboxEngine {
       subject: input.subject,
       body: input.body,
       htmlBody: input.htmlBody,
+      attachments: input.attachments,
       messageId: delivery?.messageId,
       inReplyTo: input.inReplyTo,
       references: input.references,
@@ -1545,6 +1912,17 @@ export class SmartInboxEngine {
     return resolvedThreadId;
   }
 
+  private cloneDraft(draft: MailDraft): MailDraft {
+    return {
+      ...draft,
+      to: [...draft.to],
+      cc: [...draft.cc],
+      bcc: [...draft.bcc],
+      references: draft.references ? [...draft.references] : undefined,
+      attachments: cloneAttachments(draft.attachments),
+    };
+  }
+
   private cloneThread(thread: MailThreadSummary): MailThreadSummary {
     return {
       ...thread,
@@ -1553,6 +1931,7 @@ export class SmartInboxEngine {
       messages: thread.messages.map((m) => ({
         ...m,
         references: [...m.references],
+        attachments: cloneAttachments(m.attachments),
         to: m.to.map((addr) => ({ ...addr })),
         cc: m.cc.map((addr) => ({ ...addr })),
         replyTo: m.replyTo.map((addr) => ({ ...addr })),

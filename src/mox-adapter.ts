@@ -1,4 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { resolveMx, resolveTxt } from 'node:dns/promises';
 
 export class MoxAdapterError extends Error {
   readonly code: string;
@@ -25,6 +26,27 @@ export interface MoxSendRequest {
   inReplyTo?: string;
   references?: string[];
   headers?: Record<string, string>;
+  /** Queue metadata propagated to delivery webhooks (`X-Mox-Extra-*` / `Extra`). */
+  Extra?: Record<string, string>;
+  /** Require the SMTP `REQUIRETLS` extension (verified TLS along the delivery path). */
+  RequireTLS?: boolean;
+  /** RFC 3339 timestamp at which the first delivery attempt may start. */
+  FutureRelease?: string;
+  /** Store a copy of the outgoing message in the configured Sent mailbox. */
+  SaveSent?: boolean;
+  /** Alternative representations added as a `multipart/alternative` part. */
+  AlternativeFiles?: MoxFile[];
+  /** Inline files added as a `multipart/related` part (referenced with `cid:`). */
+  InlineFiles?: MoxFile[];
+  /** Files added as a `multipart/mixed` part (downloadable attachments). */
+  AttachedFiles?: MoxFile[];
+  /** camelCase convenience aliases for the mox wire fields above. */
+  extra?: Record<string, string>;
+  requireTls?: boolean;
+  futureRelease?: string;
+  saveSent?: boolean;
+  inlineFiles?: MoxFile[];
+  attachedFiles?: MoxFile[];
 }
 
 export interface MoxSendResult {
@@ -33,6 +55,51 @@ export interface MoxSendResult {
   acceptedAt: string;
   status: 'ACCEPTED';
   provider: 'mox-webapi';
+}
+
+/**
+ * File attached to a `Send` request. `Data` is the Base64-encoded content, per
+ * the mox `webapi.File` wire type.
+ */
+export interface MoxFile {
+  Name?: string;
+  ContentType?: string;
+  ContentID?: string;
+  Data: string;
+}
+
+export interface MoxNameAddress {
+  Name?: string;
+  Address: string;
+}
+
+export interface MoxMimeStructure {
+  ContentType?: string;
+  ContentTypeParams?: Record<string, string>;
+  ContentID?: string;
+  ContentDisposition?: string;
+  Filename?: string;
+  DecodedSize?: number;
+  Parts?: MoxMimeStructure[];
+}
+
+export interface MoxMessageGetResponse {
+  Message?: {
+    From?: MoxNameAddress[];
+    To?: MoxNameAddress[];
+    CC?: MoxNameAddress[];
+    BCC?: MoxNameAddress[];
+    ReplyTo?: MoxNameAddress[];
+    MessageID?: string;
+    InReplyTo?: string;
+    References?: string[];
+    Date?: string;
+    Subject?: string;
+    Text?: string;
+    HTML?: string;
+  };
+  Structure?: MoxMimeStructure;
+  Meta?: Record<string, unknown>;
 }
 
 export interface MoxSuppressionEntry {
@@ -60,6 +127,14 @@ export interface MoxWebApiClientConfig {
   password: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /**
+   * Wire encoding for API calls.
+   *
+   * - `form` (default): real mox `application/x-www-form-urlencoded` with a
+   *   `request=<JSON>` field, as used by `mjl-/mox/webapi.Client`.
+   * - `json`: legacy `application/json` body used by some gateways/proxies.
+   */
+  wireFormat?: 'form' | 'json';
 }
 
 function normalizeMessageId(rawId: string | undefined, domain = 'quantmail.in'): string {
@@ -91,6 +166,7 @@ export class MoxWebApiClient implements MoxClientPort {
   private readonly authHeader: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly wireFormat: 'form' | 'json';
 
   constructor(config: MoxWebApiClientConfig) {
     const trimmedUrl = config.baseUrl.trim().replace(/\/+$/, '');
@@ -104,6 +180,7 @@ export class MoxWebApiClient implements MoxClientPort {
     this.authHeader = `Basic ${Buffer.from(`${config.username}:${config.password}`, 'utf8').toString('base64')}`;
     this.timeoutMs = config.timeoutMs ?? 15_000;
     this.fetchImpl = config.fetchImpl ?? fetch;
+    this.wireFormat = config.wireFormat ?? 'form';
   }
 
   async sendMessage(request: MoxSendRequest): Promise<MoxSendResult> {
@@ -117,15 +194,19 @@ export class MoxWebApiClient implements MoxClientPort {
     const fromDomain = extractDomainFromEmail(request.from);
     const messageId = normalizeMessageId(request.messageId, fromDomain);
     const headers: Array<[string, string]> = [];
-    if (request.inReplyTo) {
-      headers.push(['In-Reply-To', normalizeMessageId(request.inReplyTo, fromDomain)]);
-    }
-    if (request.references && request.references.length > 0) {
-      headers.push(['References', request.references.map((ref) => normalizeMessageId(ref, fromDomain)).join(' ')]);
-    }
     if (request.headers) {
       for (const [key, value] of Object.entries(request.headers)) {
         headers.push([key, value]);
+      }
+    }
+
+    // mox derives `In-Reply-To` from the last element of `References`; send the
+    // RFC 5322 chain natively instead of duplicating both as raw headers.
+    const references = (request.references ?? []).map((ref) => normalizeMessageId(ref, fromDomain));
+    if (request.inReplyTo) {
+      const inReplyTo = normalizeMessageId(request.inReplyTo, fromDomain);
+      if (references[references.length - 1] !== inReplyTo) {
+        references.push(inReplyTo);
       }
     }
 
@@ -139,7 +220,15 @@ export class MoxWebApiClient implements MoxClientPort {
       Text: request.text ?? '',
       HTML: request.html ?? '',
       MessageID: messageId,
+      References: references.length > 0 ? references : undefined,
       Headers: headers,
+      Extra: request.Extra ?? request.extra,
+      RequireTLS: request.RequireTLS ?? request.requireTls,
+      FutureRelease: request.FutureRelease ?? request.futureRelease,
+      SaveSent: request.SaveSent ?? request.saveSent,
+      AlternativeFiles: request.AlternativeFiles,
+      InlineFiles: request.InlineFiles ?? request.inlineFiles,
+      AttachedFiles: request.AttachedFiles ?? request.attachedFiles,
     };
 
     const response = await this.requestJson<{ MessageID?: string; Submissions?: Array<{ QueueMsgID?: number | string }> }>(
@@ -191,15 +280,83 @@ export class MoxWebApiClient implements MoxClientPort {
     };
   }
 
+  async removeSuppression(email: string): Promise<boolean> {
+    const normalized = (parseEmailAddress(email)?.address ?? email).trim().toLowerCase();
+    if (!normalized.includes('@')) {
+      throw new MoxAdapterError('INVALID_EMAIL', `Invalid suppression address '${email}'`, 400);
+    }
+    await this.requestJson('/webapi/v0/SuppressionRemove', 'POST', { EmailAddress: normalized });
+    return true;
+  }
+
+  async isSuppressed(email: string): Promise<boolean> {
+    const normalized = (parseEmailAddress(email)?.address ?? email).trim().toLowerCase();
+    if (!normalized.includes('@')) {
+      throw new MoxAdapterError('INVALID_EMAIL', `Invalid suppression address '${email}'`, 400);
+    }
+    const response = await this.requestJson<{ Present?: boolean }>('/webapi/v0/SuppressionPresent', 'POST', {
+      EmailAddress: normalized,
+    });
+    return response.Present === true;
+  }
+
+  async getMessage(msgId: number): Promise<MoxMessageGetResponse> {
+    assertMessageId(msgId);
+    return this.requestJson<MoxMessageGetResponse>('/webapi/v0/MessageGet', 'POST', { MsgID: msgId });
+  }
+
+  /** Returns the decoded bytes of one MIME part (raw, non-JSON response body). */
+  async getMessagePart(msgId: number, partPath: number[]): Promise<Buffer> {
+    assertMessageId(msgId);
+    if (!Array.isArray(partPath)) {
+      throw new MoxAdapterError('INVALID_PART_PATH', 'Message part path must be an array of part indexes', 400);
+    }
+    for (const index of partPath) {
+      if (!Number.isInteger(index) || index < 0) {
+        throw new MoxAdapterError('INVALID_PART_PATH', 'Message part indexes must be non-negative integers', 400);
+      }
+    }
+    return this.requestRaw('/webapi/v0/MessagePartGet', { MsgID: msgId, PartPath: partPath });
+  }
+
+  async addMessageFlags(msgId: number, flags: string[]): Promise<void> {
+    assertMessageId(msgId);
+    await this.requestJson('/webapi/v0/MessageFlagsAdd', 'POST', {
+      MsgID: msgId,
+      Flags: sanitizeFlags(flags),
+    });
+  }
+
+  async removeMessageFlags(msgId: number, flags: string[]): Promise<void> {
+    assertMessageId(msgId);
+    await this.requestJson('/webapi/v0/MessageFlagsRemove', 'POST', {
+      MsgID: msgId,
+      Flags: sanitizeFlags(flags),
+    });
+  }
+
+  async moveMessage(msgId: number, destMailboxName: string): Promise<void> {
+    assertMessageId(msgId);
+    const destination = destMailboxName?.trim();
+    if (!destination) {
+      throw new MoxAdapterError('INVALID_MAILBOX', 'Destination mailbox name is required', 400);
+    }
+    await this.requestJson('/webapi/v0/MessageMove', 'POST', {
+      MsgID: msgId,
+      DestMailboxName: destination,
+    });
+  }
+
   async healthCheck(): Promise<MoxHealthResult> {
     try {
+      const encoded = this.encodeRequestBody({});
       const response = await this.fetchImpl(`${this.baseUrl}/webapi/v0/SuppressionList`, {
         method: 'POST',
         headers: {
           authorization: this.authHeader,
-          'content-type': 'application/json',
+          'content-type': encoded.contentType,
         },
-        body: '{}',
+        body: encoded.body,
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       return {
@@ -215,25 +372,64 @@ export class MoxWebApiClient implements MoxClientPort {
     }
   }
 
+  /**
+   * Encodes a request the way mox expects it: an `application/x-www-form-urlencoded`
+   * form with a single JSON `request` field. `@` is left literal because it is a
+   * legal form-body character and form decoders treat `%40` and `@` identically,
+   * keeping addresses readable in proxy logs.
+   */
+  private encodeRequestBody(body: unknown): { body: string; contentType: string } {
+    if (this.wireFormat === 'json') {
+      return { body: JSON.stringify(body ?? {}), contentType: 'application/json; charset=utf-8' };
+    }
+    const params = new URLSearchParams({ request: JSON.stringify(body ?? {}) });
+    return {
+      body: params.toString().replace(/%40/gi, '@'),
+      contentType: 'application/x-www-form-urlencoded',
+    };
+  }
+
+  private httpError(method: string, path: string, status: number, text: string): MoxAdapterError {
+    let code = 'MOX_WEBAPI_ERROR';
+    let detail = text.slice(0, 300);
+    try {
+      const parsed = JSON.parse(text) as { Code?: unknown; Message?: unknown };
+      if (typeof parsed.Code === 'string' && parsed.Code.trim()) {
+        code = parsed.Code.trim();
+      }
+      if (typeof parsed.Message === 'string' && parsed.Message.trim()) {
+        detail = parsed.Message.trim();
+      }
+    } catch {
+      // Non-JSON error body: keep the truncated text.
+    }
+    return new MoxAdapterError(
+      code,
+      `Mox WebAPI ${method} ${path} failed with HTTP ${status}: ${detail}`,
+      status >= 400 && status < 600 ? status : 502,
+    );
+  }
+
   private async requestJson<T>(path: string, method: 'GET' | 'POST', body?: unknown): Promise<T> {
+    const encoded = body === undefined ? undefined : this.encodeRequestBody(body);
+    const headers: Record<string, string> = {
+      authorization: this.authHeader,
+      accept: 'application/json',
+    };
+    if (encoded) {
+      headers['content-type'] = encoded.contentType;
+    }
+
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
-      headers: {
-        authorization: this.authHeader,
-        'content-type': 'application/json; charset=utf-8',
-        accept: 'application/json',
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      headers,
+      body: encoded?.body,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
 
     const text = await response.text();
     if (!response.ok) {
-      throw new MoxAdapterError(
-        'MOX_WEBAPI_ERROR',
-        `Mox WebAPI ${method} ${path} failed with HTTP ${response.status}: ${text.slice(0, 300)}`,
-        response.status >= 400 && response.status < 600 ? response.status : 502,
-      );
+      throw this.httpError(method, path, response.status, text);
     }
 
     if (!text.trim()) {
@@ -246,6 +442,43 @@ export class MoxWebApiClient implements MoxClientPort {
       throw new MoxAdapterError('MOX_INVALID_RESPONSE', `Mox WebAPI ${path} returned non-JSON response`, 502);
     }
   }
+
+  private async requestRaw(path: string, body: unknown): Promise<Buffer> {
+    const encoded = this.encodeRequestBody(body);
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        authorization: this.authHeader,
+        'content-type': encoded.contentType,
+        accept: 'text/plain, application/octet-stream',
+      },
+      body: encoded.body,
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      throw this.httpError('POST', path, response.status, text);
+    }
+    return Buffer.from(await response.arrayBuffer());
+  }
+}
+
+function assertMessageId(msgId: number): void {
+  if (!Number.isInteger(msgId) || msgId < 1) {
+    throw new MoxAdapterError('INVALID_MESSAGE_ID', `Mox MsgID must be a positive integer, got '${String(msgId)}'`, 400);
+  }
+}
+
+function sanitizeFlags(flags: string[]): string[] {
+  if (!Array.isArray(flags) || flags.length === 0) {
+    throw new MoxAdapterError('INVALID_FLAGS', 'At least one message flag is required', 400);
+  }
+  const cleaned = flags.map((flag) => flag.trim()).filter(Boolean);
+  if (cleaned.length === 0) {
+    throw new MoxAdapterError('INVALID_FLAGS', 'At least one non-empty message flag is required', 400);
+  }
+  return cleaned;
 }
 
 export interface RecordedMoxDelivery {
@@ -321,6 +554,22 @@ export class InMemoryMoxClient implements MoxClientPort {
     };
     this.suppressions.set(normalized, entry);
     return entry;
+  }
+
+  async removeSuppression(email: string): Promise<boolean> {
+    const normalized = (parseEmailAddress(email)?.address ?? email).trim().toLowerCase();
+    if (!normalized.includes('@')) {
+      throw new MoxAdapterError('INVALID_EMAIL', `Invalid suppression address '${email}'`, 400);
+    }
+    return this.suppressions.delete(normalized);
+  }
+
+  async isSuppressed(email: string): Promise<boolean> {
+    const normalized = (parseEmailAddress(email)?.address ?? email).trim().toLowerCase();
+    if (!normalized.includes('@')) {
+      throw new MoxAdapterError('INVALID_EMAIL', `Invalid suppression address '${email}'`, 400);
+    }
+    return this.suppressions.has(normalized);
   }
 
   async healthCheck(): Promise<MoxHealthResult> {
@@ -423,6 +672,470 @@ export function verifyMoxWebhookSignature(
   }
 
   return { valid: true, algorithm: 'hmac-sha256' };
+}
+
+export interface MoxIncomingWebhookMeta {
+  MsgID?: number;
+  MailFrom: string;
+  MailFromValidated: boolean;
+  MsgFromValidated: boolean;
+  RcptTo: string;
+  DKIMVerifiedDomains: string[];
+  RemoteIP: string;
+  Received?: string;
+  MailboxName: string;
+  Automated: boolean;
+}
+
+/** Parsed `webhook.Incoming` payload (JSON POST body). */
+export interface MoxIncomingWebhook {
+  Version: number;
+  From: MoxNameAddress[];
+  To: MoxNameAddress[];
+  CC: MoxNameAddress[];
+  BCC: MoxNameAddress[];
+  ReplyTo: MoxNameAddress[];
+  Subject: string;
+  MessageID: string;
+  InReplyTo: string;
+  References: string[];
+  Date?: string;
+  Text: string;
+  HTML: string;
+  Structure: MoxMimeStructure;
+  Meta: MoxIncomingWebhookMeta;
+  /** Lowercase aliases mirroring the parsed fields. */
+  from: MoxNameAddress[];
+  to: MoxNameAddress[];
+  subject: string;
+  messageId: string;
+  inReplyTo: string;
+  references: string[];
+  text: string;
+  html: string;
+  structure: MoxMimeStructure;
+  meta: MoxIncomingWebhookMeta;
+  raw: Record<string, unknown>;
+}
+
+/** Parsed `webhook.Outgoing` payload (JSON POST body). */
+export interface MoxOutgoingWebhook {
+  Version: number;
+  Event: string;
+  DSN: boolean;
+  Suppressing: boolean;
+  QueueMsgID: number;
+  FromID: string;
+  MessageID: string;
+  Subject: string;
+  WebhookQueued?: string;
+  SMTPCode?: number;
+  SMTPEnhancedCode?: string;
+  Error?: string;
+  Extra: Record<string, string>;
+  /** True for `delivered`, `relayed`, and `expanded` events. */
+  delivered: boolean;
+  /** True for `failed` and `suppressed` events. */
+  failed: boolean;
+  /** Whether this event should add an address to the suppression list. */
+  shouldSuppress: boolean;
+  /** Addresses (with reasons) that should be persisted as suppressions. */
+  suppressionEntries: MoxSuppressionEntry[];
+  /** Lowercase aliases mirroring the parsed fields. */
+  event: string;
+  dsn: boolean;
+  suppressing: boolean;
+  queueMsgId: number;
+  messageId: string;
+  subject: string;
+  smtpCode?: number;
+  error?: string;
+  extra: Record<string, string>;
+  raw: Record<string, unknown>;
+}
+
+export interface MoxSuppressionSink {
+  addSuppression(entry: {
+    ownerId: string;
+    email: string;
+    reason?: string;
+    source?: string;
+    createdAt?: string;
+  }): unknown;
+}
+
+export interface MoxGatewayAuthOptions {
+  /** Expected static bearer token (`Authorization: Bearer <token>`). */
+  bearerToken?: string;
+  /** Expected HTTP Basic credentials (`Authorization: Basic ...`). */
+  basicAuth?: { username: string; password: string };
+}
+
+export interface MoxGatewayAuthResult {
+  valid: boolean;
+  scheme: 'bearer' | 'basic' | 'none';
+  reason?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function pickValue(source: Record<string, unknown>, ...names: string[]): unknown {
+  const byLower = new Map<string, unknown>();
+  for (const [key, value] of Object.entries(source)) {
+    byLower.set(key.toLowerCase(), value);
+  }
+  for (const name of names) {
+    const value = byLower.get(name.toLowerCase());
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function pickText(source: Record<string, unknown>, ...names: string[]): string {
+  const value = pickValue(source, ...names);
+  if (typeof value === 'string') return value;
+  if (value === undefined || value === null) return '';
+  return String(value);
+}
+
+function pickNumber(source: Record<string, unknown>, ...names: string[]): number | undefined {
+  const value = pickValue(source, ...names);
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  return undefined;
+}
+
+function pickBoolean(source: Record<string, unknown>, ...names: string[]): boolean {
+  const value = pickValue(source, ...names);
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') return /^(?:true|1|yes)$/i.test(value.trim());
+  return false;
+}
+
+function pickStringArray(source: Record<string, unknown>, ...names: string[]): string[] {
+  const value = pickValue(source, ...names);
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map((entry) => entry.trim());
+}
+
+function parseWebhookJson(input: string | Buffer | Record<string, unknown>, label: string): Record<string, unknown> {
+  if (typeof input === 'string' || Buffer.isBuffer(input)) {
+    const text = Buffer.isBuffer(input) ? input.toString('utf8') : input;
+    if (!text.trim()) {
+      throw new MoxAdapterError('INVALID_WEBHOOK_PAYLOAD', `${label} webhook body must not be empty`, 400);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new MoxAdapterError('INVALID_WEBHOOK_PAYLOAD', `${label} webhook body is not valid JSON`, 400);
+    }
+    const record = asRecord(parsed);
+    if (Object.keys(record).length === 0) {
+      throw new MoxAdapterError('INVALID_WEBHOOK_PAYLOAD', `${label} webhook body must be a JSON object`, 400);
+    }
+    return record;
+  }
+  const record = asRecord(input);
+  if (Object.keys(record).length === 0) {
+    throw new MoxAdapterError('INVALID_WEBHOOK_PAYLOAD', `${label} webhook payload must be a non-empty object`, 400);
+  }
+  return record;
+}
+
+function parseMoxNameAddresses(value: unknown): MoxNameAddress[] {
+  if (!Array.isArray(value)) return [];
+  const result: MoxNameAddress[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    const address = pickText(record, 'Address', 'address').trim();
+    if (!address) continue;
+    const name = pickText(record, 'Name', 'name').trim();
+    result.push(name ? { Name: name, Address: address } : { Address: address });
+  }
+  return result;
+}
+
+function parseMoxStructure(value: unknown): MoxMimeStructure {
+  const record = asRecord(value);
+  const params: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(asRecord(pickValue(record, 'ContentTypeParams', 'contentTypeParams')))) {
+    if (typeof entry === 'string') params[key] = entry;
+  }
+  const partsValue = pickValue(record, 'Parts', 'parts');
+  return {
+    ContentType: pickText(record, 'ContentType', 'contentType') || undefined,
+    ContentTypeParams: params,
+    ContentID: pickText(record, 'ContentID', 'contentId') || undefined,
+    ContentDisposition: pickText(record, 'ContentDisposition', 'contentDisposition') || undefined,
+    Filename: pickText(record, 'Filename', 'filename') || undefined,
+    DecodedSize: pickNumber(record, 'DecodedSize', 'decodedSize'),
+    Parts: Array.isArray(partsValue) ? partsValue.map(parseMoxStructure) : [],
+  };
+}
+
+function parseMoxIncomingMeta(value: unknown): MoxIncomingWebhookMeta {
+  const record = asRecord(value);
+  return {
+    MsgID: pickNumber(record, 'MsgID', 'msgId'),
+    MailFrom: pickText(record, 'MailFrom', 'mailFrom'),
+    MailFromValidated: pickBoolean(record, 'MailFromValidated', 'mailFromValidated'),
+    MsgFromValidated: pickBoolean(record, 'MsgFromValidated', 'msgFromValidated'),
+    RcptTo: pickText(record, 'RcptTo', 'rcptTo'),
+    DKIMVerifiedDomains: pickStringArray(record, 'DKIMVerifiedDomains', 'dkimVerifiedDomains'),
+    RemoteIP: pickText(record, 'RemoteIP', 'remoteIp', 'remoteIP'),
+    Received: pickText(record, 'Received', 'received') || undefined,
+    MailboxName: pickText(record, 'MailboxName', 'mailboxName'),
+    Automated: pickBoolean(record, 'Automated', 'automated'),
+  };
+}
+
+/**
+ * Parses the JSON body mox posts to a configured *incoming delivery* webhook
+ * (`webhook.Incoming`). Unknown fields are ignored for forward compatibility.
+ */
+export function parseMoxIncomingWebhook(
+  input: string | Buffer | Record<string, unknown>,
+): MoxIncomingWebhook {
+  const raw = parseWebhookJson(input, 'Mox incoming');
+  const from = parseMoxNameAddresses(pickValue(raw, 'From', 'from'));
+  const to = parseMoxNameAddresses(pickValue(raw, 'To', 'to'));
+  const cc = parseMoxNameAddresses(pickValue(raw, 'CC', 'Cc', 'cc'));
+  const bcc = parseMoxNameAddresses(pickValue(raw, 'BCC', 'Bcc', 'bcc'));
+  const replyTo = parseMoxNameAddresses(pickValue(raw, 'ReplyTo', 'replyTo'));
+  const subject = pickText(raw, 'Subject', 'subject');
+  const messageId = pickText(raw, 'MessageID', 'messageId', 'messageID');
+  const inReplyTo = pickText(raw, 'InReplyTo', 'inReplyTo');
+  const references = pickStringArray(raw, 'References', 'references');
+  const text = pickText(raw, 'Text', 'text');
+  const html = pickText(raw, 'HTML', 'Html', 'html');
+  const structure = parseMoxStructure(pickValue(raw, 'Structure', 'structure'));
+  const meta = parseMoxIncomingMeta(pickValue(raw, 'Meta', 'meta'));
+
+  return {
+    Version: pickNumber(raw, 'Version', 'version') ?? 0,
+    From: from,
+    To: to,
+    CC: cc,
+    BCC: bcc,
+    ReplyTo: replyTo,
+    Subject: subject,
+    MessageID: messageId,
+    InReplyTo: inReplyTo,
+    References: references,
+    Date: pickText(raw, 'Date', 'date') || undefined,
+    Text: text,
+    HTML: html,
+    Structure: structure,
+    Meta: meta,
+    from,
+    to,
+    subject,
+    messageId,
+    inReplyTo,
+    references,
+    text,
+    html,
+    structure,
+    meta,
+    raw,
+  };
+}
+
+const WEBHOOK_EMAIL_RE = /[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+
+function collectSuppressionEmails(extra: Record<string, string>, errorText: string): string[] {
+  const found = new Set<string>();
+  const scan = (value: string): void => {
+    const parsed = parseEmailAddress(value);
+    if (parsed) {
+      found.add(parsed.address.toLowerCase());
+      return;
+    }
+    for (const match of value.matchAll(WEBHOOK_EMAIL_RE)) {
+      const address = match[0]?.trim();
+      if (address) found.add(address.toLowerCase());
+    }
+  };
+  for (const value of Object.values(extra)) {
+    if (typeof value === 'string') scan(value);
+  }
+  if (errorText) scan(errorText);
+  return [...found];
+}
+
+/**
+ * Parses the JSON body mox posts to a configured *outgoing delivery* webhook
+ * (`webhook.Outgoing`) and derives QuantMail suppression-list actions.
+ *
+ * `delivered` clears failure state; `failed`, `suppressed`, and DSN reports
+ * that mox marks as `Suppressing` produce ready-to-persist suppression entries
+ * (the recipient address is recovered from `Extra` or the error text, since the
+ * mox payload itself only carries queue/message identifiers).
+ */
+export function parseMoxOutgoingWebhook(
+  input: string | Buffer | Record<string, unknown>,
+): MoxOutgoingWebhook {
+  const raw = parseWebhookJson(input, 'Mox outgoing');
+  const event = (pickText(raw, 'Event', 'event').trim() || 'unrecognized').toLowerCase();
+  const dsn = pickBoolean(raw, 'DSN', 'dsn') || event === 'dsn';
+  const suppressing = pickBoolean(raw, 'Suppressing', 'suppressing');
+  const smtpCode = pickNumber(raw, 'SMTPCode', 'smtpCode');
+  const errorText = pickText(raw, 'Error', 'error');
+
+  const delivered = event === 'delivered' || event === 'relayed' || event === 'expanded';
+  const failed = event === 'failed' || event === 'suppressed' || (event === 'dsn' && !delivered);
+  const shouldSuppress =
+    event === 'suppressed' ||
+    suppressing ||
+    (failed && (dsn || suppressing || (smtpCode ?? 0) >= 500 || errorText.trim().length > 0)) ||
+    (event === 'dsn' && !delivered && ((smtpCode ?? 0) >= 500 || errorText.trim().length > 0));
+
+  const extra: Record<string, string> = {};
+  for (const [key, value] of Object.entries(asRecord(pickValue(raw, 'Extra', 'extra')))) {
+    if (value === null || value === undefined) continue;
+    extra[key] = typeof value === 'string' ? value : String(value);
+  }
+
+  const suppressionEntries: MoxSuppressionEntry[] = [];
+  if (shouldSuppress) {
+    const reasonBase = event === 'suppressed' ? 'mox-suppressed' : `mox-${event || 'failed'}`;
+    const reasonDetail = [
+      smtpCode !== undefined ? `smtp-${smtpCode}` : undefined,
+      pickText(raw, 'SMTPEnhancedCode', 'smtpEnhancedCode') || undefined,
+      errorText.trim() || undefined,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join(': ');
+    const reason = reasonDetail ? `${reasonBase}: ${reasonDetail}` : reasonBase;
+    const createdAt = new Date().toISOString();
+    for (const email of collectSuppressionEmails(extra, errorText)) {
+      suppressionEntries.push({ email, reason, createdAt });
+    }
+  }
+
+  const queueMsgId = pickNumber(raw, 'QueueMsgID', 'queueMsgId') ?? 0;
+  const messageId = pickText(raw, 'MessageID', 'messageId', 'messageID');
+  const subject = pickText(raw, 'Subject', 'subject');
+
+  return {
+    Version: pickNumber(raw, 'Version', 'version') ?? 0,
+    Event: event,
+    DSN: dsn,
+    Suppressing: suppressing,
+    QueueMsgID: queueMsgId,
+    FromID: pickText(raw, 'FromID', 'fromId', 'fromID'),
+    MessageID: messageId,
+    Subject: subject,
+    WebhookQueued: pickText(raw, 'WebhookQueued', 'webhookQueued') || undefined,
+    SMTPCode: smtpCode,
+    SMTPEnhancedCode: pickText(raw, 'SMTPEnhancedCode', 'smtpEnhancedCode') || undefined,
+    Error: errorText || undefined,
+    Extra: extra,
+    delivered,
+    failed,
+    shouldSuppress,
+    suppressionEntries,
+    event,
+    dsn,
+    suppressing,
+    queueMsgId,
+    messageId,
+    subject,
+    smtpCode,
+    error: errorText || undefined,
+    extra,
+    raw,
+  };
+}
+
+/**
+ * Persists the suppression entries derived from a parsed outgoing webhook into
+ * any sink exposing `addSuppression` (including `SqliteMailStore`). Returns the
+ * number of entries written.
+ */
+export function applyMoxOutgoingWebhookSuppressions(
+  webhook: MoxOutgoingWebhook,
+  sink: MoxSuppressionSink,
+  ownerId: string,
+): number {
+  const owner = ownerId.trim();
+  if (!owner) {
+    throw new MoxAdapterError('INVALID_OWNER_ID', 'ownerId is required to persist suppressions', 400);
+  }
+  if (!webhook.shouldSuppress) return 0;
+  let written = 0;
+  for (const entry of webhook.suppressionEntries) {
+    sink.addSuppression({
+      ownerId: owner,
+      email: entry.email,
+      reason: entry.reason,
+      source: 'mox-webhook',
+      createdAt: entry.createdAt,
+    });
+    written += 1;
+  }
+  return written;
+}
+
+function timingSafeTextEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Optional gateway authentication for webhook endpoints that sit behind a
+ * reverse proxy using a static bearer token or HTTP Basic credentials, in
+ * addition to (or instead of) mox payload HMAC signing.
+ */
+export function verifyMoxWebhookGatewayAuth(
+  authorizationHeader: string | null | undefined,
+  options: MoxGatewayAuthOptions,
+): MoxGatewayAuthResult {
+  const header = authorizationHeader?.trim() ?? '';
+  if (!header) {
+    return { valid: false, scheme: 'none', reason: 'MISSING_AUTHORIZATION' };
+  }
+
+  if (options.bearerToken !== undefined && options.bearerToken !== '') {
+    const match = /^Bearer\s+(.+)$/i.exec(header);
+    if (match?.[1]) {
+      return timingSafeTextEqual(match[1].trim(), options.bearerToken)
+        ? { valid: true, scheme: 'bearer' }
+        : { valid: false, scheme: 'bearer', reason: 'BEARER_TOKEN_MISMATCH' };
+    }
+  }
+
+  if (options.basicAuth) {
+    const match = /^Basic\s+(.+)$/i.exec(header);
+    if (match?.[1]) {
+      let decoded = '';
+      try {
+        decoded = Buffer.from(match[1].trim(), 'base64').toString('utf8');
+      } catch {
+        return { valid: false, scheme: 'basic', reason: 'MALFORMED_BASIC_CREDENTIALS' };
+      }
+      const separator = decoded.indexOf(':');
+      if (separator < 0) {
+        return { valid: false, scheme: 'basic', reason: 'MALFORMED_BASIC_CREDENTIALS' };
+      }
+      const username = decoded.slice(0, separator);
+      const password = decoded.slice(separator + 1);
+      const valid =
+        timingSafeTextEqual(username, options.basicAuth.username) &&
+        timingSafeTextEqual(password, options.basicAuth.password);
+      return valid
+        ? { valid: true, scheme: 'basic' }
+        : { valid: false, scheme: 'basic', reason: 'BASIC_CREDENTIALS_MISMATCH' };
+    }
+    return { valid: false, scheme: 'basic', reason: 'MISSING_BASIC_CREDENTIALS' };
+  }
+
+  return { valid: false, scheme: 'none', reason: 'NO_GATEWAY_AUTH_CONFIGURED' };
 }
 
 export interface ParsedEmailAddress {
@@ -1386,5 +2099,101 @@ export function evaluateDomainDnsRecords(
     checks,
     tlsRpt,
     evaluatedAt: new Date().toISOString(),
+  };
+}
+
+export interface MoxResolvedDnsRecords {
+  mx: Array<{ priority: number; exchange: string }>;
+  spf: string[];
+  dkim: string[];
+  dmarc: string[];
+  mtaSts: string[];
+}
+
+export interface MoxLiveDomainDnsReport extends DomainDnsReadinessReport {
+  selector: string;
+  resolvedRecords: MoxResolvedDnsRecords;
+  /** Per-query DNS failures (ENOTFOUND/ENODATA are expected for missing records). */
+  lookupErrors: string[];
+}
+
+async function queryMx(domain: string, errors: string[]): Promise<Array<{ priority: number; exchange: string }>> {
+  try {
+    const records = await resolveMx(domain);
+    return records.map((record) => ({ priority: record.priority, exchange: record.exchange }));
+  } catch (err) {
+    errors.push(`MX ${domain}: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
+async function queryTxt(name: string, errors: string[]): Promise<string[]> {
+  try {
+    const rows = await resolveTxt(name);
+    // A TXT record is returned as an array of character-string chunks.
+    return rows.map((chunks) => chunks.join(''));
+  } catch (err) {
+    errors.push(`TXT ${name}: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
+/**
+ * Resolves a domain's live DNS records with Node's built-in `node:dns/promises`
+ * resolver and feeds them directly into `evaluateDomainDnsRecords`.
+ *
+ * Queries: apex MX, apex TXT (SPF + TLS-RPT), `_dmarc.<domain>` TXT,
+ * `_mta-sts.<domain>` TXT, and `<selector>._domainkey.<domain>` TXT. Missing
+ * records are treated as absent (a failing check) rather than as an error.
+ */
+export async function resolveDomainDnsLive(
+  domain: string,
+  selector = 'mox',
+): Promise<MoxLiveDomainDnsReport> {
+  const normalizedDomain = domain.trim().toLowerCase().replace(/\.$/, '');
+  if (!normalizedDomain || !FQDN_RE.test(normalizedDomain)) {
+    throw new MoxAdapterError('INVALID_DOMAIN', `Invalid domain name '${domain}'`, 400);
+  }
+  const normalizedSelector = selector.trim();
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62})$/.test(normalizedSelector)) {
+    throw new MoxAdapterError('INVALID_DKIM_SELECTOR', `Invalid DKIM selector '${selector}'`, 400);
+  }
+
+  const lookupErrors: string[] = [];
+  const [mx, apexTxt, dmarcTxt, mtaStsTxt, dkimTxt] = await Promise.all([
+    queryMx(normalizedDomain, lookupErrors),
+    queryTxt(normalizedDomain, lookupErrors),
+    queryTxt(`_dmarc.${normalizedDomain}`, lookupErrors),
+    queryTxt(`_mta-sts.${normalizedDomain}`, lookupErrors),
+    queryTxt(`${normalizedSelector}._domainkey.${normalizedDomain}`, lookupErrors),
+  ]);
+
+  const spf = apexTxt.filter((record) => /^v=spf1(?:\s|$)/i.test(record));
+  const dmarc = dmarcTxt.filter((record) => /^v=DMARC1(?:\s*;|$)/i.test(record));
+  const mtaSts = mtaStsTxt.filter((record) => /^v=STSv1(?:\s*;|$)/i.test(record));
+  const dkimRecord = dkimTxt.find((record) => /^v=DKIM1(?:\s*;|$)/i.test(record)) ?? dkimTxt[0];
+
+  const records: DomainDnsRecordsInput = {
+    mx,
+    spf,
+    dmarc,
+    mtaSts,
+  };
+  if (dkimRecord) {
+    records.dkim = { selector: normalizedSelector, record: dkimRecord };
+  }
+
+  const report = evaluateDomainDnsRecords(normalizedDomain, records);
+  return {
+    ...report,
+    selector: normalizedSelector,
+    resolvedRecords: {
+      mx,
+      spf,
+      dkim: dkimRecord ? [dkimRecord] : [],
+      dmarc,
+      mtaSts,
+    },
+    lookupErrors,
   };
 }

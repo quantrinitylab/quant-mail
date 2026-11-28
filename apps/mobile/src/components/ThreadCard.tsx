@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Archive, Clock, Mail, ShieldAlert, ShieldCheck, Star, Trash2 } from 'lucide-react-native';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { colors } from '../theme/colors';
@@ -37,6 +37,11 @@ const CATEGORY_LABELS: Record<string, string> = {
 export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): React.ReactNode {
   const [actionsOpen, setActionsOpen] = useState(false);
   const translateX = useRef(new rn.Animated.Value(0)).current;
+  const actionRef = useRef(onAction);
+
+  useEffect(() => {
+    actionRef.current = onAction;
+  }, [onAction]);
 
   useEffect(() => {
     translateX.setValue(0);
@@ -62,12 +67,12 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
         },
         onPanResponderRelease: (_event: any, gesture: any) => {
           if (gesture.dx > 96) {
-            onAction('archive', thread);
+            actionRef.current('archive', thread);
             settle();
             return;
           }
           if (gesture.dx < -96) {
-            onAction('trash', thread);
+            actionRef.current('trash', thread);
             settle();
             return;
           }
@@ -466,3 +471,4 @@ const styles = StyleSheet.create({
     fontWeight: typography.fontWeights.medium,
   },
 });
+

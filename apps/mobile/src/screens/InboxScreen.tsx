@@ -321,13 +321,13 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
   return (
     <View style={styles.screen}>
+      {renderHeader()}
       <FlatList
         data={threads}
         keyExtractor={(item: Thread) => item.threadId}
         renderItem={({ item }: { item: Thread }) => (
           <ThreadCard thread={item} onPress={openThread} onAction={handleAction} />
         )}
-        ListHeaderComponent={renderHeader()}
         ListEmptyComponent={
           !loading ? (
             <View style={styles.empty}>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+﻿import React, { useEffect, useMemo, useRef } from 'react';
 import { Alert, StyleSheet, Text, View } from 'react-native';
 import { sanitizeMailHtml } from '@quant-os/quant-mail';
 import { colors } from '../theme/colors';
@@ -102,7 +102,7 @@ function decodeEntities(input: string): string {
 }
 
 function readAttr(attrs: string, name: string): string | null {
-  const pattern = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const pattern = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
   const match = pattern.exec(attrs);
   if (!match) return null;
   const value = match[1] ?? match[2] ?? match[3] ?? '';
@@ -160,6 +160,16 @@ function parseHtml(html: string): ParsedDocument {
       runs.push({ text, style });
       runKey = key;
     }
+  };
+
+  const appendBreak = (): void => {
+    if (skipDepth > 0) return;
+    if (preDepth > 0) {
+      codeBuffer += '\n';
+      return;
+    }
+    runs.push({ text: '\n', style: currentStyle() });
+    runKey = '';
   };
 
   const pushBlock = (block: Block): void => {
@@ -242,7 +252,7 @@ function parseHtml(html: string): ParsedDocument {
       }
 
       if (tag === 'br') {
-        if (!closing) append('\n');
+        if (!closing) appendBreak();
       } else if (tag === 'hr') {
         if (!closing) {
           flush();
@@ -346,9 +356,15 @@ export function HtmlMessageView({
     return { document, blocked: trackerScan.blockedTrackersCount ?? trackerScan.blockedImages ?? 0 };
   }, [html, text, allowRemoteImages]);
 
+  const blockedCallback = useRef<((count: number) => void) | undefined>(onBlockedImagesChange);
+
   useEffect(() => {
-    if (onBlockedImagesChange) onBlockedImagesChange(prepared.blocked ?? 0);
-  }, [prepared.blocked, onBlockedImagesChange]);
+    blockedCallback.current = onBlockedImagesChange;
+  }, [onBlockedImagesChange]);
+
+  useEffect(() => {
+    if (blockedCallback.current) blockedCallback.current(prepared.blocked ?? 0);
+  }, [prepared.blocked]);
 
   const handleLink = async (url: string): Promise<void> => {
     if (onOpenLink) {
@@ -569,3 +585,5 @@ const styles = StyleSheet.create({
     marginTop: spacing.sm,
   },
 });
+
+

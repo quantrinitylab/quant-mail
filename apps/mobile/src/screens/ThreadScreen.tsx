@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+﻿import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -401,6 +401,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           <Text style={styles.noMessages}>This thread has no message bodies.</Text>
         ) : (
           messages.map((message) => {
+            const messageKey = message.id || message.messageId;
             const badge = authBadgeOf(message);
             const badgeColor =
               badge.state === 'verified'
@@ -408,12 +409,12 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 : badge.state === 'failed'
                   ? colors.security.phishing
                   : colors.security.neutral;
-            const expanded = expandedRecipients[message.id] === true;
+            const expanded = expandedRecipients[messageKey] === true;
             const to = recipientListOf(message);
             const cc = ccListOf(message);
             const recipients = [...to, ...cc];
             return (
-              <View key={message.id || message.messageId} style={styles.messageCard}>
+              <View key={messageKey} style={styles.messageCard}>
                 <View style={styles.messageHeader}>
                   <View style={[styles.messageAvatar, { backgroundColor: avatarColor(senderAddressOf(message)) }]}>
                     <Text style={styles.messageInitials}>{initialsFor(senderNameOf(message))}</Text>
@@ -434,7 +435,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                     onPress={() =>
                       setExpandedRecipients((current) => ({
                         ...current,
-                        [message.id]: !expanded,
+                        [messageKey]: !expanded,
                       }))
                     }
                     accessibilityRole="button"
@@ -463,7 +464,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                   html={message.htmlBody}
                   text={message.body}
                   allowRemoteImages={allowRemoteImages}
-                  onBlockedImagesChange={(count) => noteBlocked(message.id, count)}
+                  onBlockedImagesChange={(count) => noteBlocked(messageKey, count)}
                 />
 
                 {message.attachments && message.attachments.length > 0 ? (
@@ -966,3 +967,4 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.xs,
   },
 });
+

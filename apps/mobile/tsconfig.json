@@ -1,4 +1,4 @@
-{
+﻿{
   "compilerOptions": {
     "target": "esnext",
     "module": "esnext",
@@ -15,8 +15,8 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["src/*"],
-      "@quant-os/quant-mail": ["../../dist/src/index.d.ts"],
-      "@quant-os/quant-mail/*": ["../../dist/src/*"]
+      "@quant-os/quant-mail": ["../../src/index.ts"],
+      "@quant-os/quant-mail/*": ["../../src/*"]
     }
   },
   "include": [
@@ -27,3 +27,4 @@
     "node_modules"
   ]
 }
+

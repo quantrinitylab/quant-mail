@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+﻿import React, { useEffect, useMemo, useRef } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Archive, Clock, Inbox, Mail, Send, Trash2, AlertTriangle } from 'lucide-react-native';
 import { colors } from '../theme/colors';
@@ -42,7 +42,10 @@ const FOLDER_META: Record<Folder, { label: string; Icon: any }> = {
 const PROVIDER_LABELS: Record<string, string> = {
   QUANT_MOX: 'Quant Mox',
   GMAIL: 'Gmail',
+  GMAIL_OAUTH: 'Gmail',
   OUTLOOK: 'Outlook',
+  OUTLOOK_GRAPH: 'Outlook',
+  CUSTOM_IMAP: 'Custom IMAP',
   IMAP: 'IMAP',
   CUSTOM: 'Custom',
 };
@@ -367,3 +370,4 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
 });
+

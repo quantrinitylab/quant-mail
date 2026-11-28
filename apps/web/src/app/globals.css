@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   --obsidian: #000000;
   --card: #16181c;
   --card-hover: #1a1d21;
@@ -324,9 +324,11 @@ a:hover {
 .account-meta {
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .account-name {
+  display: block;
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
@@ -335,6 +337,7 @@ a:hover {
 }
 
 .account-addr {
+  display: block;
   font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
@@ -999,6 +1002,9 @@ a:hover {
   flex: 1;
   overflow-y: auto;
   padding: 16px 18px 28px;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
 }
 
 .audit {
@@ -1302,8 +1308,15 @@ a:hover {
 }
 
 .chip.ghost {
-  color: var(--muted);
+  color: var(--dim);
   border-style: dashed;
+  background: transparent;
+}
+
+.chip[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
 }
 
 .reply-body {
@@ -1463,6 +1476,11 @@ a:hover {
   resize: vertical;
   min-height: 120px;
   line-height: 1.55;
+}
+
+.select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .select {
@@ -1648,6 +1666,11 @@ a:hover {
 
 .attach-pill span {
   flex: 1;
+}
+
+.attach-pill .badge {
+  flex: none;
+}
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1751,6 +1774,11 @@ a:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.palette-item .kbd {
+  flex: none;
+  margin-left: auto;
 }
 
 .palette-item[aria-selected='true'],

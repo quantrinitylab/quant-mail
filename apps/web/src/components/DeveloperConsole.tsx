@@ -112,6 +112,14 @@ const FALLBACK_TEMPLATES: EmailTemplate[] = [
   updatedAt: new Date(0).toISOString(),
 }));
 
+const DNS_LABELS: Record<string, string> = {
+  mx: 'MX',
+  spf: 'SPF',
+  dkim: 'DKIM',
+  dmarc: 'DMARC',
+  mtaSts: 'MTA-STS',
+};
+
 function renderSample(template: EmailTemplate): string {
   const samples = TEMPLATE_SAMPLES[template.id] ?? {};
   let html = template.html;
@@ -928,7 +936,7 @@ await resend.emails.send({
                       const check = dnsReport.checks[key];
                       return (
                         <div key={key} className="dns-check">
-                          <span className="dns-key">{key}</span>
+                          <span className="dns-key">{DNS_LABELS[key] ?? key}</span>
                           <span className={`badge ${check.status === 'pass' ? 'safe' : check.status === 'warn' ? 'warn' : 'danger'}`}>
                             {check.status} {check.score}/{check.maxScore}
                           </span>
@@ -1102,7 +1110,9 @@ await resend.emails.send({
             <div>
               <div className="section-head">
                 <h3>Suppression list</h3>
-                <span className="badge neutral">{suppressions.length} addresses</span>
+                <span className="badge neutral">
+                  {suppressions.length} address{suppressions.length === 1 ? '' : 'es'}
+                </span>
               </div>
               <div className="card-row" style={{ marginBottom: 10 }}>
                 <input

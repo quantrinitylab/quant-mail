@@ -18,7 +18,6 @@ import {
   AiAssistRequest,
   DraftSaveInput,
   SendEmailInput,
-  Thread,
 } from '../types';
 import { apiClient } from '../lib/api-client';
 import {
@@ -1233,3 +1232,4 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
   },
 });
+

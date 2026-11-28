@@ -45,10 +45,10 @@ jobs:
         with:
           version: '10.28.1'
 
-      - name: Setup Node.js 24 & pnpm cache
+      - name: Setup Node.js 22 & pnpm cache
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
           cache: 'pnpm'
 
       - name: Install dependencies

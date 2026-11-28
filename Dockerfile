@@ -3,7 +3,7 @@ FROM node:24-alpine AS builder
 WORKDIR /app
 COPY package.json tsconfig.json ./
 COPY src ./src
-RUN npx --yes typescript@5.9.3 -p tsconfig.json
+RUN npm install typescript@5.9.3 && npx tsc -p tsconfig.json
 
 FROM node:24-alpine AS runtime
 WORKDIR /app

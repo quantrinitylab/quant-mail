@@ -1,10 +1,48 @@
-name: quant-mail CI
+name: QuantMail CI
+
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: quant-mail-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  quant-ci:
-    uses: quantrinitylab/quant-platform/.github/workflows/reusable-quant-ci.yml@main
-    with:
-      repo_name: quant-mail
+  test:
+    name: Test & Build QuantMail
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.1
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Run Vitest unit & integration tests
+        run: pnpm test
+
+      - name: Build production bundle
+        run: pnpm run build
+
+      - name: Test Docker container build
+        run: docker build -t quant-mail:test .

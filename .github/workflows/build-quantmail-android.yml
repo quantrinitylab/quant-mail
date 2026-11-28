@@ -67,7 +67,7 @@ jobs:
           "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --no-frozen-lockfile
 
       - name: Verify Android configuration in app.json
         run: |

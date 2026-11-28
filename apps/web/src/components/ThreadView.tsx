@@ -1,0 +1,605 @@
+'use client';
+
+import {
+  Archive,
+  ArrowLeft,
+  ChevronDown,
+  Clock3,
+  Download,
+  FileText,
+  Flag,
+  Mail,
+  MailOpen,
+  Paperclip,
+  Reply,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  MAIL_CATEGORIES,
+  aiReplySuggestions,
+  aiSummarize,
+  type MailAttachment,
+  type MailCategory,
+  type MailThreadSummary,
+  type StoredMailMessage,
+} from '@/lib/api';
+
+export type NotifyKind = 'info' | 'ok' | 'error';
+
+interface ThreadViewProps {
+  thread: MailThreadSummary | null;
+  loading: boolean;
+  error: string | null;
+  category: MailCategory | '';
+  onBack: () => void;
+  onPatch: (patch: { unread?: boolean; flagged?: boolean }, message: string) => void;
+  onArchive: () => void;
+  onDelete: () => void;
+  onSnooze: (minutes: number) => void;
+  onCategory: (category: MailCategory) => void;
+  onReplySend: (body: string) => Promise<void>;
+  onReplyDraft: (body: string) => Promise<void>;
+  notify: (message: string, kind?: NotifyKind) => void;
+}
+
+function formatStamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / Math.pow(1024, exponent);
+  return `${value >= 10 || exponent === 0 ? Math.round(value) : value.toFixed(1)} ${units[exponent]}`;
+}
+
+function initials(value: string): string {
+  const clean = value.split('<')[0]?.trim() || value;
+  const parts = clean.split(/[\s.]+/).filter(Boolean);
+  const first = parts[0]?.[0] ?? '?';
+  const second = parts.length > 1 ? parts[parts.length - 1]?.[0] ?? '' : '';
+  return `${first}${second}`.toUpperCase();
+}
+
+const DOC_WRAPPER = (inner: string): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px; line-height: 1.6; color: #16181c; padding: 16px 18px 20px;
+    overflow-wrap: anywhere;
+  }
+  img { max-width: 100%; height: auto; }
+  table { max-width: 100%; }
+  a { color: #0b72b8; }
+  pre { white-space: pre-wrap; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
+  blockquote { margin: 0 0 0 12px; padding-left: 12px; border-left: 2px solid #d5d9dd; color: #5b6169; }
+</style></head><body>${inner}</body></html>`;
+
+function bodyFor(message: StoredMailMessage): { mode: 'html' | 'text'; content: string } {
+  if (message.htmlBody && message.htmlBody.trim()) {
+    return { mode: 'html', content: DOC_WRAPPER(message.htmlBody) };
+  }
+  const text = message.body?.trim() ? message.body : '(empty message body)';
+  return { mode: 'text', content: text };
+}
+
+function auditClass(thread: MailThreadSummary): 'safe' | 'warn' | 'danger' {
+  if (thread.phishingVerdict === 'PHISHING') return 'danger';
+  if (thread.phishingVerdict === 'SUSPICIOUS' || thread.highestPhishingRiskScore >= 45) return 'warn';
+  return 'safe';
+}
+
+export default function ThreadView({
+  thread,
+  loading,
+  error,
+  category,
+  onBack,
+  onPatch,
+  onArchive,
+  onDelete,
+  onSnooze,
+  onCategory,
+  onReplySend,
+  onReplyDraft,
+  notify,
+}: ThreadViewProps) {
+  const [replyBody, setReplyBody] = useState('');
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [summary, setSummary] = useState<{ summary: string; keyPoints: string[] } | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const replyRef = useRef<HTMLTextAreaElement | null>(null);
+  const threadId = thread?.threadId ?? null;
+
+  useEffect(() => {
+    setReplyBody('');
+    setSuggestions([]);
+    setSummary(null);
+    setSnoozeOpen(false);
+  }, [threadId]);
+
+  useEffect(() => {
+    if (!threadId) return;
+    let cancelled = false;
+    setSuggestionsLoading(true);
+    aiReplySuggestions({ threadId })
+      .then((items) => {
+        if (!cancelled) setSuggestions(items.slice(0, 3));
+      })
+      .catch(() => {
+        if (!cancelled) setSuggestions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSuggestionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId]);
+
+  const messages = thread?.messages ?? [];
+
+  const primaryMessage = useMemo(() => messages[messages.length - 1] ?? null, [messages]);
+
+  const runSummarize = useCallback(async () => {
+    if (!threadId || summaryLoading) return;
+    if (summary) {
+      setSummary(null);
+      return;
+    }
+    setSummaryLoading(true);
+    try {
+      const result = await aiSummarize({ threadId });
+      setSummary({ summary: result.summary, keyPoints: result.keyPoints });
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : 'Summary failed', 'error');
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, [notify, summary, summaryLoading, threadId]);
+
+  const submitReply = useCallback(
+    async (mode: 'send' | 'draft') => {
+      if (!thread || busy) return;
+      const body = replyBody.trim();
+      if (!body) {
+        notify('Write a reply first.', 'error');
+        replyRef.current?.focus();
+        return;
+      }
+      setBusy(true);
+      try {
+        if (mode === 'send') await onReplySend(body);
+        else await onReplyDraft(body);
+        setReplyBody('');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, notify, onReplyDraft, onReplySend, replyBody, thread],
+  );
+
+  const downloadAttachment = useCallback(
+    (attachment: MailAttachment) => {
+      if (attachment.contentBase64) {
+        const anchor = document.createElement('a');
+        anchor.href = `data:${attachment.contentType || 'application/octet-stream'};base64,${attachment.contentBase64}`;
+        anchor.download = attachment.filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        return;
+      }
+      notify('Attachment payload is not retained in thread metadata.', 'error');
+    },
+    [notify],
+  );
+
+  if (loading) {
+    return (
+      <section className="pane reader" aria-label="Reading pane">
+        <div className="reader-head">
+          <div className="reader-head-top">
+            <button type="button" className="act" onClick={onBack} aria-label="Back to list">
+              <ArrowLeft size={16} aria-hidden />
+            </button>
+            <div className="reader-title-wrap">
+              <div className="skeleton" style={{ height: 16, width: '55%', borderRadius: 4 }} />
+              <div className="skeleton" style={{ height: 10, width: '35%', borderRadius: 4, marginTop: 6 }} />
+            </div>
+          </div>
+        </div>
+        <div className="reader-scroll">
+          <div className="skeleton" style={{ height: 64, borderRadius: 10, marginBottom: 16 }} />
+          <div className="skeleton" style={{ height: 210, borderRadius: 12 }} />
+        </div>
+      </section>
+    );
+  }
+
+  if (error) {
+    return (
+      <section className="pane reader" aria-label="Reading pane">
+        <div className="reader-empty">
+          <div className="reader-empty-mark">
+            <ShieldAlert size={26} aria-hidden />
+          </div>
+          <h2>Thread unavailable</h2>
+          <p>{error}</p>
+          <button type="button" className="btn ghost" onClick={onBack}>
+            Back to list
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!thread) {
+    return (
+      <section className="pane reader" aria-label="Reading pane">
+        <div className="reader-empty">
+          <div className="reader-empty-mark">
+            <Mail size={26} aria-hidden />
+          </div>
+          <h2>Select a thread</h2>
+          <p>
+            Sovereign Obsidian reading pane. Messages render in a sandboxed frame and every thread carries a
+            phishing audit verdict before you open it.
+          </p>
+          <div className="reader-kbd">
+            <span>
+              <kbd>c</kbd> compose
+            </span>
+            <span>
+              <kbd>r</kbd> reply
+            </span>
+            <span>
+              <kbd>e</kbd> archive
+            </span>
+            <span>
+              <kbd>#</kbd> delete
+            </span>
+            <span>
+              <kbd>Ctrl</kbd>
+              <kbd>K</kbd> palette
+            </span>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  const safety = auditClass(thread);
+  const subject = thread.subject || '(no subject)';
+  const attachments = primaryMessage?.attachments ?? [];
+
+  return (
+    <section className="pane reader" aria-label="Reading pane">
+      <div className="reader-head">
+        <div className="reader-head-top">
+          <button type="button" className="act" onClick={onBack} aria-label="Back to list">
+            <ArrowLeft size={16} aria-hidden />
+          </button>
+          <div className="reader-title-wrap">
+            <h2 className="reader-title" title={subject}>
+              {subject}
+            </h2>
+            <div className="reader-sub">
+              <span>{thread.participants.join(', ') || thread.primarySender}</span>
+              <span aria-hidden>-</span>
+              <span>
+                {thread.messageCount} {thread.messageCount === 1 ? 'message' : 'messages'}
+              </span>
+              <span className="badge neutral">{thread.category.toLowerCase()}</span>
+              {thread.flagged ? <span className="badge mox">flagged</span> : null}
+            </div>
+          </div>
+        </div>
+
+        <div className="actionbar">
+          <button type="button" className="act" onClick={onArchive} title="Archive (e)">
+            <Archive size={15} aria-hidden />
+            <span className="label">Archive</span>
+          </button>
+          <button
+            type="button"
+            className={`act mox${thread.flagged ? ' active' : ''}`}
+            onClick={() => onPatch({ flagged: !thread.flagged }, thread.flagged ? 'Flag removed' : 'Thread flagged')}
+            title="Flag"
+          >
+            <Flag size={15} aria-hidden />
+            <span className="label">{thread.flagged ? 'Flagged' : 'Flag'}</span>
+          </button>
+          <button
+            type="button"
+            className={`act${thread.unread ? ' active' : ''}`}
+            onClick={() => onPatch({ unread: !thread.unread }, thread.unread ? 'Marked read' : 'Marked unread')}
+            title="Toggle unread"
+          >
+            {thread.unread ? <Mail size={15} aria-hidden /> : <MailOpen size={15} aria-hidden />}
+            <span className="label">{thread.unread ? 'Unread' : 'Read'}</span>
+          </button>
+          <div style={{ position: 'relative' }}>
+            <button
+              type="button"
+              className={`act${snoozeOpen ? ' active' : ''}`}
+              onClick={() => setSnoozeOpen((open) => !open)}
+              title="Snooze"
+            >
+              <Clock3 size={15} aria-hidden />
+              <span className="label">Snooze</span>
+              <ChevronDown size={12} aria-hidden />
+            </button>
+            {snoozeOpen ? (
+              <div className="account-list" style={{ position: 'absolute', top: 34, left: 0, width: 176, zIndex: 20 }}>
+                {[
+                  { label: 'Later today (+1h)', minutes: 60 },
+                  { label: 'Tomorrow 9AM', minutes: -1 },
+                  { label: 'Next week', minutes: 60 * 24 * 7 },
+                ].map((option) => (
+                  <button
+                    key={option.label}
+                    type="button"
+                    className="account-option"
+                    onClick={() => {
+                      onSnooze(option.minutes);
+                      setSnoozeOpen(false);
+                    }}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+          <button type="button" className="act danger" onClick={onDelete} title="Delete (#)">
+            <Trash2 size={15} aria-hidden />
+            <span className="label">Delete</span>
+          </button>
+          <span className="act-spacer" />
+          <select
+            className="act-select"
+            value={category || thread.category}
+            aria-label="Train Smart Inbox category"
+            onChange={(event) => onCategory(event.target.value as MailCategory)}
+            title="Train Smart Inbox category"
+          >
+            {MAIL_CATEGORIES.map((item) => (
+              <option key={item} value={item}>
+                {item.charAt(0) + item.slice(1).toLowerCase()}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="reader-scroll">
+        <div className={`audit ${safety}`}>
+          <span className="audit-icon">
+            {safety === 'safe' ? <ShieldCheck size={17} aria-hidden /> : <ShieldAlert size={17} aria-hidden />}
+          </span>
+          <div className="audit-body">
+            <div className="audit-title">
+              Security audit
+              <span className={`badge ${safety === 'safe' ? 'safe' : safety === 'warn' ? 'warn' : 'danger'}`}>
+                {thread.phishingVerdict.toLowerCase()}
+              </span>
+            </div>
+            <div className="audit-desc">
+              {thread.phishingVerdict === 'SAFE'
+                ? 'No spoofing, lookalike domain, or credential-harvest signals detected in this thread.'
+                : 'Sender authentication or link reputation needs attention. Inspect links before acting.'}
+            </div>
+          </div>
+          <span className="audit-score">risk {thread.highestPhishingRiskScore}</span>
+        </div>
+
+        <div className="reply" style={{ marginTop: 0, marginBottom: 14 }}>
+          <div className="reply-head">
+            <Sparkles size={14} className="spark" aria-hidden />
+            Quanty
+            <span className="act-spacer" />
+            <button type="button" className="tool" onClick={runSummarize} disabled={summaryLoading}>
+              {summaryLoading ? <span className="spinner" aria-hidden /> : null}
+              {summary ? 'Hide summary' : 'Summarize thread'}
+            </button>
+          </div>
+          {summary ? (
+            <div className="reply-body">
+              <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: 'var(--muted)' }}>{summary.summary}</p>
+              {summary.keyPoints.length > 0 ? (
+                <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, color: '#c9ced3' }}>
+                  {summary.keyPoints.map((point, index) => (
+                    <li key={`${index}-${point.slice(0, 12)}`}>{point}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="msg-list">
+          {messages.map((message) => {
+            const rendered = bodyFor(message);
+            const attachmentCount = message.attachments?.length ?? 0;
+            return (
+              <article key={message.id} className="msg">
+                <div className="msg-head">
+                  <span className="msg-avatar" aria-hidden>
+                    {initials(message.from.name || message.from.address)}
+                  </span>
+                  <div className="msg-ident">
+                    <div className="msg-from">
+                      {message.from.name || message.from.address}
+                      {message.phishing.verdict !== 'SAFE' ? (
+                        <span className="badge warn">{message.phishing.verdict.toLowerCase()}</span>
+                      ) : null}
+                      {attachmentCount > 0 ? (
+                        <span className="badge neutral">
+                          <Paperclip size={10} aria-hidden />
+                          {attachmentCount}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="msg-addr">{message.from.address}</div>
+                  </div>
+                  <span className="msg-date">{formatStamp(message.date)}</span>
+                </div>
+                {rendered.mode === 'html' ? (
+                  <div className="msg-body-html frame-wrap">
+                    <iframe
+                      className="mail-frame"
+                      sandbox="allow-popups"
+                      referrerPolicy="no-referrer"
+                      title={`Message body from ${message.from.address}`}
+                      srcDoc={rendered.content}
+                      style={{ height: 340 }}
+                    />
+                  </div>
+                ) : (
+                  <div className="msg-body">{rendered.content}</div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+
+        {attachments.length > 0 ? (
+          <div className="attachments">
+            <div className="attachments-head">
+              <Paperclip size={12} aria-hidden />
+              Attachments
+            </div>
+            {attachments.map((attachment) => (
+              <div key={attachment.id} className="attachment-row">
+                <span className="attachment-icon">
+                  <FileText size={14} aria-hidden />
+                </span>
+                <div className="attachment-meta">
+                  <div className="attachment-name" title={attachment.filename}>
+                    {attachment.filename}
+                  </div>
+                  <div className="attachment-size">
+                    {attachment.contentType} - {formatBytes(attachment.sizeBytes)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="attachment-dl"
+                  onClick={() => downloadAttachment(attachment)}
+                  title="Download attachment"
+                >
+                  <Download size={12} aria-hidden />
+                  Download
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="reply">
+          <div className="reply-head">
+            <Reply size={14} aria-hidden />
+            Reply to {thread.primarySender.split('<')[0]?.trim() || 'sender'}
+          </div>
+          <div className="reply-chips">
+            {suggestionsLoading && suggestions.length === 0 ? (
+              <span className="chip ghost">Quanty is drafting smart replies...</span>
+            ) : null}
+            {suggestions.map((suggestion) => (
+              <button
+                key={suggestion}
+                type="button"
+                className="chip"
+                onClick={() => {
+                  setReplyBody(suggestion);
+                  replyRef.current?.focus();
+                }}
+              >
+                <Sparkles size={11} aria-hidden />
+                <span>{suggestion}</span>
+              </button>
+            ))}
+            {!suggestionsLoading && suggestions.length === 0 ? (
+              <button
+                type="button"
+                className="chip ghost"
+                onClick={() => {
+                  aiReplySuggestions({ threadId: thread.threadId })
+                    .then((items) => setSuggestions(items.slice(0, 3)))
+                    .catch((cause: unknown) =>
+                      notify(cause instanceof Error ? cause.message : 'Suggestions failed', 'error'),
+                    );
+                }}
+              >
+                <Sparkles size={11} aria-hidden />
+                <span>Suggest replies</span>
+              </button>
+            ) : null}
+          </div>
+          <div className="reply-body">
+            <textarea
+              id="inline-reply"
+              ref={replyRef}
+              value={replyBody}
+              onChange={(event) => setReplyBody(event.target.value)}
+              placeholder="Reply in plain text. Ctrl+Enter sends."
+              aria-label="Reply body"
+              onKeyDown={(event) => {
+                if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                  event.preventDefault();
+                  void submitReply('send');
+                }
+              }}
+            />
+            <div className="reply-actions">
+              <button
+                type="button"
+                className="btn primary sm"
+                onClick={() => void submitReply('send')}
+                disabled={busy || replyBody.trim().length === 0}
+              >
+                {busy ? <span className="spinner" aria-hidden /> : <Send size={13} aria-hidden />}
+                Send reply
+              </button>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => void submitReply('draft')}
+                disabled={busy || replyBody.trim().length === 0}
+              >
+                Save draft
+              </button>
+              <span className="act-spacer" />
+              {replyBody.length > 0 ? (
+                <button type="button" className="btn ghost sm" onClick={() => setReplyBody('')}>
+                  <X size={12} aria-hidden />
+                  Discard
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

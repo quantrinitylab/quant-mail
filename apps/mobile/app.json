@@ -1,0 +1,36 @@
+{
+  "expo": {
+    "name": "QuantMail",
+    "slug": "quant-mail",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "quantmail",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#000000",
+    "newArchEnabled": true,
+    "splash": {
+      "backgroundColor": "#000000",
+      "resizeMode": "contain"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "in.quantrinity.quantmail",
+      "userInterfaceStyle": "dark",
+      "backgroundColor": "#000000"
+    },
+    "android": {
+      "package": "in.quantrinity.quantmail",
+      "adaptiveIcon": {
+        "backgroundColor": "#000000"
+      },
+      "userInterfaceStyle": "dark",
+      "backgroundColor": "#000000"
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-haptics"
+    ]
+  }
+}

@@ -1,0 +1,174 @@
+// Type declarations for Expo & React Native modules when building in decoupled monorepo context
+
+declare namespace React {
+  export type ReactNode = any;
+  export type ReactElement = any;
+  export type FC<P = {}> = (props: P) => ReactNode;
+  export type ComponentType<P = {}> = any;
+}
+
+declare module 'react' {
+  export const createElement: any;
+  export const Fragment: any;
+  export const useState: <T>(initial: T | (() => T)) => [T, (value: T | ((prev: T) => T)) => void];
+  export const useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => void;
+  export const useMemo: <T>(factory: () => T, deps: readonly unknown[] | undefined) => T;
+  export const useCallback: <T extends (...args: any[]) => any>(callback: T, deps: readonly unknown[]) => T;
+  export const useRef: <T>(initial?: T) => { current: T };
+  export type ReactNode = any;
+  export type ReactElement = any;
+  export type FC<P = {}> = (props: P) => ReactNode;
+  export type ComponentType<P = {}> = any;
+  const React: {
+    createElement: any;
+    Fragment: any;
+    useState: typeof useState;
+    useEffect: typeof useEffect;
+    useMemo: typeof useMemo;
+    useCallback: typeof useCallback;
+    useRef: typeof useRef;
+  };
+  export default React;
+}
+
+declare module '@quant-os/quant-mail' {
+  export const sanitizeMailHtml: (html: string, options?: any) => { html: string; safeHtml?: string; text?: string; blockedImages?: number; blockedTrackersCount?: number };
+  export const sanitizeHtmlForEmail: (html: string, options?: any) => { html: string; safeHtml?: string; text?: string; blockedImages?: number; blockedTrackersCount?: number };
+}
+
+declare module 'react-native' {
+  export const View: any;
+  export const Text: any;
+  export const TouchableOpacity: any;
+  export const ScrollView: any;
+  export const FlatList: any;
+  export const TextInput: any;
+  export const StyleSheet: {
+    create: <T extends Record<string, any>>(styles: T) => T;
+  };
+  export const Platform: {
+    OS: 'ios' | 'android' | 'windows' | 'macos' | 'web';
+    select: <T>(specifics: { ios?: T; android?: T; web?: T; default?: T }) => T;
+  };
+  export const ActivityIndicator: any;
+  export const RefreshControl: any;
+  export const Modal: any;
+  export const Alert: {
+    alert: (title: string, message?: string, buttons?: any[], options?: any) => void;
+  };
+  export type ViewStyle = any;
+  export type TextStyle = any;
+  export type ImageStyle = any;
+}
+
+declare module '@react-navigation/native' {
+  export const NavigationContainer: any;
+  export const useNavigation: <T = any>() => T;
+  export const useRoute: <T = any>() => T;
+  export const DefaultTheme: any;
+  export const DarkTheme: any;
+}
+
+declare module '@react-navigation/native-stack' {
+  export const createNativeStackNavigator: <T = any>() => {
+    Navigator: any;
+    Screen: any;
+    Group: any;
+  };
+}
+
+declare module '@react-navigation/bottom-tabs' {
+  export const createBottomTabNavigator: <T = any>() => {
+    Navigator: any;
+    Screen: any;
+    Group: any;
+  };
+}
+
+declare module 'expo-status-bar' {
+  export const StatusBar: any;
+}
+
+declare module 'expo-clipboard' {
+  export const setStringAsync: (text: string) => Promise<boolean>;
+  export const getStringAsync: () => Promise<string>;
+}
+
+declare module 'expo-haptics' {
+  export enum ImpactFeedbackStyle {
+    Light = 'light',
+    Medium = 'medium',
+    Heavy = 'heavy',
+  }
+  export enum NotificationFeedbackType {
+    Success = 'success',
+    Warning = 'warning',
+    Error = 'error',
+  }
+  export const impactAsync: (style?: ImpactFeedbackStyle | string) => Promise<void>;
+  export const notificationAsync: (type?: NotificationFeedbackType | string) => Promise<void>;
+  export const selectionAsync: () => Promise<void>;
+}
+
+declare module 'react-native-safe-area-context' {
+  export const SafeAreaProvider: any;
+  export const SafeAreaView: any;
+  export const useSafeAreaInsets: () => { top: number; bottom: number; left: number; right: number };
+}
+
+declare module 'react-native-screens' {
+  export const enableScreens: (shouldEnableScreens?: boolean) => void;
+}
+
+declare module '@react-native-async-storage/async-storage' {
+  const AsyncStorage: {
+    getItem: (key: string) => Promise<string | null>;
+    setItem: (key: string, value: string) => Promise<void>;
+    removeItem: (key: string) => Promise<void>;
+    clear: () => Promise<void>;
+    getAllKeys: () => Promise<readonly string[]>;
+    multiGet: (keys: readonly string[]) => Promise<readonly [string, string | null][]>;
+    multiSet: (keyValuePairs: [string, string][]) => Promise<void>;
+    multiRemove: (keys: readonly string[]) => Promise<void>;
+  };
+  export default AsyncStorage;
+}
+
+declare module 'lucide-react-native' {
+  export const Moon: any;
+  export const Sun: any;
+  export const Bell: any;
+  export const Info: any;
+  export const Server: any;
+  export const Mail: any;
+  export const Search: any;
+  export const Terminal: any;
+  export const Settings: any;
+  export const Inbox: any;
+  export const Send: any;
+  export const Star: any;
+  export const Trash2: any;
+  export const Archive: any;
+  export const Clock: any;
+  export const AlertTriangle: any;
+  export const ShieldCheck: any;
+  export const ShieldAlert: any;
+  export const Key: any;
+  export const Globe: any;
+  export const Webhook: any;
+  export const RefreshCw: any;
+  export const Plus: any;
+  export const ArrowLeft: any;
+  export const Check: any;
+  export const Copy: any;
+  export const ExternalLink: any;
+  export const ChevronRight: any;
+  export const Filter: any;
+  export const Sparkles: any;
+  export const Code: any;
+  export const Sliders: any;
+  export const User: any;
+  export const CheckCircle: any;
+  export const XCircle: any;
+  export const Paperclip: any;
+}

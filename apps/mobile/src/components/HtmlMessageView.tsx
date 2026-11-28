@@ -1,0 +1,571 @@
+import React, { useEffect, useMemo } from 'react';
+import { Alert, StyleSheet, Text, View } from 'react-native';
+import { sanitizeMailHtml } from '@quant-os/quant-mail';
+import { colors } from '../theme/colors';
+import { radii, spacing, typography } from '../theme/spacing';
+import { openExternalUrl, rn } from '../lib/mail-utils';
+
+export interface HtmlMessageViewProps {
+  html?: string | null;
+  text: string;
+  allowRemoteImages: boolean;
+  onBlockedImagesChange?: (count: number) => void;
+  onOpenLink?: (url: string) => void;
+}
+
+interface InlineStyle {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  code?: boolean;
+  link?: string;
+}
+
+interface InlineRun {
+  text: string;
+  style: InlineStyle;
+}
+
+type Block =
+  | { kind: 'paragraph'; runs: InlineRun[]; quote?: boolean }
+  | { kind: 'heading'; level: number; runs: InlineRun[] }
+  | { kind: 'list'; ordered: boolean; marker: string; runs: InlineRun[] }
+  | { kind: 'code'; text: string }
+  | { kind: 'image'; uri: string; alt: string }
+  | { kind: 'divider' };
+
+interface ParsedDocument {
+  blocks: Block[];
+  truncated: boolean;
+}
+
+const MAX_BLOCKS = 1200;
+
+const ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  hellip: '...',
+  mdash: '-',
+  ndash: '-',
+  lsquo: "'",
+  rsquo: "'",
+  ldquo: '"',
+  rdquo: '"',
+  middot: '-',
+  bull: '-',
+  copy: '(c)',
+  reg: '(r)',
+  trade: '(tm)',
+};
+
+const SKIP_TAGS = new Set(['style', 'script', 'head', 'title', 'noscript', 'template']);
+const BLOCK_TAGS = new Set([
+  'p',
+  'div',
+  'section',
+  'article',
+  'header',
+  'footer',
+  'main',
+  'aside',
+  'table',
+  'tbody',
+  'thead',
+  'tfoot',
+  'tr',
+  'td',
+  'th',
+  'center',
+  'form',
+  'address',
+]);
+
+function decodeEntities(input: string): string {
+  return input.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (full, body: string) => {
+    if (!body) return full;
+    if (body.charAt(0) === '#') {
+      const isHex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
+      const code = Number.parseInt(isHex ? body.slice(2) : body.slice(1), isHex ? 16 : 10);
+      if (!Number.isFinite(code) || code <= 0) return full;
+      try {
+        return String.fromCodePoint(code);
+      } catch {
+        return full;
+      }
+    }
+    return ENTITIES[body.toLowerCase()] ?? full;
+  });
+}
+
+function readAttr(attrs: string, name: string): string | null {
+  const pattern = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const match = pattern.exec(attrs);
+  if (!match) return null;
+  const value = match[1] ?? match[2] ?? match[3] ?? '';
+  return decodeEntities(value).trim();
+}
+
+function styleKey(style: InlineStyle): string {
+  return `${style.bold ? 'b' : ''}${style.italic ? 'i' : ''}${style.underline ? 'u' : ''}${
+    style.code ? 'c' : ''
+  }:${style.link ?? ''}`;
+}
+
+function parseHtml(html: string): ParsedDocument {
+  const blocks: Block[] = [];
+  const runs: InlineRun[] = [];
+  let runKey = '';
+  let bold = 0;
+  let italic = 0;
+  let underline = 0;
+  let codeDepth = 0;
+  let preDepth = 0;
+  let quoteDepth = 0;
+  let skipDepth = 0;
+  let heading: number | null = null;
+  let codeBuffer = '';
+  let truncated = false;
+  const links: string[] = [];
+  const listStack: Array<{ ordered: boolean; index: number }> = [];
+
+  const currentStyle = (): InlineStyle => {
+    const style: InlineStyle = {};
+    if (bold > 0) style.bold = true;
+    if (italic > 0) style.italic = true;
+    if (underline > 0) style.underline = true;
+    if (codeDepth > 0) style.code = true;
+    const link = links[links.length - 1];
+    if (link) style.link = link;
+    return style;
+  };
+
+  const append = (raw: string): void => {
+    if (skipDepth > 0 || !raw) return;
+    if (preDepth > 0) {
+      codeBuffer += raw;
+      return;
+    }
+    const text = raw.replace(/\r/g, '').replace(/\s+/g, ' ');
+    if (!text) return;
+    const style = currentStyle();
+    const key = styleKey(style);
+    const last = runs[runs.length - 1];
+    if (last && runKey === key) {
+      last.text += text;
+    } else {
+      runs.push({ text, style });
+      runKey = key;
+    }
+  };
+
+  const pushBlock = (block: Block): void => {
+    if (blocks.length >= MAX_BLOCKS) {
+      truncated = true;
+      return;
+    }
+    blocks.push(block);
+  };
+
+  const flush = (): void => {
+    if (preDepth > 0) return;
+    if (runs.length === 0) {
+      runKey = '';
+      return;
+    }
+    const first = runs[0];
+    const last = runs[runs.length - 1];
+    if (first) first.text = first.text.replace(/^\s+/, '');
+    if (last) last.text = last.text.replace(/\s+$/, '');
+    const trimmed = runs.filter((run) => run.text.length > 0).map((run) => ({ ...run }));
+    runs.length = 0;
+    runKey = '';
+    if (trimmed.length === 0) return;
+    if (heading !== null) {
+      pushBlock({ kind: 'heading', level: heading, runs: trimmed });
+      return;
+    }
+    const list = listStack[listStack.length - 1];
+    if (list) {
+      pushBlock({
+        kind: 'list',
+        ordered: list.ordered,
+        marker: list.ordered ? `${list.index}.` : '-',
+        runs: trimmed,
+      });
+      return;
+    }
+    pushBlock({ kind: 'paragraph', runs: trimmed, quote: quoteDepth > 0 });
+  };
+
+  const tokenPattern = /<[^>]*>|[^<]+/g;
+  let token: RegExpExecArray | null = tokenPattern.exec(html);
+  while (token) {
+    const raw = token[0];
+    if (!raw.startsWith('<')) {
+      append(decodeEntities(raw));
+      token = tokenPattern.exec(html);
+      continue;
+    }
+
+    const closing = /^<\s*\//.test(raw);
+    const selfClosing = /\/\s*>$/.test(raw);
+    const nameMatch = /^<\s*\/?\s*([a-zA-Z][a-zA-Z0-9:-]*)/.exec(raw);
+    if (nameMatch) {
+      const tag = (nameMatch[1] ?? '').toLowerCase();
+      const attrs = raw.replace(/^<\s*\/?\s*[a-zA-Z][a-zA-Z0-9:-]*/, '').replace(/\/?\s*>$/, '');
+
+      if (SKIP_TAGS.has(tag)) {
+        if (closing) skipDepth = Math.max(0, skipDepth - 1);
+        else if (!selfClosing) skipDepth += 1;
+        token = tokenPattern.exec(html);
+        continue;
+      }
+
+      if (tag === 'pre') {
+        if (closing) {
+          preDepth = Math.max(0, preDepth - 1);
+          if (preDepth === 0 && codeBuffer.trim()) {
+            pushBlock({ kind: 'code', text: codeBuffer.replace(/\n{3,}/g, '\n\n').trim() });
+            codeBuffer = '';
+          }
+        } else if (!selfClosing) {
+          flush();
+          preDepth += 1;
+          codeBuffer = '';
+        }
+        token = tokenPattern.exec(html);
+        continue;
+      }
+
+      if (tag === 'br') {
+        if (!closing) append('\n');
+      } else if (tag === 'hr') {
+        if (!closing) {
+          flush();
+          pushBlock({ kind: 'divider' });
+        }
+      } else if (tag === 'img') {
+        if (!closing) {
+          const src = readAttr(attrs, 'src');
+          if (src && /^https?:\/\//i.test(src)) {
+            flush();
+            pushBlock({ kind: 'image', uri: src, alt: readAttr(attrs, 'alt') ?? '' });
+          }
+        }
+      } else if (/^h[1-6]$/.test(tag)) {
+        if (closing) {
+          flush();
+          heading = null;
+        } else {
+          flush();
+          heading = Number.parseInt(tag.slice(1), 10);
+        }
+      } else if (tag === 'blockquote') {
+        flush();
+        quoteDepth = Math.max(0, quoteDepth + (closing ? -1 : 1));
+      } else if (tag === 'ul' || tag === 'ol') {
+        flush();
+        if (closing) {
+          if (listStack.length > 0) listStack.pop();
+        } else if (!selfClosing) {
+          listStack.push({ ordered: tag === 'ol', index: 0 });
+        }
+      } else if (tag === 'li') {
+        flush();
+        if (!closing) {
+          const list = listStack[listStack.length - 1];
+          if (list) list.index += 1;
+          else listStack.push({ ordered: false, index: 1 });
+        }
+      } else if (tag === 'a') {
+        if (closing) {
+          links.pop();
+        } else {
+          const href = readAttr(attrs, 'href');
+          if (href && /^(https?:\/\/|mailto:)/i.test(href)) links.push(href);
+        }
+        runKey = '';
+      } else if (tag === 'strong' || tag === 'b') {
+        bold = Math.max(0, bold + (closing ? -1 : 1));
+        runKey = '';
+      } else if (tag === 'em' || tag === 'i') {
+        italic = Math.max(0, italic + (closing ? -1 : 1));
+        runKey = '';
+      } else if (tag === 'u') {
+        underline = Math.max(0, underline + (closing ? -1 : 1));
+        runKey = '';
+      } else if (tag === 'code') {
+        if (preDepth === 0) codeDepth = Math.max(0, codeDepth + (closing ? -1 : 1));
+        runKey = '';
+      } else if (BLOCK_TAGS.has(tag)) {
+        flush();
+      }
+    }
+
+    token = tokenPattern.exec(html);
+  }
+
+  flush();
+  if (codeBuffer.trim()) {
+    pushBlock({ kind: 'code', text: codeBuffer.trim() });
+  }
+  return { blocks, truncated };
+}
+
+function headingStyle(level: number): { fontSize: number; lineHeight: number } {
+  if (level <= 1) return { fontSize: 23, lineHeight: 30 };
+  if (level === 2) return { fontSize: 20, lineHeight: 27 };
+  if (level === 3) return { fontSize: 18, lineHeight: 24 };
+  return { fontSize: 16, lineHeight: 22 };
+}
+
+export function HtmlMessageView({
+  html,
+  text,
+  allowRemoteImages,
+  onBlockedImagesChange,
+  onOpenLink,
+}: HtmlMessageViewProps): React.ReactNode {
+  const prepared = useMemo(() => {
+    const source = (html ?? '').trim();
+    if (!source) {
+      const blocks: Block[] = text.trim()
+        ? [{ kind: 'paragraph', runs: [{ text, style: {} }] }]
+        : [];
+      return { document: { blocks, truncated: false }, blocked: 0 };
+    }
+    const trackerScan = sanitizeMailHtml(source, { blockRemoteImages: false });
+    const renderable = allowRemoteImages
+      ? trackerScan
+      : sanitizeMailHtml(source, { blockRemoteImages: true });
+    const document = parseHtml(renderable.safeHtml ?? renderable.html ?? '');
+    return { document, blocked: trackerScan.blockedTrackersCount ?? trackerScan.blockedImages ?? 0 };
+  }, [html, text, allowRemoteImages]);
+
+  useEffect(() => {
+    if (onBlockedImagesChange) onBlockedImagesChange(prepared.blocked ?? 0);
+  }, [prepared.blocked, onBlockedImagesChange]);
+
+  const handleLink = async (url: string): Promise<void> => {
+    if (onOpenLink) {
+      onOpenLink(url);
+      return;
+    }
+    const opened = await openExternalUrl(url);
+    if (!opened) {
+      Alert.alert('Link blocked', 'Only secure http, https, and mailto links can be opened.');
+    }
+  };
+
+  const renderRuns = (runs: InlineRun[]): React.ReactNode =>
+    runs.map((run, index) => {
+      const style = [
+        run.style.bold ? styles.bold : null,
+        run.style.italic ? styles.italic : null,
+        run.style.underline ? styles.underline : null,
+        run.style.code ? styles.inlineCode : null,
+        run.style.link ? styles.link : null,
+      ];
+      if (run.style.link) {
+        return (
+          <Text
+            key={`${index}-${run.text.slice(0, 8)}`}
+            style={style}
+            onPress={() => {
+              void handleLink(run.style.link ?? '');
+            }}
+          >
+            {run.text}
+          </Text>
+        );
+      }
+      return (
+        <Text key={`${index}-${run.text.slice(0, 8)}`} style={style}>
+          {run.text}
+        </Text>
+      );
+    });
+
+  if (prepared.document.blocks.length === 0) {
+    return (
+      <View style={styles.container}>
+        <Text style={styles.empty}>This message has no displayable body.</Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.container}>
+      {prepared.document.blocks.map((block, index) => {
+        if (block.kind === 'heading') {
+          return (
+            <Text key={index} selectable style={[styles.heading, headingStyle(block.level)]}>
+              {renderRuns(block.runs)}
+            </Text>
+          );
+        }
+        if (block.kind === 'paragraph') {
+          if (block.quote) {
+            return (
+              <View key={index} style={styles.quote}>
+                <Text selectable style={[styles.paragraph, styles.quoteText]}>
+                  {renderRuns(block.runs)}
+                </Text>
+              </View>
+            );
+          }
+          return (
+            <Text key={index} selectable style={styles.paragraph}>
+              {renderRuns(block.runs)}
+            </Text>
+          );
+        }
+        if (block.kind === 'list') {
+          return (
+            <View key={index} style={styles.listRow}>
+              <Text style={styles.listMarker}>{block.marker}</Text>
+              <Text selectable style={[styles.paragraph, styles.listText]}>
+                {renderRuns(block.runs)}
+              </Text>
+            </View>
+          );
+        }
+        if (block.kind === 'code') {
+          return (
+            <View key={index} style={styles.codeBlock}>
+              <Text selectable style={styles.codeText}>
+                {block.text}
+              </Text>
+            </View>
+          );
+        }
+        if (block.kind === 'image') {
+          if (!allowRemoteImages) return null;
+          return (
+            <View key={index} style={styles.imageWrap}>
+              <rn.Image
+                source={{ uri: block.uri }}
+                style={styles.image}
+                resizeMode="contain"
+                accessibilityLabel={block.alt || 'Remote image'}
+              />
+              {block.alt ? <Text style={styles.imageCaption}>{block.alt}</Text> : null}
+            </View>
+          );
+        }
+        return <View key={index} style={styles.divider} />;
+      })}
+      {prepared.document.truncated ? (
+        <Text style={styles.truncated}>Message truncated for performance.</Text>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    gap: spacing.sm,
+  },
+  paragraph: {
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+    lineHeight: typography.lineHeights.base,
+  },
+  heading: {
+    color: colors.text,
+    fontWeight: typography.fontWeights.bold,
+    marginTop: spacing.xs,
+  },
+  bold: {
+    fontWeight: typography.fontWeights.bold,
+  },
+  italic: {
+    fontStyle: 'italic',
+  },
+  underline: {
+    textDecorationLine: 'underline',
+  },
+  inlineCode: {
+    fontFamily: 'monospace',
+    backgroundColor: colors.surfaceElevated,
+    color: colors.secondaryAccent,
+    fontSize: typography.fontSizes.sm,
+  },
+  link: {
+    color: colors.accent,
+    textDecorationLine: 'underline',
+  },
+  quote: {
+    borderLeftWidth: 3,
+    borderLeftColor: colors.border,
+    paddingLeft: spacing.md,
+    paddingVertical: spacing.xxs,
+  },
+  quoteText: {
+    color: colors.textSecondary,
+  },
+  listRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  listMarker: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.base,
+    lineHeight: typography.lineHeights.base,
+    minWidth: 16,
+  },
+  listText: {
+    flex: 1,
+  },
+  codeBlock: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    borderRadius: radii.md,
+    padding: spacing.md,
+  },
+  codeText: {
+    color: colors.textSecondary,
+    fontFamily: 'monospace',
+    fontSize: typography.fontSizes.sm,
+    lineHeight: typography.lineHeights.sm,
+  },
+  imageWrap: {
+    borderRadius: radii.md,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.surface,
+    padding: spacing.sm,
+  },
+  image: {
+    width: '100%',
+    height: 180,
+    borderRadius: radii.sm,
+  },
+  imageCaption: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
+    marginTop: spacing.xs,
+  },
+  divider: {
+    height: 1,
+    backgroundColor: colors.borderSubtle,
+    marginVertical: spacing.xs,
+  },
+  empty: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.sm,
+    fontStyle: 'italic',
+  },
+  truncated: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+    fontStyle: 'italic',
+    marginTop: spacing.sm,
+  },
+});

@@ -1,0 +1,195 @@
+name: Build & Deploy QuantMail Android Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build Type (release or debug)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      deploy_live:
+        description: 'Deploy APK to live OCI download endpoint (quantmail.in / mail.quantrinity.in)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-quantmail-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_ENV: production
+  DISABLE_UPDATES: '1'
+  EXPO_NO_GIT_STATUS: '1'
+
+jobs:
+  build-apk:
+    name: Build QuantMail Android (${{ inputs.build_type || 'release' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '10.28.1'
+
+      - name: Setup Node.js 24 & pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK licenses & install components
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME" -name "sdkmanager" -executable 2>/dev/null | head -n 1)
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Android configuration in app.json
+        run: |
+          node -e "
+            const cfg = require('./apps/mobile/app.json').expo;
+            if (cfg.android.package !== 'in.quantrinity.quantmail') {
+              throw new Error('Unexpected Android package name: ' + cfg.android.package);
+            }
+            console.log('Verified Android package:', cfg.android.package, 'name:', cfg.name);
+          "
+
+      - name: Restore or generate release keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_BASE64 || secrets.QUANTZING_RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: 'QuantMailSovereignRelease2026'
+        run: |
+          mkdir -p ~/.secrets
+          KEYSTORE_PATH="$HOME/.secrets/quantmail-release.keystore"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+            echo "Restored persistent keystore from GitHub secret."
+          else
+            echo "Generating production release keystore..."
+            keytool -genkeypair -v -storetype PKCS12 \
+              -keystore "$KEYSTORE_PATH" \
+              -alias quantmail \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KEYSTORE_PASS" \
+              -keypass "$KEYSTORE_PASS" \
+              -dname "CN=QuantMail, OU=QuantOS, O=Quantrinity, L=Mumbai, ST=Maharashtra, C=IN"
+          fi
+          echo "keystore_path=$KEYSTORE_PATH" >> $GITHUB_OUTPUT
+          echo "keystore_pass=$KEYSTORE_PASS" >> $GITHUB_OUTPUT
+
+      - name: Run Expo Prebuild for Android
+        working-directory: apps/mobile
+        run: |
+          pnpm exec expo prebuild --platform android --clean
+
+      - name: Build Android APK
+        id: build_apk
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          KEYSTORE_PASS: ${{ steps.keystore.outputs.keystore_pass }}
+        run: |
+          cd apps/mobile/android
+          chmod +x gradlew
+
+          mkdir -p /tmp/artifacts
+
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            echo "Building Debug APK..."
+            ./gradlew assembleDebug --no-daemon --max-workers=2
+            APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            cp "$APK_SRC" /tmp/artifacts/QuantMail-Android.apk
+          else
+            echo "Building Release APK..."
+            ./gradlew assembleRelease --no-daemon --max-workers=2 || ./gradlew app:assembleRelease --no-daemon --max-workers=2
+
+            SIGNED_CANDIDATE=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" 2>/dev/null | head -n 1)
+            UNSIGNED_CANDIDATE=$(find app/build/outputs/apk -name "*unsigned*.apk" 2>/dev/null | head -n 1)
+
+            if [ -n "$SIGNED_CANDIDATE" ] && [ -f "$SIGNED_CANDIDATE" ]; then
+              cp "$SIGNED_CANDIDATE" /tmp/artifacts/QuantMail-Android.apk
+            elif [ -n "$UNSIGNED_CANDIDATE" ] && [ -f "$UNSIGNED_CANDIDATE" ]; then
+              echo "Signing unsigned APK with apksigner..."
+              zipalign -v -p 4 "$UNSIGNED_CANDIDATE" /tmp/aligned.apk
+              apksigner sign --ks "$KEYSTORE_PATH" --ks-pass "pass:$KEYSTORE_PASS" --ks-key-alias quantmail --out /tmp/artifacts/QuantMail-Android.apk /tmp/aligned.apk
+            else
+              APK_ANY=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+              cp "$APK_ANY" /tmp/artifacts/QuantMail-Android.apk
+            fi
+
+            echo "Verifying APK signature..."
+            apksigner verify --verbose /tmp/artifacts/QuantMail-Android.apk || true
+          fi
+
+          ls -lh /tmp/artifacts/QuantMail-Android.apk
+          echo "apk_path=/tmp/artifacts/QuantMail-Android.apk" >> $GITHUB_OUTPUT
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuantMail-Android.apk
+          path: ${{ steps.build_apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Deploy APK to live download endpoint on OCI
+        if: ${{ inputs.deploy_live != false }}
+        env:
+          SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
+          VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '130.210.86.242' }}
+          SSH_USER: ${{ vars.QUANTMAIL_SSH_USER || vars.QUANT_SSH_USER || 'ubuntu' }}
+          APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
+        run: |
+          if [ -z "$SSH_KEY" ]; then
+            echo "Skipping OCI deployment (QUANTMAIL_OCI_SSH_KEY is not configured)."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/quantmail_oci
+          chmod 600 ~/.ssh/quantmail_oci
+
+          echo "Uploading QuantMail release APK to Oracle Cloud VM ($VM_IP)..."
+          scp -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no "$APK_PATH" "$SSH_USER@$VM_IP:/tmp/QuantMail-Android.apk"
+
+          ssh -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no "$SSH_USER@$VM_IP" "
+            set -euo pipefail
+            sudo mkdir -p /var/lib/quantmail/releases /opt/quantmail/releases
+            sudo mv /tmp/QuantMail-Android.apk /var/lib/quantmail/releases/QuantMail-Android.apk
+            sudo cp /var/lib/quantmail/releases/QuantMail-Android.apk /var/lib/quantmail/releases/QuantMail.apk
+            sudo cp /var/lib/quantmail/releases/QuantMail-Android.apk /opt/quantmail/releases/QuantMail-Android.apk
+            if id -u quant >/dev/null 2>&1; then
+              sudo chown -R quant:quant /var/lib/quantmail/releases /opt/quantmail/releases
+            fi
+            sudo chmod 644 /var/lib/quantmail/releases/QuantMail-Android.apk /var/lib/quantmail/releases/QuantMail.apk
+            echo 'QuantMail APK deployed successfully to /var/lib/quantmail/releases/QuantMail-Android.apk'
+            ls -lh /var/lib/quantmail/releases/QuantMail-Android.apk
+          "

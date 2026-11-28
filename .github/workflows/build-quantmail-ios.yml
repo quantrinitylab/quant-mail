@@ -1,0 +1,140 @@
+name: Build QuantMail iOS (Simulator & Signed IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'iOS Build Mode (simulator: zero secrets required; device: signed production .ipa)'
+        required: true
+        default: 'simulator'
+        type: choice
+        options:
+          - simulator
+          - device
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-quantmail-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_ENV: production
+  DISABLE_UPDATES: '1'
+  EXPO_NO_GIT_STATUS: '1'
+
+jobs:
+  build-ios:
+    name: QuantMail iOS (${{ inputs.build_mode || 'simulator' }})
+    runs-on: macos-26
+    timeout-minutes: 90
+
+    steps:
+      - name: Print Xcode & Swift versions
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          swift --version
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '10.28.1'
+
+      - name: Setup Node.js 24 & pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify iOS app.json configuration
+        run: |
+          node -e "
+            const cfg = require('./apps/mobile/app.json').expo;
+            if (cfg.ios.bundleIdentifier !== 'in.quantrinity.quantmail') {
+              throw new Error('Unexpected iOS bundleIdentifier: ' + cfg.ios.bundleIdentifier);
+            }
+            console.log('Verified iOS bundleIdentifier:', cfg.ios.bundleIdentifier, 'name:', cfg.name);
+          "
+
+      - name: Run Expo Prebuild for iOS
+        working-directory: apps/mobile
+        run: |
+          pnpm exec expo prebuild --platform ios --clean
+
+      - name: Install CocoaPods dependencies
+        working-directory: apps/mobile/ios
+        run: |
+          pod install --repo-update
+
+      - name: Build Unsigned Release iOS Simulator .app (Zero-Secret Verification)
+        if: ${{ (inputs.build_mode || 'simulator') == 'simulator' }}
+        run: |
+          WORKSPACE_PATH=$(ls -d apps/mobile/ios/*.xcworkspace | head -n 1)
+          SCHEME_NAME=$(basename "$WORKSPACE_PATH" .xcworkspace)
+          echo "Building workspace=$WORKSPACE_PATH scheme=$SCHEME_NAME for iphonesimulator..."
+          xcodebuild \
+            -workspace "$WORKSPACE_PATH" \
+            -scheme "$SCHEME_NAME" \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -derivedDataPath apps/mobile/ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build
+
+          APP_PATH=$(find apps/mobile/ios/build/Build/Products/Release-iphonesimulator -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Compiled Simulator .app not found!"
+            exit 1
+          fi
+
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" artifacts/QuantMail-iOS-Simulator.app.zip
+          ls -lh artifacts/QuantMail-iOS-Simulator.app.zip
+
+      - name: Upload iOS Simulator .app Artifact
+        if: ${{ (inputs.build_mode || 'simulator') == 'simulator' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuantMail-iOS-Simulator
+          path: artifacts/QuantMail-iOS-Simulator.app.zip
+          retention-days: 30
+
+      - name: Build Signed Production .ipa via EAS Local Build
+        if: ${{ inputs.build_mode == 'device' }}
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPO_APPLE_TEAM_ID: ${{ secrets.EXPO_APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "ERROR: EXPO_TOKEN secret is required for signed device builds."
+            exit 1
+          fi
+          mkdir -p artifacts
+          cd apps/mobile
+          npx --yes eas-cli@latest build \
+            --platform ios \
+            --profile production \
+            --local \
+            --non-interactive \
+            --output ../../artifacts/QuantMail.ipa
+          ls -lh ../../artifacts/QuantMail.ipa
+
+      - name: Upload Signed QuantMail.ipa Artifact
+        if: ${{ inputs.build_mode == 'device' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuantMail-iOS-Device
+          path: artifacts/QuantMail.ipa
+          retention-days: 30

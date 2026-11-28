@@ -1,0 +1,101 @@
+# =============================================================================
+# QuantMail Production Caddyfile
+# Automatic HTTPS & Reverse Proxy for quantmail.in, mail.quantrinity.in & api.quantmail.in
+# =============================================================================
+
+{
+	admin off
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+(quantmail_security_headers) {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Powered-By "QuantMail / QuantOS"
+		-Server
+	}
+}
+
+(quantmail_api_security_headers) {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Access-Control-Allow-Origin "*"
+		Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+		Access-Control-Allow-Headers "Content-Type, Authorization, X-Requested-With, Idempotency-Key"
+		X-Powered-By "QuantMail / QuantOS"
+		-Server
+	}
+}
+
+(quantmail_proxy) {
+	encode zstd gzip
+
+	# Static APK and mobile release downloads
+	@mobile_downloads path /download /download/* /releases/*
+	handle @mobile_downloads {
+		root * /var/lib/quantmail/releases
+		file_server {
+			browse
+		}
+	}
+
+	# RFC 8461 MTA-STS standard policy
+	@mta_sts path /.well-known/mta-sts.txt
+	handle @mta_sts {
+		reverse_proxy {$QUANTMAIL_UPSTREAM:127.0.0.1:4200}
+	}
+
+	# Primary QuantMail Engine (Webmail UI + API)
+	handle {
+		reverse_proxy {$QUANTMAIL_UPSTREAM:127.0.0.1:4200} {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+
+			health_uri /health
+			health_interval 15s
+			health_timeout 5s
+		}
+	}
+}
+
+# Redirect www.quantmail.in -> quantmail.in
+www.quantmail.in {
+	redir https://quantmail.in{uri} permanent
+}
+
+# Primary QuantMail Webmail & API
+quantmail.in, mail.quantrinity.in {
+	import quantmail_security_headers
+	import quantmail_proxy
+}
+
+# Developer REST API Subdomain
+api.quantmail.in {
+	import quantmail_api_security_headers
+	encode zstd gzip
+
+	handle {
+		reverse_proxy {$QUANTMAIL_UPSTREAM:127.0.0.1:4200} {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+
+			health_uri /health
+			health_interval 15s
+			health_timeout 5s
+		}
+	}
+}

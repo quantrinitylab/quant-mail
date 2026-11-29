@@ -29,8 +29,6 @@
     "web": {
       "bundler": "metro"
     },
-    "plugins": [
-      "expo-haptics"
-    ]
+    "plugins": []
   }
 }

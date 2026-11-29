@@ -16,6 +16,12 @@ on:
         required: false
         default: true
         type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/mobile/**'
+      - '.github/workflows/build-quantmail-android.yml'
 
 permissions:
   contents: read

@@ -124,18 +124,17 @@ jobs:
           echo "android.suppressUnsupportedCompileSdk=36" >> apps/mobile/android/gradle.properties
 
           cat << 'EOF' >> apps/mobile/android/build.gradle
-
-allprojects {
-  tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
-    kotlinOptions {
-      freeCompilerArgs += [
-        "-P",
-        "plugin:androidx.compose.compiler.plugins.kotlin:suppressKotlinVersionCompatibilityCheck=true"
-      ]
-    }
-  }
-}
-EOF
+          allprojects {
+            tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+              kotlinOptions {
+                freeCompilerArgs += [
+                  "-P",
+                  "plugin:androidx.compose.compiler.plugins.kotlin:suppressKotlinVersionCompatibilityCheck=true"
+                ]
+              }
+            }
+          }
+          EOF
 
       - name: Build Android APK
         id: build_apk

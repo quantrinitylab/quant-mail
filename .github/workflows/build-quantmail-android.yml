@@ -110,6 +110,27 @@ jobs:
         run: |
           pnpm exec expo prebuild --platform android --clean
 
+      - name: Configure Android Kotlin & Compose Compatibility
+        run: |
+          sed -i 's/1.9.24/1.9.25/g' apps/mobile/android/build.gradle || true
+          echo "android.kotlinVersion=1.9.25" >> apps/mobile/android/gradle.properties
+          echo "kotlinVersion=1.9.25" >> apps/mobile/android/gradle.properties
+          echo "android.suppressUnsupportedCompileSdk=36" >> apps/mobile/android/gradle.properties
+
+          cat << 'EOF' >> apps/mobile/android/build.gradle
+
+allprojects {
+  tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    kotlinOptions {
+      freeCompilerArgs += [
+        "-P",
+        "plugin:androidx.compose.compiler.plugins.kotlin:suppressKotlinVersionCompatibilityCheck=true"
+      ]
+    }
+  }
+}
+EOF
+
       - name: Build Android APK
         id: build_apk
         env:
@@ -120,19 +141,16 @@ jobs:
           cd apps/mobile/android
           chmod +x gradlew
 
-          echo "android.kotlinVersion=1.9.25" >> gradle.properties
-          echo "android.suppressUnsupportedCompileSdk=36" >> gradle.properties
-
           mkdir -p /tmp/artifacts
 
           if [ "$BUILD_TYPE" = "debug" ]; then
             echo "Building Debug APK..."
-            ./gradlew assembleDebug -Pandroid.kotlinVersion=1.9.25 --no-daemon --max-workers=2
+            ./gradlew assembleDebug -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2
             APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
             cp "$APK_SRC" /tmp/artifacts/QuantMail-Android.apk
           else
             echo "Building Release APK..."
-            ./gradlew assembleRelease -Pandroid.kotlinVersion=1.9.25 --no-daemon --max-workers=2 || ./gradlew app:assembleRelease -Pandroid.kotlinVersion=1.9.25 --no-daemon --max-workers=2
+            ./gradlew assembleRelease -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2 || ./gradlew app:assembleRelease -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2
 
             SIGNED_CANDIDATE=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" 2>/dev/null | head -n 1)
             UNSIGNED_CANDIDATE=$(find app/build/outputs/apk -name "*unsigned*.apk" 2>/dev/null | head -n 1)

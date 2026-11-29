@@ -136,6 +136,13 @@ jobs:
           }
           EOF
 
+          mkdir -p apps/mobile/android/app/src/main/java/expo/core
+          cat << 'EOF' > apps/mobile/android/app/src/main/java/expo/core/ExpoModulesPackage.java
+          package expo.core;
+
+          public class ExpoModulesPackage extends expo.modules.ExpoModulesPackage {}
+          EOF
+
       - name: Build Android APK
         id: build_apk
         env:

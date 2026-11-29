@@ -10,6 +10,7 @@ import {
   FileEdit,
   Flag,
   Inbox,
+  Lock,
   Mail,
   MessagesSquare,
   Plus,
@@ -42,6 +43,7 @@ import {
   setOwnerId,
   snoozeThread,
   type AccountCredentials,
+  type AuthSession,
   type MailAccount,
   type MailCategory,
   type MailDraft,
@@ -52,6 +54,7 @@ import {
 import ComposeModal, { type ComposePrefill } from './ComposeModal';
 import DeveloperConsole from './DeveloperConsole';
 import MailList, { type FocusFilter } from './MailList';
+import OnboardingModal from './OnboardingModal';
 import ThreadView, { type NotifyKind } from './ThreadView';
 
 type View = 'mail' | 'dev';
@@ -167,6 +170,8 @@ export default function MailApp() {
   const [activeAccountId, setActiveAccount] = useState<string | undefined>(undefined);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [onboardingScreen, setOnboardingScreen] = useState(1);
 
   const [counts, setCounts] = useState<{ inboxUnread: number; flagged: number }>({ inboxUnread: 0, flagged: 0 });
 
@@ -196,6 +201,9 @@ export default function MailApp() {
     setOwnerDraft(identity.ownerId);
     setActiveAccount(identity.accountId);
     setIdentityReady(true);
+    if (!identity.sessionToken) {
+      setShowOnboarding(true);
+    }
   }, []);
 
   const refreshAccounts = useCallback(async () => {
@@ -292,6 +300,23 @@ export default function MailApp() {
     void refreshCounts();
     void refreshAccounts();
   }, [refreshAccounts, refreshCounts]);
+
+  const handleOnboardingComplete = useCallback(
+    (session: AuthSession) => {
+      setShowOnboarding(false);
+      const newOwner = session.user.id || session.user.handle;
+      setOwner(newOwner);
+      setOwnerDraft(newOwner);
+      setOwnerId(newOwner);
+      if (session.account) {
+        setActiveAccount(session.account.accountId);
+        setActiveAccountId(session.account.accountId);
+      }
+      notify(`Welcome to QuantMail, ${session.user.name}!`, 'ok');
+      reloadAll();
+    },
+    [notify, reloadAll],
+  );
 
   const openThread = useCallback(
     async (item: MailThreadSummary) => {
@@ -789,9 +814,18 @@ export default function MailApp() {
           </div>
         </div>
         <div className="rail-bottom">
-          <span className="avatar mox" title={`Owner ${owner}`}>
+          <button
+            type="button"
+            className="avatar mox"
+            onClick={() => {
+              setOnboardingScreen(1);
+              setShowOnboarding(true);
+            }}
+            title={`Account: ${owner} - Click to switch or create account`}
+            style={{ cursor: 'pointer', border: 'none', background: 'transparent', padding: 0 }}
+          >
             {avatarLabel}
-          </span>
+          </button>
         </div>
       </nav>
 
@@ -851,6 +885,30 @@ export default function MailApp() {
               >
                 <Plus size={13} aria-hidden />
                 <span>Connect account</span>
+              </button>
+              <button
+                type="button"
+                className="account-option"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setOnboardingScreen(1);
+                  setShowOnboarding(true);
+                }}
+              >
+                <Sparkles size={13} aria-hidden />
+                <span>Create Sovereign Account</span>
+              </button>
+              <button
+                type="button"
+                className="account-option"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setOnboardingScreen(10);
+                  setShowOnboarding(true);
+                }}
+              >
+                <Lock size={13} aria-hidden />
+                <span>Sign In</span>
               </button>
             </div>
           ) : null}
@@ -1008,6 +1066,13 @@ export default function MailApp() {
           notify={notify}
         />
       ) : null}
+
+      <OnboardingModal
+        isOpen={showOnboarding}
+        initialScreen={onboardingScreen}
+        onClose={() => setShowOnboarding(false)}
+        onComplete={handleOnboardingComplete}
+      />
 
       {paletteOpen ? (
         <div

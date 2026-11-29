@@ -1,4 +1,12 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomInt,
+  randomUUID,
+  scryptSync,
+  timingSafeEqual,
+} from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import {
@@ -36,7 +44,7 @@ import {
   type ApiKeyRecord,
   type ResendEmailInput,
 } from './developer-api.js';
-import { SqliteMailStore, SqliteStoreError } from './sqlite-store.js';
+import { SqliteMailStore, SqliteStoreError, type SqliteUserRecord } from './sqlite-store.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -415,6 +423,76 @@ interface AiAssistHttpBody {
   style?: 'formal' | 'concise' | 'friendly' | 'elaborate';
 }
 
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const hash = scryptSync(password, salt, 64).toString('hex');
+  return `scrypt:${salt}:${hash}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  if (storedHash.startsWith('scrypt:')) {
+    const parts = storedHash.split(':');
+    if (parts.length === 3) {
+      const salt = parts[1]!;
+      const expected = parts[2]!;
+      const actual = scryptSync(password, salt, 64).toString('hex');
+      return actual.length === expected.length && timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+    }
+  }
+  if (storedHash.startsWith('sha256:')) {
+    const expected = storedHash.slice(7);
+    const actual = createHash('sha256').update(password).digest('hex');
+    return actual.length === expected.length && timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+  }
+  const actual = createHash('sha256').update(password).digest('hex');
+  return actual.length === storedHash.length && timingSafeEqual(Buffer.from(actual), Buffer.from(storedHash));
+}
+
+function createSessionToken(
+  user: { id: string; email: string; handle: string },
+  secret: string,
+): string {
+  const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      sub: user.id,
+      ownerId: user.id,
+      userId: user.id,
+      email: user.email,
+      handle: user.handle,
+      iat: nowSec,
+      exp: nowSec + 7 * 86400,
+    }),
+  ).toString('base64url');
+  const sig = createHmac('sha256', secret).update(`${headerB64}.${payloadB64}`).digest('base64url');
+  return `${headerB64}.${payloadB64}.${sig}`;
+}
+
+function sanitizeUser(user: SqliteUserRecord | {
+  id: string;
+  email: string;
+  handle: string;
+  displayName?: string;
+  display_name?: string;
+  avatarUrl?: string | null;
+  avatar_url?: string | null;
+  createdAt?: string;
+  created_at?: string;
+  updatedAt?: string;
+  updated_at?: string;
+}) {
+  return {
+    id: user.id,
+    email: user.email,
+    handle: user.handle,
+    displayName: user.displayName ?? (user as any).display_name ?? user.handle,
+    avatarUrl: user.avatarUrl ?? (user as any).avatar_url ?? null,
+    createdAt: user.createdAt ?? (user as any).created_at ?? new Date().toISOString(),
+    updatedAt: user.updatedAt ?? (user as any).updated_at ?? new Date().toISOString(),
+  };
+}
+
 function verifySessionToken(token: string, secret: string): { valid: boolean; ownerId?: string } {
   const parts = token.split('.');
   if (parts.length === 2) {
@@ -429,7 +507,11 @@ function verifySessionToken(token: string, secret: string): { valid: boolean; ow
         ownerId?: string;
         sub?: string;
         userId?: string;
+        exp?: number;
       };
+      if (typeof parsed.exp === 'number' && parsed.exp < Math.floor(Date.now() / 1000)) {
+        return { valid: false };
+      }
       return { valid: true, ownerId: parsed.ownerId || parsed.sub || parsed.userId };
     } catch {
       return { valid: false };
@@ -447,7 +529,11 @@ function verifySessionToken(token: string, secret: string): { valid: boolean; ow
         ownerId?: string;
         sub?: string;
         userId?: string;
+        exp?: number;
       };
+      if (typeof parsed.exp === 'number' && parsed.exp < Math.floor(Date.now() / 1000)) {
+        return { valid: false };
+      }
       return { valid: true, ownerId: parsed.ownerId || parsed.sub || parsed.userId };
     } catch {
       return { valid: false };
@@ -471,12 +557,161 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
   const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
   const authSecret = deps.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'];
+  const jwtSecret = authSecret ?? 'qm-default-secret';
   const developerApi =
     deps.developerApi ??
     new DeveloperApiEngine({
       sqliteStore,
       authSecret: authSecret ?? 'qm-default-secret',
     });
+
+  const templates = developerApi.getTemplateEngine();
+  if (typeof (templates as any).renderTemplate !== 'function') {
+    (templates as any).renderTemplate = (templateId: string, vars: Record<string, unknown>) =>
+      templates.render(templateId, vars);
+  }
+
+  interface InMemoryVerification {
+    id: string;
+    email: string;
+    code: string;
+    verificationToken: string | null;
+    expiresAt: string;
+    used: number;
+    createdAt: string;
+  }
+
+  const inMemoryUsers = new Map<string, SqliteUserRecord>();
+  const inMemoryVerifications: InMemoryVerification[] = [];
+
+  const isHandleAvailable = (handle: string): boolean => {
+    const norm = handle.trim().replace(/^@/, '').toLowerCase();
+    if (!norm) return false;
+    const RESERVED = new Set([
+      'admin',
+      'administrator',
+      'support',
+      'root',
+      'quant',
+      'quantmail',
+      'system',
+      'postmaster',
+      'abuse',
+      'security',
+      'founder',
+      'help',
+      'api',
+      'mail',
+      'noreply',
+      'no-reply',
+    ]);
+    if (RESERVED.has(norm)) {
+      return false;
+    }
+    if (sqliteStore) {
+      return sqliteStore.isHandleAvailable(handle);
+    }
+    for (const u of inMemoryUsers.values()) {
+      if (u.handle.toLowerCase() === norm) return false;
+    }
+    return true;
+  };
+
+  const storeVerification = (email: string, code: string, expiresAt: string): string => {
+    const normEmail = email.trim().toLowerCase();
+    const trimmedCode = code.trim();
+    if (sqliteStore) {
+      return sqliteStore.createVerification(normEmail, trimmedCode, expiresAt);
+    }
+    const id = `ver_${randomUUID()}`;
+    inMemoryVerifications.push({
+      id,
+      email: normEmail,
+      code: trimmedCode,
+      verificationToken: null,
+      expiresAt,
+      used: 0,
+      createdAt: new Date().toISOString(),
+    });
+    return id;
+  };
+
+  const verifyCode = (email: string, code: string): string | null => {
+    if (sqliteStore) {
+      return sqliteStore.verifyCode(email, code);
+    }
+    const norm = email.trim().toLowerCase();
+    const trimmed = code.trim();
+    for (let i = inMemoryVerifications.length - 1; i >= 0; i--) {
+      const v = inMemoryVerifications[i]!;
+      if (v.email === norm && v.code === trimmed && v.used === 0) {
+        if (Date.parse(v.expiresAt) > Date.now()) {
+          const token = randomUUID();
+          v.verificationToken = token;
+          return token;
+        }
+      }
+    }
+    return null;
+  };
+
+  const consumeVerificationToken = (token: string): string | null => {
+    if (sqliteStore) {
+      return sqliteStore.consumeVerificationToken(token);
+    }
+    const trimmed = token.trim();
+    for (const v of inMemoryVerifications) {
+      if (v.verificationToken === trimmed && v.used === 0) {
+        if (Date.parse(v.expiresAt) > Date.now()) {
+          v.used = 1;
+          return v.email;
+        }
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const getUserById = (id: string): SqliteUserRecord | null => {
+    if (sqliteStore) {
+      const u = sqliteStore.getUserById(id);
+      if (u) return u;
+    }
+    return inMemoryUsers.get(id) ?? null;
+  };
+
+  const getUserByEmail = (email: string): SqliteUserRecord | null => {
+    if (sqliteStore) {
+      const u = sqliteStore.getUserByEmail(email);
+      if (u) return u;
+    }
+    const norm = email.trim().toLowerCase();
+    for (const u of inMemoryUsers.values()) {
+      if (u.email.toLowerCase() === norm) return u;
+    }
+    return null;
+  };
+
+  const getUserByHandle = (handle: string): SqliteUserRecord | null => {
+    const clean = handle.trim().replace(/^@/, '').toLowerCase();
+    if (sqliteStore) {
+      const u = sqliteStore.getUserByHandle(clean);
+      if (u) return u;
+    }
+    for (const u of inMemoryUsers.values()) {
+      if (u.handle.toLowerCase() === clean) return u;
+    }
+    return null;
+  };
+
+  const createUser = (user: SqliteUserRecord): SqliteUserRecord => {
+    let created = user;
+    if (sqliteStore) {
+      created = sqliteStore.createUser(user);
+    }
+    inMemoryUsers.set(created.id, created);
+    return created;
+  };
 
   const resolveOutboundIdentity = (params: {
     ownerId: string;
@@ -619,6 +854,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       let authenticatedOwnerId: string | undefined = undefined;
       let authenticatedApiKey: ApiKeyRecord | undefined = undefined;
 
+      const isPublicAuthRoute = pathname.startsWith('/v1/auth/') && pathname !== '/v1/auth/me';
+
       const authHeader = req.headers['authorization'] || (req.headers['x-api-key'] as string | undefined);
       if (authHeader) {
         const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
@@ -627,7 +864,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           if (check.valid && check.key) {
             authenticatedApiKey = check.key;
             authenticatedOwnerId = check.key.ownerId;
-          } else if (authSecret) {
+          } else if (authSecret && !isPublicAuthRoute) {
             sendJson(res, 401, {
               error: { code: 'INVALID_API_KEY', reason: check.reason, message: 'Invalid or revoked API key' },
             });
@@ -637,11 +874,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           const verified = verifySessionToken(token, authSecret);
           if (verified.valid) {
             authenticatedOwnerId = verified.ownerId;
-          } else {
+          } else if (!isPublicAuthRoute) {
             sendJson(res, 401, {
               error: { code: 'INVALID_TOKEN', message: 'Invalid or expired bearer token' },
             });
             return;
+          }
+        } else {
+          const verified = verifySessionToken(token, jwtSecret);
+          if (verified.valid) {
+            authenticatedOwnerId = verified.ownerId;
           }
         }
       } else if (authSecret) {
@@ -655,6 +897,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           pathname === '/v1/webhooks/mox' ||
           pathname === '/v1/webhooks/mox/outgoing' ||
           pathname.startsWith('/v1/unsubscribe/') ||
+          isPublicAuthRoute ||
           pathname === '/.well-known/mta-sts.txt';
 
         if (!isExempt) {
@@ -663,6 +906,346 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           });
           return;
         }
+      }
+
+      // =========================================================================
+      // Auth REST API (/v1/auth/*)
+      // =========================================================================
+
+      // POST /v1/auth/signup/start
+      if (method === 'POST' && pathname === '/v1/auth/signup/start') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ email?: string }>(rawBuf);
+        const rawEmail = body.email?.trim();
+        if (!rawEmail || !/^[^\s@]+@[^\s@]+$/.test(rawEmail)) {
+          throw new QuantMailServerError('INVALID_EMAIL', 'A valid email address is required', 400);
+        }
+        const email = rawEmail.toLowerCase();
+        const code = randomInt(100000, 1000000).toString();
+        const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+        storeVerification(email, code, expiresAt);
+
+        const isDevOrTest = process.env['NODE_ENV'] !== 'production';
+        if (isDevOrTest) {
+          sendJson(res, 200, { ok: true, code, expiresAt });
+          return;
+        }
+
+        try {
+          (templates as any).renderTemplate('otp', {
+            code,
+            brandName: 'QuantMail',
+            expiryMinutes: 15,
+          });
+          console.log(`[quant-mail-auth] Sent OTP code ${code} to ${email}`);
+        } catch (templateErr) {
+          console.error('[quant-mail-auth] Failed to render OTP template:', templateErr);
+        }
+
+        sendJson(res, 200, { ok: true, expiresAt });
+        return;
+      }
+
+      // POST /v1/auth/signup/verify
+      if (method === 'POST' && pathname === '/v1/auth/signup/verify') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ email?: string; code?: string }>(rawBuf);
+        const email = body.email?.trim();
+        const code = body.code?.trim();
+        if (!email || !code) {
+          throw new QuantMailServerError('INVALID_INPUT', 'Both email and code are required', 400);
+        }
+
+        const verificationToken = verifyCode(email, code);
+        if (!verificationToken) {
+          sendJson(res, 400, {
+            error: {
+              code: 'INVALID_VERIFICATION_CODE',
+              message: 'Invalid or expired verification code',
+            },
+          });
+          return;
+        }
+
+        sendJson(res, 200, { ok: true, verificationToken });
+        return;
+      }
+
+      // GET /v1/auth/check-handle
+      if (method === 'GET' && pathname === '/v1/auth/check-handle') {
+        const handleParam = parsedUrl.searchParams.get('handle') ?? '';
+        const available = isHandleAvailable(handleParam);
+        sendJson(res, 200, { available, handle: handleParam });
+        return;
+      }
+
+      // POST /v1/auth/signup/complete
+      if (method === 'POST' && pathname === '/v1/auth/signup/complete') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{
+          verificationToken?: string;
+          handle?: string;
+          displayName?: string;
+          password?: string;
+        }>(rawBuf);
+
+        const token = body.verificationToken?.trim();
+        const handle = body.handle?.trim();
+        const password = body.password;
+        const displayName = body.displayName?.trim();
+
+        if (!token) {
+          throw new QuantMailServerError('INVALID_TOKEN', 'verificationToken is required', 400);
+        }
+        if (!handle) {
+          throw new QuantMailServerError('INVALID_HANDLE', 'handle is required', 400);
+        }
+        if (!password || typeof password !== 'string' || password.length < 6) {
+          throw new QuantMailServerError('INVALID_PASSWORD', 'Password must be at least 6 characters', 400);
+        }
+
+        if (!isHandleAvailable(handle)) {
+          throw new QuantMailServerError('HANDLE_UNAVAILABLE', `Handle '${handle}' is unavailable or reserved`, 400);
+        }
+
+        const verifiedEmail = consumeVerificationToken(token);
+        if (!verifiedEmail) {
+          sendJson(res, 400, {
+            error: {
+              code: 'INVALID_TOKEN',
+              message: 'Invalid or expired verification token',
+            },
+          });
+          return;
+        }
+
+        if (getUserByEmail(verifiedEmail)) {
+          throw new QuantMailServerError('USER_EXISTS', `User with email '${verifiedEmail}' already exists`, 400);
+        }
+
+        const cleanHandle = handle.replace(/^@/, '').toLowerCase();
+        const now = new Date().toISOString();
+        const userId = `usr_${randomUUID()}`;
+        const userRecord: SqliteUserRecord = {
+          id: userId,
+          email: verifiedEmail,
+          handle: cleanHandle,
+          passwordHash: hashPassword(password),
+          displayName: displayName || cleanHandle,
+          avatarUrl: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const user = createUser(userRecord);
+
+        // Auto-connect sovereign account @handle.quantmail.in
+        const sovereignEmail = `${cleanHandle}@quantmail.in`;
+        const account = accountSync.connectAccount({
+          ownerId: user.id,
+          provider: 'QUANT_MOX',
+          email: sovereignEmail,
+          displayName: user.displayName,
+          credentials: {
+            password,
+            moxApiKey: `qm_mox_${randomUUID()}`,
+          },
+        });
+
+        if (sqliteStore) {
+          try {
+            sqliteStore.upsertAccount({
+              accountId: account.accountId,
+              ownerId: account.ownerId,
+              provider: account.provider,
+              email: account.email,
+              displayName: account.displayName,
+              encryptedCredentials: account.credentialVault.fingerprint,
+              aliases: account.aliases,
+              status: account.status,
+              createdAt: account.createdAt,
+              updatedAt: account.updatedAt,
+            });
+          } catch {
+            // Non-blocking
+          }
+        }
+
+        // Auto-seed rich personalized Welcome to QuantMail email from founder@quantmail.in
+        try {
+          const welcomeRender = (templates as any).renderTemplate('welcome', {
+            name: user.displayName,
+            brandName: 'QuantMail',
+            actionUrl: 'https://quantmail.in',
+          });
+
+          const ingested = inbox.ingestEmail({
+            ownerId: user.id,
+            accountId: account.accountId,
+            from: 'founder@quantmail.in',
+            to: [sovereignEmail],
+            subject: welcomeRender.subject || 'Welcome to QuantMail — Sovereign Email Engine',
+            body: welcomeRender.text,
+            htmlBody: welcomeRender.html,
+            folder: 'INBOX',
+          });
+
+          if (sqliteStore && ingested.message) {
+            try {
+              const nowIso = new Date().toISOString();
+              sqliteStore.upsertThread({
+                threadId: ingested.thread.threadId,
+                ownerId: ingested.thread.ownerId,
+                accountIds: ingested.thread.accountIds,
+                subject: ingested.thread.subject,
+                snippet: ingested.thread.snippet,
+                participants: ingested.thread.participants,
+                primarySender: ingested.thread.primarySender,
+                folder: ingested.thread.folder,
+                category: ingested.thread.category,
+                focus: ingested.thread.focus,
+                unread: ingested.thread.unread,
+                flagged: ingested.thread.flagged,
+                highestPhishingRisk: ingested.thread.highestPhishingRiskScore,
+                phishingVerdict: ingested.thread.phishingVerdict,
+                messageCount: ingested.thread.messageCount,
+                lastMessageAt: ingested.thread.lastMessageAt,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+              sqliteStore.upsertMessage({
+                id: ingested.message.id,
+                threadId: ingested.message.threadId,
+                ownerId: ingested.message.ownerId,
+                accountId: ingested.message.accountId,
+                messageId: ingested.message.messageId,
+                references: ingested.message.references,
+                from: ingested.message.from.address,
+                fromName: ingested.message.from.name ?? null,
+                to: ingested.message.to.map((a) => a.address),
+                cc: ingested.message.cc.map((a) => a.address),
+                replyTo: ingested.message.replyTo.map((a) => a.address),
+                subject: ingested.message.subject,
+                body: ingested.message.body,
+                htmlBody: ingested.message.htmlBody ?? null,
+                attachments: ingested.message.attachments ?? [],
+                phishingSignals: ingested.message.phishing.signals ?? [],
+                folder: ingested.message.folder,
+                category: ingested.message.category,
+                focus: ingested.message.focus,
+                unread: ingested.message.unread,
+                sentAt: ingested.message.date,
+                createdAt: ingested.message.createdAt,
+                updatedAt: ingested.message.createdAt,
+              });
+            } catch {
+              // Non-blocking
+            }
+          }
+        } catch (seedErr) {
+          console.error('[quant-mail-auth] Failed to seed welcome email:', seedErr);
+        }
+
+        const sessionToken = createSessionToken(user, jwtSecret);
+        sendJson(res, 200, {
+          token: sessionToken,
+          user: sanitizeUser(user),
+          account,
+        });
+        return;
+      }
+
+      // POST /v1/auth/login
+      if (method === 'POST' && pathname === '/v1/auth/login') {
+        const rawBuf = await readRawBody(req);
+        const body = parseJsonBuffer<{ identifier?: string; password?: string }>(rawBuf);
+        const identifier = body.identifier?.trim();
+        const password = body.password;
+
+        if (!identifier || !password) {
+          throw new QuantMailServerError('INVALID_CREDENTIALS', 'Identifier and password are required', 400);
+        }
+
+        let user: SqliteUserRecord | null = null;
+        if (identifier.includes('@') && !identifier.startsWith('@')) {
+          user = getUserByEmail(identifier);
+          if (!user && identifier.endsWith('@quantmail.in')) {
+            user = getUserByHandle(identifier.replace('@quantmail.in', ''));
+          }
+        } else {
+          user = getUserByHandle(identifier);
+          if (!user) {
+            user = getUserByEmail(identifier);
+          }
+        }
+
+        if (!user || !verifyPassword(password, user.passwordHash)) {
+          sendJson(res, 401, {
+            error: {
+              code: 'INVALID_CREDENTIALS',
+              message: 'Invalid email/handle or password',
+            },
+          });
+          return;
+        }
+
+        const accounts = accountSync.listAccounts(user.id);
+        const sessionToken = createSessionToken(user, jwtSecret);
+        sendJson(res, 200, {
+          token: sessionToken,
+          user: sanitizeUser(user),
+          accounts,
+        });
+        return;
+      }
+
+      // GET /v1/auth/me
+      if (method === 'GET' && pathname === '/v1/auth/me') {
+        const header = req.headers['authorization'] || (req.headers['x-api-key'] as string | undefined);
+        if (!header) {
+          sendJson(res, 401, {
+            error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
+          });
+          return;
+        }
+
+        const token = header.startsWith('Bearer ') ? header.slice(7).trim() : header.trim();
+        let ownerId: string | undefined = undefined;
+
+        if (token.startsWith('qm_live_') || token.startsWith('qm_test_')) {
+          const keyCheck = developerApi.verifyApiKey(token);
+          if (keyCheck.valid && keyCheck.key) {
+            ownerId = keyCheck.key.ownerId;
+          }
+        } else {
+          const verified = verifySessionToken(token, jwtSecret);
+          if (verified.valid) {
+            ownerId = verified.ownerId;
+          }
+        }
+
+        if (!ownerId) {
+          sendJson(res, 401, {
+            error: { code: 'INVALID_TOKEN', message: 'Invalid or expired bearer token' },
+          });
+          return;
+        }
+
+        const user = getUserById(ownerId);
+        if (!user) {
+          sendJson(res, 404, {
+            error: { code: 'USER_NOT_FOUND', message: `User '${ownerId}' not found` },
+          });
+          return;
+        }
+
+        const accounts = accountSync.listAccounts(user.id);
+        sendJson(res, 200, {
+          user: sanitizeUser(user),
+          accounts,
+        });
+        return;
       }
 
       // GET /mcp

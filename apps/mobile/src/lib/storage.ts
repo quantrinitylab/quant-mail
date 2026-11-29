@@ -12,10 +12,33 @@ export const STORAGE_KEYS = {
   OFFLINE_THREADS_PREFIX: 'quantmail:threads:',
   CUSTOM_SERVER_URL: 'quantmail:custom_server_url',
   OFFLINE_DRAFTS: 'quantmail:drafts',
+  AUTH_TOKEN: 'quantmail:auth_token',
+  USER_PROFILE: 'quantmail:user_profile',
 } as const;
 
 export class StorageClient {
   private memoryCache: Map<string, string> = new Map();
+  private authListeners: Set<(token: string | null) => void> = new Set();
+
+  /**
+   * Subscribes to authentication state changes.
+   */
+  onAuthChange(listener: (token: string | null) => void): () => void {
+    this.authListeners.add(listener);
+    return () => {
+      this.authListeners.delete(listener);
+    };
+  }
+
+  private notifyAuthChange(token: string | null): void {
+    this.authListeners.forEach((listener) => {
+      try {
+        listener(token);
+      } catch {
+        // Ignored
+      }
+    });
+  }
 
   /**
    * Safely retrieves a raw string value from memory cache or AsyncStorage.
@@ -139,10 +162,65 @@ export class StorageClient {
   }
 
   /**
+   * Retrieves the stored auth session token.
+   */
+  async getAuthToken(): Promise<string | null> {
+    return this.getItem(STORAGE_KEYS.AUTH_TOKEN);
+  }
+
+  /**
+   * Persists the auth session token.
+   */
+  async setAuthToken(token: string): Promise<void> {
+    await this.setItem(STORAGE_KEYS.AUTH_TOKEN, token);
+    this.notifyAuthChange(token);
+  }
+
+  /**
+   * Removes the auth session token.
+   */
+  async removeAuthToken(): Promise<void> {
+    await this.removeItem(STORAGE_KEYS.AUTH_TOKEN);
+    this.notifyAuthChange(null);
+  }
+
+  /**
+   * Retrieves user profile information.
+   */
+  async getUserProfile<T = any>(): Promise<T | null> {
+    const raw = await this.getItem(STORAGE_KEYS.USER_PROFILE);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Persists user profile information.
+   */
+  async setUserProfile(profile: any): Promise<void> {
+    if (profile === null || profile === undefined) {
+      await this.removeItem(STORAGE_KEYS.USER_PROFILE);
+    } else {
+      await this.setItem(STORAGE_KEYS.USER_PROFILE, JSON.stringify(profile));
+    }
+  }
+
+  /**
+   * Removes user profile information.
+   */
+  async removeUserProfile(): Promise<void> {
+    await this.removeItem(STORAGE_KEYS.USER_PROFILE);
+  }
+
+  /**
    * Clears all cached data in storage.
    */
   async clearAll(): Promise<void> {
     this.memoryCache.clear();
+    this.notifyAuthChange(null);
     try {
       await AsyncStorage.clear();
     } catch {

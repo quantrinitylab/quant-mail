@@ -66,6 +66,8 @@ import {
 } from '../types';
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
+import { OnboardingScreen } from '../screens/OnboardingScreen';
+import * as LucideIcons from 'lucide-react-native';
 
 const Tab = createBottomTabNavigator<RootTabParamList>();
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -860,14 +862,19 @@ export function SettingsScreen() {
   const [ownerId, setOwnerId] = useState('');
   const [healthStatus, setHealthStatus] = useState<string>('Unchecked');
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [userProfile, setUserProfile] = useState<any>(null);
 
   useEffect(() => {
     (async () => {
       const url = await apiClient.getBaseUrl();
       setServerUrl(url);
       setOwnerId(apiClient.getOwnerId());
-      const accs = await storage.getAccounts();
+      const [accs, prof] = await Promise.all([
+        storage.getAccounts(),
+        storage.getUserProfile(),
+      ]);
       setAccounts(accs);
+      setUserProfile(prof);
     })();
   }, []);
 
@@ -889,8 +896,55 @@ export function SettingsScreen() {
     Alert.alert('Settings Saved', 'Backend endpoint updated successfully');
   };
 
+  const handleSignOut = () => {
+    Alert.alert(
+      'Sign Out',
+      'Are you sure you want to sign out of QuantMail? Your local session token will be removed.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Sign Out',
+          style: 'destructive',
+          onPress: async () => {
+            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+            apiClient.setAuthToken(null);
+            await storage.removeAuthToken();
+            await storage.removeUserProfile();
+          },
+        },
+      ]
+    );
+  };
+
   return (
     <ScrollView style={styles.screenContainer} contentContainerStyle={styles.settingsContent}>
+      <View style={styles.settingsSection}>
+        <Text style={styles.sectionHeader}>Session & Identity</Text>
+        <View style={styles.itemCard}>
+          <View style={styles.itemCardHeader}>
+            <View style={styles.keyTitleBox}>
+              <User size={16} color={colors.accent} />
+              <Text style={styles.itemName}>
+                {userProfile?.displayName || (accounts[0] ? accounts[0].displayName : 'QuantMail User')}
+              </Text>
+            </View>
+            <View style={styles.sovereignBadge}>
+              <Text style={styles.sovereignBadgeText}>Sovereign</Text>
+            </View>
+          </View>
+          <Text style={styles.itemMetaText}>
+            {userProfile?.email || (accounts[0] ? accounts[0].email : 'Connected')}
+          </Text>
+          <TouchableOpacity
+            style={styles.signOutButton}
+            onPress={handleSignOut}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.signOutButtonText}>Sign Out</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
       <View style={styles.settingsSection}>
         <Text style={styles.sectionHeader}>Endpoint Configuration</Text>
         <Text style={styles.inputLabel}>Backend Server URL</Text>
@@ -1453,6 +1507,40 @@ export function MainTabNavigator() {
 // ============================================================================
 
 export function RootNavigator() {
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    storage.getAuthToken().then((token) => {
+      if (isMounted) {
+        setIsAuthenticated(!!token);
+      }
+    });
+
+    const unsubscribe = storage.onAuthChange((token) => {
+      if (isMounted) {
+        setIsAuthenticated(!!token);
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
+  }, []);
+
+  if (isAuthenticated === null) {
+    return (
+      <View style={[styles.screenContainer, styles.loadingCenter]}>
+        <ActivityIndicator size="large" color={colors.accent} />
+      </View>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <OnboardingScreen onComplete={() => setIsAuthenticated(true)} />;
+  }
+
   return (
     <Stack.Navigator
       screenOptions={{
@@ -2233,6 +2321,36 @@ const styles = StyleSheet.create({
   },
   providerOptionTextActive: {
     color: colors.text,
+    fontWeight: typography.fontWeights.bold,
+  },
+  loadingCenter: {
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  signOutButton: {
+    marginTop: spacing.md,
+    backgroundColor: colors.dangerSubtle,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    borderRadius: radii.md,
+    paddingVertical: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  signOutButtonText: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  sovereignBadge: {
+    backgroundColor: colors.accentSubtle,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xxs,
+    borderRadius: radii.full,
+  },
+  sovereignBadgeText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.tiny,
     fontWeight: typography.fontWeights.bold,
   },
 });

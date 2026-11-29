@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 /**
@@ -28,6 +29,41 @@ export interface SqliteMailStoreOptions {
   busyTimeoutMs?: number;
   /** Disable FTS5 even when the runtime supports it (forces LIKE search). */
   enableFts5?: boolean;
+}
+
+export interface SqliteUserRecord {
+  id: string;
+  email: string;
+  handle: string;
+  passwordHash: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SqliteUserInput {
+  id?: string;
+  email: string;
+  handle: string;
+  passwordHash?: string;
+  password_hash?: string;
+  displayName?: string;
+  display_name?: string;
+  avatarUrl?: string | null;
+  avatar_url?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SqliteAuthVerificationRecord {
+  id: string;
+  email: string;
+  code: string;
+  verificationToken?: string | null;
+  expiresAt: string;
+  used: boolean | number;
+  createdAt: string;
 }
 
 export interface SqliteAccountRecord {
@@ -278,6 +314,31 @@ export interface SqliteUnsubscribeInput {
 }
 
 const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  handle TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  avatar_url TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_users_handle ON users(handle);
+
+CREATE TABLE IF NOT EXISTS auth_verifications (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  code TEXT NOT NULL,
+  verification_token TEXT,
+  expires_at TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_verifications_email ON auth_verifications(email);
+CREATE INDEX IF NOT EXISTS idx_auth_verifications_token ON auth_verifications(verification_token);
+
 CREATE TABLE IF NOT EXISTS accounts (
   account_id TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL,
@@ -1528,6 +1589,177 @@ export class SqliteMailStore {
   }
 
   // -------------------------------------------------------------------------
+  // users & auth verifications
+  // -------------------------------------------------------------------------
+
+  createUser(user: SqliteUserInput): SqliteUserRecord {
+    const id = user.id?.trim() || `usr_${randomUUID()}`;
+    const email = normalizeEmail(user.email);
+    const handle = user.handle.trim().replace(/^@/, '').toLowerCase();
+    const passwordHash = user.passwordHash || user.password_hash;
+    if (!passwordHash) {
+      throw new SqliteStoreError('INVALID_PASSWORD', 'Password hash is required');
+    }
+    const displayName = user.displayName?.trim() || user.display_name?.trim() || handle;
+    const avatarUrl = user.avatarUrl !== undefined ? user.avatarUrl : (user.avatar_url ?? null);
+    const createdAt = user.createdAt || nowIso();
+    const updatedAt = user.updatedAt || createdAt;
+
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO users (id, email, handle, password_hash, display_name, avatar_url, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, email, handle, passwordHash, displayName, avatarUrl, createdAt, updatedAt);
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.includes('UNIQUE constraint failed')) {
+        throw new SqliteStoreError('USER_EXISTS', err.message);
+      }
+      throw err;
+    }
+
+    const created: SqliteUserRecord = {
+      id,
+      email,
+      handle,
+      passwordHash,
+      displayName,
+      avatarUrl,
+      createdAt,
+      updatedAt,
+    };
+    Object.defineProperty(created, 'password_hash', {
+      enumerable: false,
+      configurable: true,
+      get: () => created.passwordHash,
+    });
+    Object.defineProperty(created, 'display_name', {
+      enumerable: false,
+      configurable: true,
+      get: () => created.displayName,
+    });
+    Object.defineProperty(created, 'avatar_url', {
+      enumerable: false,
+      configurable: true,
+      get: () => created.avatarUrl,
+    });
+    return created;
+  }
+
+  getUserById(id: string): SqliteUserRecord | null {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id.trim()) as Row | undefined;
+    return row ? rowToUser(row) : null;
+  }
+
+  getUserByEmail(email: string): SqliteUserRecord | null {
+    let norm: string;
+    try {
+      norm = normalizeEmail(email);
+    } catch {
+      norm = email.trim().toLowerCase();
+    }
+    const row = this.db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(norm) as Row | undefined;
+    return row ? rowToUser(row) : null;
+  }
+
+  getUserByHandle(handle: string): SqliteUserRecord | null {
+    const norm = handle.trim().replace(/^@/, '').toLowerCase();
+    const row = this.db.prepare('SELECT * FROM users WHERE LOWER(handle) = ?').get(norm) as Row | undefined;
+    return row ? rowToUser(row) : null;
+  }
+
+  isHandleAvailable(handle: string): boolean {
+    const norm = handle.trim().replace(/^@/, '').toLowerCase();
+    if (!norm) return false;
+    const RESERVED = new Set([
+      'admin',
+      'administrator',
+      'support',
+      'root',
+      'quant',
+      'quantmail',
+      'system',
+      'postmaster',
+      'abuse',
+      'security',
+      'founder',
+      'help',
+      'api',
+      'mail',
+      'noreply',
+      'no-reply',
+    ]);
+    if (RESERVED.has(norm)) {
+      return false;
+    }
+    const row = this.db.prepare('SELECT 1 AS present FROM users WHERE LOWER(handle) = ?').get(norm) as Row | undefined;
+    return !row;
+  }
+
+  createVerification(email: string, code: string, expiresAt: string | Date): string {
+    const id = `ver_${randomUUID()}`;
+    const exp = expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt;
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO auth_verifications (id, email, code, verification_token, expires_at, used, created_at)
+         VALUES (?, ?, ?, NULL, ?, 0, ?)`,
+      )
+      .run(id, normalizeEmail(email), code.trim(), exp, createdAt);
+    return id;
+  }
+
+  verifyCode(email: string, code: string): string | null {
+    let norm: string;
+    try {
+      norm = normalizeEmail(email);
+    } catch {
+      return null;
+    }
+    const trimmedCode = code.trim();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM auth_verifications
+         WHERE LOWER(email) = ? AND code = ? AND used = 0
+         ORDER BY created_at DESC`,
+      )
+      .all(norm, trimmedCode) as Row[];
+
+    for (const row of rows) {
+      const expiresAt = toText(row.expires_at);
+      if (Date.parse(expiresAt) > Date.now()) {
+        const verificationToken = randomUUID();
+        this.db
+          .prepare('UPDATE auth_verifications SET verification_token = ? WHERE id = ?')
+          .run(verificationToken, toText(row.id));
+        return verificationToken;
+      }
+    }
+    return null;
+  }
+
+  consumeVerificationToken(token: string): string | null {
+    const trimmed = token.trim();
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare('SELECT * FROM auth_verifications WHERE verification_token = ? AND used = 0')
+      .get(trimmed) as Row | undefined;
+
+    if (!row) {
+      return null;
+    }
+
+    const expiresAt = toText(row.expires_at);
+    if (Date.parse(expiresAt) <= Date.now()) {
+      return null;
+    }
+
+    this.db.prepare('UPDATE auth_verifications SET used = 1 WHERE id = ?').run(toText(row.id));
+    return toText(row.email);
+  }
+
+  // -------------------------------------------------------------------------
   // async CRUD helpers
   // -------------------------------------------------------------------------
 
@@ -1767,6 +1999,38 @@ export class SqliteMailStore {
 
   async removeUnsubscribeAsync(ownerId: string, email: string): Promise<boolean> {
     return this.removeUnsubscribe(ownerId, email);
+  }
+
+  async createUserAsync(user: SqliteUserInput): Promise<SqliteUserRecord> {
+    return this.createUser(user);
+  }
+
+  async getUserByIdAsync(id: string): Promise<SqliteUserRecord | null> {
+    return this.getUserById(id);
+  }
+
+  async getUserByEmailAsync(email: string): Promise<SqliteUserRecord | null> {
+    return this.getUserByEmail(email);
+  }
+
+  async getUserByHandleAsync(handle: string): Promise<SqliteUserRecord | null> {
+    return this.getUserByHandle(handle);
+  }
+
+  async isHandleAvailableAsync(handle: string): Promise<boolean> {
+    return this.isHandleAvailable(handle);
+  }
+
+  async createVerificationAsync(email: string, code: string, expiresAt: string | Date): Promise<string> {
+    return this.createVerification(email, code, expiresAt);
+  }
+
+  async verifyCodeAsync(email: string, code: string): Promise<string | null> {
+    return this.verifyCode(email, code);
+  }
+
+  async consumeVerificationTokenAsync(token: string): Promise<string | null> {
+    return this.consumeVerificationToken(token);
   }
 }
 
@@ -2018,6 +2282,47 @@ function rowToUnsubscribe(row: Row): SqliteUnsubscribeRecord {
     email: toText(row.email),
     reason: toText(row.reason),
     source: toText(row.source),
+    createdAt: toText(row.created_at),
+  };
+}
+
+function rowToUser(row: Row): SqliteUserRecord {
+  const record: SqliteUserRecord = {
+    id: toText(row.id),
+    email: toText(row.email),
+    handle: toText(row.handle),
+    passwordHash: toText(row.password_hash),
+    displayName: toText(row.display_name),
+    avatarUrl: toOptionalText(row.avatar_url),
+    createdAt: toText(row.created_at),
+    updatedAt: toText(row.updated_at),
+  };
+  Object.defineProperty(record, 'password_hash', {
+    enumerable: false,
+    configurable: true,
+    get: () => record.passwordHash,
+  });
+  Object.defineProperty(record, 'display_name', {
+    enumerable: false,
+    configurable: true,
+    get: () => record.displayName,
+  });
+  Object.defineProperty(record, 'avatar_url', {
+    enumerable: false,
+    configurable: true,
+    get: () => record.avatarUrl,
+  });
+  return record;
+}
+
+function rowToAuthVerification(row: Row): SqliteAuthVerificationRecord {
+  return {
+    id: toText(row.id),
+    email: toText(row.email),
+    code: toText(row.code),
+    verificationToken: toOptionalText(row.verification_token),
+    expiresAt: toText(row.expires_at),
+    used: toNumber(row.used),
     createdAt: toText(row.created_at),
   };
 }

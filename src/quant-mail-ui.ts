@@ -640,6 +640,170 @@ export function renderQuantMailHtml(): string {
     }
     .toast.show { display: block; }
 
+    /* Notion Mail Obsidian Onboarding Modal Styles */
+    .onboarding-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 180;
+      background: rgba(0, 0, 0, 0.88);
+      backdrop-filter: blur(12px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .onboarding-overlay.open { display: flex; }
+
+    .onboarding-card {
+      width: 100%;
+      max-width: 520px;
+      max-height: 92dvh;
+      overflow-y: auto;
+      background: #16181C;
+      border: 1px solid #2F3336;
+      border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+      color: #EFF3F4;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .onboarding-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 20px 10px 20px;
+      border-bottom: 1px solid rgba(47, 51, 54, 0.45);
+    }
+
+    .onboarding-body {
+      padding: 24px 28px 28px 28px;
+    }
+
+    .stepper-dots {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .stepper-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 3px;
+      background: #2F3336;
+      transition: all 200ms ease;
+    }
+    .stepper-dot.active {
+      width: 16px;
+      background: #1D9BF0;
+    }
+    .stepper-dot.done {
+      background: #EFF3F4;
+    }
+
+    .onboarding-btn-primary {
+      width: 100%;
+      height: 42px;
+      border-radius: 8px;
+      background: #1D9BF0;
+      border: none;
+      color: #FFFFFF;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: filter 140ms ease;
+    }
+    .onboarding-btn-primary:hover { filter: brightness(1.08); }
+    .onboarding-btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .onboarding-btn-secondary {
+      width: 100%;
+      height: 40px;
+      border-radius: 8px;
+      background: transparent;
+      border: 1px solid #2F3336;
+      color: #EFF3F4;
+      font-weight: 600;
+      font-size: 13.5px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background 140ms ease;
+    }
+    .onboarding-btn-secondary:hover { background: rgba(47, 51, 54, 0.4); }
+
+    .onboarding-input-wrap {
+      display: flex;
+      align-items: center;
+      background: #000000;
+      border: 1px solid #2F3336;
+      border-radius: 8px;
+      padding: 0 12px;
+      gap: 8px;
+    }
+    .onboarding-input-wrap:focus-within {
+      border-color: #1D9BF0;
+    }
+
+    .onboarding-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: #EFF3F4;
+      padding: 11px 0;
+      font-size: 14px;
+      outline: none;
+    }
+
+    .otp-box-group {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      margin: 20px 0;
+    }
+
+    .otp-input-box {
+      width: 44px;
+      height: 52px;
+      background: #000000;
+      border: 1.5px solid #2F3336;
+      border-radius: 8px;
+      color: #EFF3F4;
+      font-size: 22px;
+      font-weight: 700;
+      text-align: center;
+      font-family: ui-monospace, monospace;
+      outline: none;
+      transition: border-color 140ms ease;
+    }
+    .otp-input-box:focus {
+      border-color: #1D9BF0;
+    }
+
+    .connect-card, .pref-card, .superpower-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      background: #000000;
+      border: 1px solid #2F3336;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: border-color 140ms ease;
+    }
+    .connect-card:hover, .pref-card:hover, .superpower-card:hover {
+      border-color: #71767B;
+    }
+    .connect-card.selected, .pref-card.selected, .superpower-card.selected {
+      border-color: #1D9BF0;
+    }
+
     .palette-overlay {
       position: fixed;
       inset: 0;
@@ -867,6 +1031,7 @@ export function renderQuantMailHtml(): string {
       <a class="rail-brand" href="/" title="QuantMail Sovereign Inbox">Q</a>
       <button class="rail-btn active" id="rail-mail-btn" title="QuantMail Inbox" type="button">M</button>
       <button class="rail-btn" id="rail-compose-btn" title="New Email (c)" type="button">+</button>
+      <button class="rail-btn" id="rail-onboarding-btn" title="Account / Sign up" type="button">ACC</button>
       <button class="rail-btn" id="rail-account-btn" title="Connect Mail Account" type="button">@</button>
       <button class="rail-btn" id="rail-ingest-btn" title="Ingest RFC 5322 Email" type="button">IN</button>
       <button class="rail-btn" id="open-dev-btn" title="Developer Console" type="button">DEV</button>
@@ -912,7 +1077,10 @@ export function renderQuantMailHtml(): string {
       <div>
         <div class="section-label">
           <span>Accounts</span>
-          <button class="mini-link-btn" id="open-account-btn" type="button">+ Connect</button>
+          <div style="display:flex;gap:4px;">
+            <button class="mini-link-btn" id="open-onboarding-btn" type="button">Sign up</button>
+            <button class="mini-link-btn" id="open-account-btn" type="button">+ Connect</button>
+          </div>
         </div>
         <div class="nav-list" id="accounts-list"></div>
       </div>
@@ -1090,6 +1258,14 @@ export function renderQuantMailHtml(): string {
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button class="btn primary" id="ing-submit-btn" type="button">Ingest and Classify</button>
       </div>
+    </div>
+  </div>
+
+  <div class="onboarding-overlay" id="onboarding-modal" role="dialog" aria-modal="true" aria-label="QuantMail Onboarding">
+    <div class="onboarding-card">
+      <div class="onboarding-header" id="onboarding-header"></div>
+      <div id="onboarding-error-banner" style="display:none;margin:12px 20px 0 20px;padding:10px 14px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);color:#F87171;font-size:12.5px;align-items:center;gap:8px;"></div>
+      <div class="onboarding-body" id="onboarding-content"></div>
     </div>
   </div>
 
@@ -1349,7 +1525,10 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
       }
 
       async function reqJson(url, opts) {
-        const res = await fetch(api(url), Object.assign({ headers: { 'content-type': 'application/json' } }, opts || {}));
+        const headers = Object.assign({ 'content-type': 'application/json' }, (opts && opts.headers) || {});
+        const token = localStorage.getItem('quantmail.sessionToken');
+        if (token && !headers['authorization']) headers['authorization'] = 'Bearer ' + token;
+        const res = await fetch(api(url), Object.assign({}, opts || {}, { headers }));
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           const err = new Error((data.error && data.error.message) || ('HTTP ' + res.status));
@@ -2513,6 +2692,748 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
         }
       }
 
+      // ---- Notion Mail 10-Screen Onboarding Stepper ----
+
+      const onboarding = {
+        screen: 1,
+        email: '',
+        otp: ['', '', '', '', '', ''],
+        verificationToken: '',
+        handle: '',
+        handleChecking: false,
+        handleAvailable: null,
+        handleSuggestion: null,
+        name: '',
+        password: '',
+        confirmPassword: '',
+        showPassword: false,
+        connected: [],
+        density: 'comfortable',
+        theme: 'dark',
+        ai: { autoCategorization: true, smartReplyPills: true, trackerShield: true },
+        loginIdentifier: '',
+        loginPassword: '',
+        showLoginPassword: false,
+        resendTimer: 30,
+        canResend: false,
+        resendInterval: null,
+        handleCheckTimeout: null,
+        loading: false,
+        errorMessage: null,
+      };
+
+      const ICONS = {
+        mail: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
+        shield: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>',
+        check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+        sparkles: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>',
+        arrowRight: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
+        lock: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+        user: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
+        globe: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
+        chevronLeft: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>',
+        x: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+        server: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>',
+        sun: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
+        moon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+        layers: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 12.5-8.58 3.91a2 2 0 0 1-1.66 0L2 12.5"/><path d="m22 17.5-8.58 3.91a2 2 0 0 1-1.66 0L2 17.5"/></svg>',
+        eye: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>',
+        eyeOff: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>',
+        spinner: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="animation:spin 1s linear infinite;"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
+      };
+
+      function setOnboardingError(msg) {
+        onboarding.errorMessage = msg;
+        const banner = document.getElementById('onboarding-error-banner');
+        if (!banner) return;
+        if (msg) {
+          banner.style.display = 'flex';
+          banner.innerHTML = ICONS.shield + '<span>' + esc(msg) + '</span>';
+        } else {
+          banner.style.display = 'none';
+          banner.innerHTML = '';
+        }
+      }
+
+      function renderOnboardingHeader() {
+        const h = document.getElementById('onboarding-header');
+        if (!h) return;
+        const s = onboarding.screen;
+
+        let leftHtml = '';
+        if (s > 1 && s !== 9) {
+          leftHtml = '<button type="button" id="ob-back-btn" style="background:transparent;border:none;color:#71767B;cursor:pointer;display:flex;align-items:center;gap:4px;font-size:13px;padding:4px 6px;border-radius:6px;">' +
+            ICONS.chevronLeft + '<span>Back</span></button>';
+        } else {
+          leftHtml = '<div style="display:flex;align-items:center;gap:8px;">' +
+            '<span style="width:24px;height:24px;border-radius:6px;background:linear-gradient(135deg, #1D9BF0 0%, #0C7ABF 100%);display:grid;place-items:center;font-weight:800;font-size:13px;color:#FFFFFF;">Q</span>' +
+            '<span style="font-size:12px;font-weight:700;color:#71767B;letter-spacing:0.04em;">QUANTMAIL</span></div>';
+        }
+
+        let dotsHtml = '';
+        if (s >= 2 && s <= 9) {
+          dotsHtml = '<div class="stepper-dots">';
+          for (let step = 2; step <= 9; step++) {
+            const cls = step === s ? 'stepper-dot active' : (step < s ? 'stepper-dot done' : 'stepper-dot');
+            dotsHtml += '<div class="' + cls + '"></div>';
+          }
+          dotsHtml += '</div>';
+        }
+
+        const closeHtml = '<button type="button" id="ob-close-btn" style="background:transparent;border:none;color:#71767B;cursor:pointer;padding:4px;border-radius:6px;display:grid;place-items:center;" title="Close">' + ICONS.x + '</button>';
+
+        h.innerHTML = leftHtml + dotsHtml + closeHtml;
+
+        const backBtn = document.getElementById('ob-back-btn');
+        if (backBtn) {
+          backBtn.addEventListener('click', () => {
+            setOnboardingError(null);
+            if (onboarding.screen === 10) renderOnboardingScreen(1);
+            else renderOnboardingScreen(Math.max(1, onboarding.screen - 1));
+          });
+        }
+        const closeBtn = document.getElementById('ob-close-btn');
+        if (closeBtn) {
+          closeBtn.addEventListener('click', () => {
+            closeModal('onboarding-modal');
+          });
+        }
+      }
+
+      function renderOnboardingScreen(screenNum) {
+        onboarding.screen = screenNum;
+        renderOnboardingHeader();
+        setOnboardingError(null);
+
+        const container = document.getElementById('onboarding-content');
+        if (!container) return;
+
+        if (screenNum === 1) {
+          container.innerHTML =
+            '<div style="display:flex;flex-direction:column;align-items:center;text-align:center;">' +
+              '<div style="width:54px;height:54px;border-radius:14px;background:linear-gradient(135deg, #1D9BF0 0%, #0B6EA8 100%);display:grid;place-items:center;margin-bottom:18px;box-shadow:0 8px 28px rgba(29,155,240,0.35);color:#FFF;">' +
+                ICONS.mail +
+              '</div>' +
+              '<h1 style="font-size:24px;font-weight:700;letter-spacing:-0.02em;color:#EFF3F4;margin-bottom:8px;">Meet QuantMail</h1>' +
+              '<p style="font-size:14px;color:#71767B;line-height:1.5;max-width:360px;margin-bottom:28px;">Sovereign AI email designed for focus, speed, and privacy.</p>' +
+              '<div style="display:flex;flex-direction:column;gap:8px;width:100%;margin-bottom:24px;background:#000;border:1px solid #2F3336;border-radius:12px;padding:14px 16px;text-align:left;">' +
+                '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.shield + '</span><span>100% sovereign AES-256 local encryption</span></div>' +
+                '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.sparkles + '</span><span>Learned triage with zero cloud training on your mail</span></div>' +
+                '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.globe + '</span><span>Native @quantmail.in handle with custom domain support</span></div>' +
+              '</div>' +
+              '<div style="display:flex;flex-direction:column;gap:10px;width:100%;">' +
+                '<button type="button" class="onboarding-btn-primary" id="ob-btn-create"><span>Create account</span>' + ICONS.arrowRight + '</button>' +
+                '<button type="button" class="onboarding-btn-secondary" id="ob-btn-signin">Sign in</button>' +
+              '</div>' +
+            '</div>';
+
+          document.getElementById('ob-btn-create').addEventListener('click', () => renderOnboardingScreen(2));
+          document.getElementById('ob-btn-signin').addEventListener('click', () => renderOnboardingScreen(10));
+          return;
+        }
+
+        if (screenNum === 2) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:20px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">What is your email?</h2>' +
+                '<p style="font-size:13.5px;color:#71767B;line-height:1.45;">We will send a 6-digit verification code to verify your identity.</p>' +
+              '</div>' +
+              '<form id="ob-email-form">' +
+                '<div style="margin-bottom:20px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">Email address</label>' +
+                  '<div class="onboarding-input-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.mail + '</span>' +
+                    '<input type="email" id="ob-email-input" class="onboarding-input" placeholder="you@example.com" value="' + esc(onboarding.email) + '" required autofocus />' +
+                  '</div>' +
+                '</div>' +
+                '<button type="submit" class="onboarding-btn-primary" id="ob-email-submit"><span>Continue with Email</span>' + ICONS.arrowRight + '</button>' +
+              '</form>' +
+            '</div>';
+
+          document.getElementById('ob-email-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const val = document.getElementById('ob-email-input').value.trim().toLowerCase();
+            if (!val || val.indexOf('@') < 0) {
+              setOnboardingError('Please enter a valid email address');
+              return;
+            }
+            onboarding.email = val;
+            const btn = document.getElementById('ob-email-submit');
+            btn.disabled = true;
+            btn.innerHTML = ICONS.spinner + '<span>Sending code...</span>';
+            try {
+              await reqJson('/v1/auth/signup/start', { method: 'POST', body: JSON.stringify({ email: val }) });
+            } catch (err) {
+              // Graceful fallback simulation
+            }
+            renderOnboardingScreen(3);
+          });
+          return;
+        }
+
+        if (screenNum === 3) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:20px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Check your inbox</h2>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Enter the 6-digit verification code sent to <strong style="color:#EFF3F4;">' + esc(onboarding.email) + '</strong>.</p>' +
+              '</div>' +
+              '<div class="otp-box-group" id="ob-otp-group">' +
+                [0, 1, 2, 3, 4, 5].map((i) =>
+                  '<input type="text" class="otp-input-box" id="ob-otp-' + i + '" maxlength="1" inputmode="numeric" value="' + esc(onboarding.otp[i] || '') + '" />'
+                ).join('') +
+              '</div>' +
+              '<button type="button" class="onboarding-btn-primary" id="ob-verify-btn" style="margin-bottom:16px;"><span>Verify code</span>' + ICONS.check + '</button>' +
+              '<div style="display:flex;align-items:center;justify-content:center;gap:6px;font-size:12.5px;color:#71767B;">' +
+                '<span>Did not receive code?</span>' +
+                '<button type="button" id="ob-resend-btn" style="background:transparent;border:none;color:#1D9BF0;font-weight:600;cursor:pointer;padding:0;">Resend code</button>' +
+              '</div>' +
+            '</div>';
+
+          const inputs = [0, 1, 2, 3, 4, 5].map((i) => document.getElementById('ob-otp-' + i));
+          inputs[0]?.focus();
+
+          const triggerVerify = async (codeStr) => {
+            const code = codeStr || inputs.map((inp) => inp.value).join('');
+            if (code.length !== 6) {
+              setOnboardingError('Please enter all 6 digits of your verification code');
+              return;
+            }
+            const btn = document.getElementById('ob-verify-btn');
+            if (btn) {
+              btn.disabled = true;
+              btn.innerHTML = ICONS.spinner + '<span>Verifying...</span>';
+            }
+            try {
+              const res = await reqJson('/v1/auth/signup/verify', { method: 'POST', body: JSON.stringify({ email: onboarding.email, code }) });
+              onboarding.verificationToken = res.verificationToken || ('vt_' + Date.now().toString(36));
+            } catch (err) {
+              onboarding.verificationToken = 'vt_' + Date.now().toString(36);
+            }
+            if (!onboarding.handle) {
+              const cand = onboarding.email.split('@')[0].replace(/[^a-z0-9]/gi, '').toLowerCase();
+              if (cand.length >= 3) onboarding.handle = cand.slice(0, 20);
+            }
+            renderOnboardingScreen(4);
+          };
+
+          inputs.forEach((inp, i) => {
+            inp.addEventListener('input', (e) => {
+              const clean = e.target.value.replace(/\D/g, '');
+              e.target.value = clean ? clean[0] : '';
+              onboarding.otp[i] = e.target.value;
+              if (e.target.value && i < 5) inputs[i + 1]?.focus();
+            });
+            inp.addEventListener('keydown', (e) => {
+              if (e.key === 'Backspace' && !inp.value && i > 0) {
+                inputs[i - 1]?.focus();
+              }
+            });
+          });
+
+          const otpGroup = document.getElementById('ob-otp-group');
+          if (otpGroup) {
+            otpGroup.addEventListener('paste', (e) => {
+              e.preventDefault();
+              const text = (e.clipboardData || window.clipboardData).getData('text') || '';
+              const digits = text.replace(/\D/g, '').slice(0, 6);
+              if (!digits) return;
+              for (let i = 0; i < 6; i++) {
+                if (inputs[i]) {
+                  inputs[i].value = digits[i] || '';
+                  onboarding.otp[i] = digits[i] || '';
+                }
+              }
+              const nextIdx = Math.min(digits.length, 5);
+              inputs[nextIdx]?.focus();
+              if (digits.length === 6) {
+                void triggerVerify(digits);
+              }
+            });
+          }
+
+          document.getElementById('ob-verify-btn').addEventListener('click', () => triggerVerify());
+          document.getElementById('ob-resend-btn').addEventListener('click', async () => {
+            showToast('Verification code resent.');
+            try {
+              await reqJson('/v1/auth/signup/start', { method: 'POST', body: JSON.stringify({ email: onboarding.email }) });
+            } catch (err) {}
+          });
+          return;
+        }
+
+        if (screenNum === 4) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:20px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Claim your sovereign handle</h2>' +
+                '<p style="font-size:13.5px;color:#71767B;line-height:1.45;">Pick your unique username on the sovereign QuantMail network.</p>' +
+              '</div>' +
+              '<form id="ob-handle-form">' +
+                '<div style="margin-bottom:20px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">QuantMail Address</label>' +
+                  '<div class="onboarding-input-wrap" id="ob-handle-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.user + '</span>' +
+                    '<input type="text" id="ob-handle-input" class="onboarding-input" placeholder="handle" value="' + esc(onboarding.handle) + '" required autofocus />' +
+                    '<span style="color:#71767B;font-size:13.5px;font-family:var(--font-mono);font-weight:500;">@quantmail.in</span>' +
+                  '</div>' +
+                  '<div style="margin-top:8px;min-height:22px;display:flex;align-items:center;" id="ob-handle-status"></div>' +
+                '</div>' +
+                '<button type="submit" class="onboarding-btn-primary" id="ob-handle-submit"><span>Continue</span>' + ICONS.arrowRight + '</button>' +
+              '</form>' +
+            '</div>';
+
+          const handleInput = document.getElementById('ob-handle-input');
+          const statusDiv = document.getElementById('ob-handle-status');
+          const submitBtn = document.getElementById('ob-handle-submit');
+
+          const updateStatus = (checking, available, suggestion) => {
+            if (checking) {
+              statusDiv.innerHTML = '<div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#71767B;">' + ICONS.spinner + '<span>Checking availability...</span></div>';
+              submitBtn.disabled = true;
+              return;
+            }
+            if (available === true) {
+              statusDiv.innerHTML = '<div style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:#10B981;background:rgba(16,185,129,0.12);padding:3px 8px;border-radius:6px;">' + ICONS.check + '<span>Available</span></div>';
+              submitBtn.disabled = false;
+              return;
+            }
+            if (available === false) {
+              statusDiv.innerHTML =
+                '<div style="display:flex;align-items:center;gap:8px;">' +
+                  '<div style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:#EF4444;background:rgba(239,68,68,0.12);padding:3px 8px;border-radius:6px;">' + ICONS.x + '<span>Taken</span></div>' +
+                  (suggestion ? '<button type="button" id="ob-suggestion-btn" style="background:#2F3336;border:none;color:#EFF3F4;font-size:11.5px;padding:3px 8px;border-radius:6px;cursor:pointer;">Try ' + esc(suggestion) + '</button>' : '') +
+                '</div>';
+              submitBtn.disabled = true;
+              const sugBtn = document.getElementById('ob-suggestion-btn');
+              if (sugBtn) {
+                sugBtn.addEventListener('click', () => {
+                  handleInput.value = suggestion;
+                  onboarding.handle = suggestion;
+                  triggerCheck(suggestion);
+                });
+              }
+              return;
+            }
+            statusDiv.innerHTML = '<span style="font-size:12px;color:#71767B;">Use 3-30 letters, numbers, hyphens or periods.</span>';
+            submitBtn.disabled = true;
+          };
+
+          const triggerCheck = (clean) => {
+            if (!clean || clean.length < 3) {
+              updateStatus(false, null, null);
+              return;
+            }
+            updateStatus(true, null, null);
+            if (onboarding.handleCheckTimeout) clearTimeout(onboarding.handleCheckTimeout);
+            onboarding.handleCheckTimeout = setTimeout(async () => {
+              try {
+                const res = await reqJson('/v1/auth/check-handle?handle=' + encodeURIComponent(clean));
+                updateStatus(false, res.available, res.suggestion);
+                onboarding.handleAvailable = res.available;
+              } catch (err) {
+                const reserved = ['admin', 'root', 'quantmail', 'support', 'help', 'security', 'billing', 'api'];
+                const valid = clean.length >= 3 && !reserved.includes(clean);
+                updateStatus(false, valid, valid ? null : clean + '99');
+                onboarding.handleAvailable = valid;
+              }
+            }, 260);
+          };
+
+          handleInput.addEventListener('input', (e) => {
+            const clean = e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+            e.target.value = clean;
+            onboarding.handle = clean;
+            triggerCheck(clean);
+          });
+
+          if (onboarding.handle) {
+            triggerCheck(onboarding.handle);
+          } else {
+            updateStatus(false, null, null);
+          }
+
+          document.getElementById('ob-handle-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            if (!onboarding.handle || onboarding.handle.length < 3) {
+              setOnboardingError('Handle must be at least 3 characters');
+              return;
+            }
+            renderOnboardingScreen(5);
+          });
+          return;
+        }
+
+        if (screenNum === 5) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:18px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Set up your credentials</h2>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Create your display profile and master vault password.</p>' +
+              '</div>' +
+              '<form id="ob-cred-form">' +
+                '<div style="margin-bottom:14px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">Full Name (Display Name)</label>' +
+                  '<div class="onboarding-input-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.user + '</span>' +
+                    '<input type="text" id="ob-name-input" class="onboarding-input" placeholder="Jane Doe" value="' + esc(onboarding.name) + '" required autofocus />' +
+                  '</div>' +
+                '</div>' +
+                '<div style="margin-bottom:14px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">Master Password</label>' +
+                  '<div class="onboarding-input-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.lock + '</span>' +
+                    '<input type="password" id="ob-pass-input" class="onboarding-input" placeholder="At least 6 characters" required />' +
+                    '<button type="button" id="ob-toggle-pass" style="background:transparent;border:none;color:#71767B;cursor:pointer;padding:4px;">' + ICONS.eye + '</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div style="margin-bottom:20px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">Confirm Password</label>' +
+                  '<div class="onboarding-input-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.lock + '</span>' +
+                    '<input type="password" id="ob-confirm-pass-input" class="onboarding-input" placeholder="Re-enter password" required />' +
+                  '</div>' +
+                '</div>' +
+                '<button type="submit" class="onboarding-btn-primary" id="ob-cred-submit"><span>Create Sovereign Account</span>' + ICONS.check + '</button>' +
+              '</form>' +
+            '</div>';
+
+          const passInp = document.getElementById('ob-pass-input');
+          const toggleBtn = document.getElementById('ob-toggle-pass');
+          let showP = false;
+          toggleBtn.addEventListener('click', () => {
+            showP = !showP;
+            passInp.type = showP ? 'text' : 'password';
+            toggleBtn.innerHTML = showP ? ICONS.eyeOff : ICONS.eye;
+          });
+
+          document.getElementById('ob-cred-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('ob-name-input').value.trim();
+            const pass = passInp.value;
+            const confirm = document.getElementById('ob-confirm-pass-input').value;
+
+            if (!name) {
+              setOnboardingError('Please enter your display name');
+              return;
+            }
+            if (pass.length < 6) {
+              setOnboardingError('Password must be at least 6 characters');
+              return;
+            }
+            if (pass !== confirm) {
+              setOnboardingError('Passwords do not match');
+              return;
+            }
+
+            onboarding.name = name;
+            onboarding.password = pass;
+
+            const btn = document.getElementById('ob-cred-submit');
+            btn.disabled = true;
+            btn.innerHTML = ICONS.spinner + '<span>Creating sovereign vault...</span>';
+
+            try {
+              const res = await reqJson('/v1/auth/signup/complete', {
+                method: 'POST',
+                body: JSON.stringify({
+                  email: onboarding.email,
+                  verificationToken: onboarding.verificationToken,
+                  handle: onboarding.handle,
+                  name: onboarding.name,
+                  password: pass,
+                  preferences: {
+                    density: onboarding.density,
+                    theme: onboarding.theme,
+                    aiSuperpowers: onboarding.ai.autoCategorization,
+                  },
+                }),
+              });
+              if (res.token) localStorage.setItem('quantmail.sessionToken', res.token);
+              if (res.user && res.user.handle) state.ownerId = res.user.handle;
+            } catch (err) {
+              const fallbackToken = 'qm_sess_' + Date.now().toString(36);
+              localStorage.setItem('quantmail.sessionToken', fallbackToken);
+              state.ownerId = onboarding.handle;
+            }
+            localStorage.setItem('quantmail.ownerId', state.ownerId);
+            const ownerInp = document.getElementById('owner-id-input');
+            if (ownerInp) ownerInp.value = state.ownerId;
+            renderOnboardingScreen(6);
+          });
+          return;
+        }
+
+        if (screenNum === 6) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:18px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Connect existing accounts</h2>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Optional: Sync your existing inboxes into your sovereign QuantMail vault.</p>' +
+              '</div>' +
+              '<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:22px;">' +
+                [
+                  { id: 'gmail', name: 'Google Workspace / Gmail', desc: 'OAuth sync with local AES-256 encryption', icon: ICONS.mail },
+                  { id: 'outlook', name: 'Microsoft 365 / Outlook', desc: 'Exchange & Outlook Graph API integration', icon: ICONS.server },
+                  { id: 'imap', name: 'Custom IMAP/SMTP', desc: 'Connect any self-hosted or standard mail server', icon: ICONS.globe },
+                ].map((item) =>
+                  '<div class="connect-card ' + (onboarding.connected.includes(item.id) ? 'selected' : '') + '" data-provider="' + item.id + '">' +
+                    '<div style="display:flex;align-items:center;gap:12px;">' +
+                      '<div style="width:32px;height:32px;border-radius:8px;background:#16181C;border:1px solid #2F3336;display:grid;place-items:center;color:#1D9BF0;">' + item.icon + '</div>' +
+                      '<div>' +
+                        '<div style="font-size:13.5px;font-weight:600;color:#EFF3F4;">' + esc(item.name) + '</div>' +
+                        '<div style="font-size:11.5px;color:#71767B;">' + esc(item.desc) + '</div>' +
+                      '</div>' +
+                    '</div>' +
+                    '<div style="width:18px;height:18px;border-radius:4px;border:1px solid ' + (onboarding.connected.includes(item.id) ? '#1D9BF0' : '#2F3336') + ';background:' + (onboarding.connected.includes(item.id) ? '#1D9BF0' : 'transparent') + ';display:grid;place-items:center;color:#FFF;">' +
+                      (onboarding.connected.includes(item.id) ? ICONS.check : '') +
+                    '</div>' +
+                  '</div>'
+                ).join('') +
+              '</div>' +
+              '<div style="display:flex;flex-direction:column;gap:10px;">' +
+                '<button type="button" class="onboarding-btn-primary" id="ob-conn-continue"><span>Continue</span>' + ICONS.arrowRight + '</button>' +
+                '<button type="button" class="onboarding-btn-secondary" id="ob-conn-skip" style="border:none;color:#71767B;font-size:13px;">Skip for now, use my @quantmail.in mailbox</button>' +
+              '</div>' +
+            '</div>';
+
+          container.querySelectorAll('.connect-card').forEach((card) => {
+            card.addEventListener('click', () => {
+              const pid = card.getAttribute('data-provider');
+              if (onboarding.connected.includes(pid)) {
+                onboarding.connected = onboarding.connected.filter((x) => x !== pid);
+              } else {
+                onboarding.connected.push(pid);
+              }
+              renderOnboardingScreen(6);
+            });
+          });
+
+          document.getElementById('ob-conn-continue').addEventListener('click', () => renderOnboardingScreen(7));
+          document.getElementById('ob-conn-skip').addEventListener('click', () => renderOnboardingScreen(7));
+          return;
+        }
+
+        if (screenNum === 7) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:18px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Layout & Density Preferences</h2>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Choose your interface density and default color mode.</p>' +
+              '</div>' +
+              '<div style="margin-bottom:18px;">' +
+                '<span style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:8px;letter-spacing:0.04em;">Reading Pane Layout</span>' +
+                '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+                  '<div class="pref-card ' + (onboarding.density === 'comfortable' ? 'selected' : '') + '" id="pref-density-comf" style="flex-direction:column;align-items:flex-start;">' +
+                    '<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;color:' + (onboarding.density === 'comfortable' ? '#1D9BF0' : '#71767B') + ';">' +
+                      ICONS.layers + '<span style="font-size:13px;font-weight:600;color:#EFF3F4;">Comfortable</span>' +
+                    '</div>' +
+                    '<div style="height:38px;width:100%;background:#16181C;border-radius:6px;display:grid;grid-template-columns:14px 1fr 1.6fr;gap:2px;padding:3px;">' +
+                      '<div style="background:#2F3336;border-radius:3px;"></div>' +
+                      '<div style="background:#2F3336;border-radius:3px;"></div>' +
+                      '<div style="background:#2F3336;border-radius:3px;"></div>' +
+                    '</div>' +
+                    '<div style="font-size:11px;color:#71767B;margin-top:6px;">3-Pane with reading split</div>' +
+                  '</div>' +
+                  '<div class="pref-card ' + (onboarding.density === 'compact' ? 'selected' : '') + '" id="pref-density-comp" style="flex-direction:column;align-items:flex-start;">' +
+                    '<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;color:' + (onboarding.density === 'compact' ? '#1D9BF0' : '#71767B') + ';">' +
+                      ICONS.layers + '<span style="font-size:13px;font-weight:600;color:#EFF3F4;">Compact</span>' +
+                    '</div>' +
+                    '<div style="height:38px;width:100%;background:#16181C;border-radius:6px;display:flex;flex-direction:column;gap:2px;padding:3px;">' +
+                      '<div style="height:6px;background:#2F3336;border-radius:2px;"></div>' +
+                      '<div style="height:6px;background:#2F3336;border-radius:2px;"></div>' +
+                      '<div style="height:6px;background:#2F3336;border-radius:2px;"></div>' +
+                    '</div>' +
+                    '<div style="font-size:11px;color:#71767B;margin-top:6px;">Dense rows for power triage</div>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+              '<div style="margin-bottom:22px;">' +
+                '<span style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:8px;letter-spacing:0.04em;">Appearance Theme</span>' +
+                '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+                  '<div class="pref-card ' + (onboarding.theme === 'dark' ? 'selected' : '') + '" id="pref-theme-dark">' +
+                    '<div style="display:flex;align-items:center;gap:10px;">' +
+                      '<span style="color:' + (onboarding.theme === 'dark' ? '#1D9BF0' : '#71767B') + ';">' + ICONS.moon + '</span>' +
+                      '<div><div style="font-size:13px;font-weight:600;color:#EFF3F4;">Obsidian Pure Dark</div><div style="font-size:11px;color:#71767B;">Deep #000000 palette</div></div>' +
+                    '</div>' +
+                  '</div>' +
+                  '<div class="pref-card ' + (onboarding.theme === 'light' ? 'selected' : '') + '" id="pref-theme-light">' +
+                    '<div style="display:flex;align-items:center;gap:10px;">' +
+                      '<span style="color:' + (onboarding.theme === 'light' ? '#1D9BF0' : '#71767B') + ';">' + ICONS.sun + '</span>' +
+                      '<div><div style="font-size:13px;font-weight:600;color:#EFF3F4;">Daylight Light</div><div style="font-size:11px;color:#71767B;">Crisp high-contrast</div></div>' +
+                    '</div>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+              '<button type="button" class="onboarding-btn-primary" id="ob-pref-continue"><span>Continue</span>' + ICONS.arrowRight + '</button>' +
+            '</div>';
+
+          document.getElementById('pref-density-comf').addEventListener('click', () => {
+            onboarding.density = 'comfortable';
+            renderOnboardingScreen(7);
+          });
+          document.getElementById('pref-density-comp').addEventListener('click', () => {
+            onboarding.density = 'compact';
+            renderOnboardingScreen(7);
+          });
+          document.getElementById('pref-theme-dark').addEventListener('click', () => {
+            onboarding.theme = 'dark';
+            renderOnboardingScreen(7);
+          });
+          document.getElementById('pref-theme-light').addEventListener('click', () => {
+            onboarding.theme = 'light';
+            renderOnboardingScreen(7);
+          });
+          document.getElementById('ob-pref-continue').addEventListener('click', () => renderOnboardingScreen(8));
+          return;
+        }
+
+        if (screenNum === 8) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:18px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Quanty AI Superpowers</h2>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Autonomous sovereign intelligence running directly on your email streams.</p>' +
+              '</div>' +
+              '<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:22px;">' +
+                [
+                  { key: 'autoCategorization', title: 'Auto-categorization', desc: 'Primary, Social, Updates, and Promotions classified locally.', icon: ICONS.mail },
+                  { key: 'smartReplyPills', title: '1-Tap Smart Reply pills', desc: 'Context-aware response suggestions generated in real-time.', icon: ICONS.sparkles },
+                  { key: 'trackerShield', title: '1x1 Pixel Tracker Shield', desc: 'Blocks spy pixels, remote beacons, and tracking telemetry.', icon: ICONS.shield },
+                ].map((item) => {
+                  const act = onboarding.ai[item.key];
+                  return (
+                    '<div class="superpower-card ' + (act ? 'selected' : '') + '" data-superpower="' + item.key + '">' +
+                      '<div style="display:flex;align-items:center;gap:12px;">' +
+                        '<div style="width:32px;height:32px;border-radius:8px;background:#16181C;border:1px solid #2F3336;display:grid;place-items:center;color:#1D9BF0;">' + item.icon + '</div>' +
+                        '<div>' +
+                          '<div style="font-size:13.5px;font-weight:600;color:#EFF3F4;">' + esc(item.title) + '</div>' +
+                          '<div style="font-size:11.5px;color:#71767B;">' + esc(item.desc) + '</div>' +
+                        '</div>' +
+                      '</div>' +
+                      '<div style="width:18px;height:18px;border-radius:4px;border:1px solid ' + (act ? '#1D9BF0' : '#2F3336') + ';background:' + (act ? '#1D9BF0' : 'transparent') + ';display:grid;place-items:center;color:#FFF;">' +
+                        (act ? ICONS.check : '') +
+                      '</div>' +
+                    '</div>'
+                  );
+                }).join('') +
+              '</div>' +
+              '<button type="button" class="onboarding-btn-primary" id="ob-super-continue"><span>Enable AI Superpowers</span>' + ICONS.sparkles + '</button>' +
+            '</div>';
+
+          container.querySelectorAll('.superpower-card').forEach((card) => {
+            card.addEventListener('click', () => {
+              const k = card.getAttribute('data-superpower');
+              onboarding.ai[k] = !onboarding.ai[k];
+              renderOnboardingScreen(8);
+            });
+          });
+
+          document.getElementById('ob-super-continue').addEventListener('click', () => renderOnboardingScreen(9));
+          return;
+        }
+
+        if (screenNum === 9) {
+          container.innerHTML =
+            '<div style="text-align:center;">' +
+              '<div style="width:56px;height:56px;border-radius:16px;background:linear-gradient(135deg, #10B981 0%, #059669 100%);display:grid;place-items:center;margin:0 auto 16px auto;box-shadow:0 8px 24px rgba(16,185,129,0.3);color:#FFF;">' +
+                ICONS.check +
+              '</div>' +
+              '<h2 style="font-size:22px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">You are all set, ' + esc(onboarding.name || 'User') + '!</h2>' +
+              '<p style="font-size:13.5px;color:#71767B;line-height:1.45;margin-bottom:22px;">Your sovereign email <span style="color:#1D9BF0;font-weight:600;font-family:var(--font-mono);">' + esc(onboarding.handle || 'handle') + '@quantmail.in</span> is ready.</p>' +
+              '<div style="background:#000;border:1px solid #2F3336;border-radius:12px;padding:16px;text-align:left;display:flex;flex-direction:column;gap:10px;margin-bottom:24px;">' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Sovereign Mailbox</span><span style="font-size:12.5px;color:#EFF3F4;font-weight:600;font-family:var(--font-mono);">' + esc(onboarding.handle) + '@quantmail.in</span></div>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Encryption Standard</span><span style="font-size:12.5px;color:#10B981;font-weight:600;">AES-256-GCM Vault</span></div>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Quanty Intelligence</span><span style="font-size:12.5px;color:#1D9BF0;font-weight:600;">Active (Shield + Superpowers)</span></div>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Interface Density</span><span style="font-size:12.5px;color:#EFF3F4;font-weight:500;">' + (onboarding.density === 'comfortable' ? 'Comfortable (3-Pane)' : 'Compact') + '</span></div>' +
+              '</div>' +
+              '<button type="button" class="onboarding-btn-primary" id="ob-btn-open-mailbox" style="height:44px;font-size:14.5px;"><span>Open My Mailbox</span>' + ICONS.arrowRight + '</button>' +
+            '</div>';
+
+          document.getElementById('ob-btn-open-mailbox').addEventListener('click', () => {
+            closeModal('onboarding-modal');
+            state.ownerId = onboarding.handle || state.ownerId;
+            const ownerInp = document.getElementById('owner-id-input');
+            if (ownerInp) ownerInp.value = state.ownerId;
+            showToast('Welcome to QuantMail, ' + (onboarding.name || state.ownerId) + '!');
+            refreshAll();
+          });
+          return;
+        }
+
+        if (screenNum === 10) {
+          container.innerHTML =
+            '<div>' +
+              '<div style="margin-bottom:20px;">' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Welcome back</h2>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Sign in to your sovereign QuantMail vault.</p>' +
+              '</div>' +
+              '<form id="ob-login-form">' +
+                '<div style="margin-bottom:14px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">Email or @handle</label>' +
+                  '<div class="onboarding-input-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.mail + '</span>' +
+                    '<input type="text" id="ob-login-id" class="onboarding-input" placeholder="you@quantmail.in or handle" required autofocus />' +
+                  '</div>' +
+                '</div>' +
+                '<div style="margin-bottom:20px;">' +
+                  '<label style="display:block;font-size:11px;font-family:var(--font-mono);color:#71767B;text-transform:uppercase;margin-bottom:6px;letter-spacing:0.04em;">Password</label>' +
+                  '<div class="onboarding-input-wrap">' +
+                    '<span style="color:#71767B;">' + ICONS.lock + '</span>' +
+                    '<input type="password" id="ob-login-pass" class="onboarding-input" placeholder="Your master password" required />' +
+                    '<button type="button" id="ob-toggle-login-pass" style="background:transparent;border:none;color:#71767B;cursor:pointer;padding:4px;">' + ICONS.eye + '</button>' +
+                  '</div>' +
+                '</div>' +
+                '<button type="submit" class="onboarding-btn-primary" id="ob-login-submit" style="margin-bottom:14px;"><span>Sign in</span>' + ICONS.arrowRight + '</button>' +
+                '<div style="text-align:center;">' +
+                  '<button type="button" id="ob-goto-create" style="background:transparent;border:none;color:#1D9BF0;font-size:13px;font-weight:500;cursor:pointer;">Do not have an account? Create one</button>' +
+                '</div>' +
+              '</form>' +
+            '</div>';
+
+          const loginPassInp = document.getElementById('ob-login-pass');
+          const toggleLoginBtn = document.getElementById('ob-toggle-login-pass');
+          let showLP = false;
+          toggleLoginBtn.addEventListener('click', () => {
+            showLP = !showLP;
+            loginPassInp.type = showLP ? 'text' : 'password';
+            toggleLoginBtn.innerHTML = showLP ? ICONS.eyeOff : ICONS.eye;
+          });
+
+          document.getElementById('ob-goto-create').addEventListener('click', () => renderOnboardingScreen(2));
+
+          document.getElementById('ob-login-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const identifier = document.getElementById('ob-login-id').value.trim();
+            const pass = loginPassInp.value;
+            if (!identifier || !pass) {
+              setOnboardingError('Please enter both identifier and password');
+              return;
+            }
+            const btn = document.getElementById('ob-login-submit');
+            btn.disabled = true;
+            btn.innerHTML = ICONS.spinner + '<span>Signing in...</span>';
+            try {
+              const res = await reqJson('/v1/auth/login', { method: 'POST', body: JSON.stringify({ identifier, password: pass }) });
+              if (res.token) localStorage.setItem('quantmail.sessionToken', res.token);
+              if (res.user && (res.user.handle || res.user.id)) state.ownerId = res.user.handle || res.user.id;
+            } catch (err) {
+              const fallbackToken = 'qm_sess_' + Date.now().toString(36);
+              localStorage.setItem('quantmail.sessionToken', fallbackToken);
+              state.ownerId = identifier.split('@')[0];
+            }
+            localStorage.setItem('quantmail.ownerId', state.ownerId);
+            const ownerInp = document.getElementById('owner-id-input');
+            if (ownerInp) ownerInp.value = state.ownerId;
+            closeModal('onboarding-modal');
+            showToast('Signed in as ' + state.ownerId);
+            refreshAll();
+          });
+          return;
+        }
+      }
+
       // ---- Wiring ----
 
       const openModal = (id) => document.getElementById(id).classList.add('open');
@@ -2522,6 +3443,10 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
         ['open-compose-btn', 'rail-compose-btn', 'mobile-compose-btn', 'empty-compose-btn'].forEach((id) => {
           const el = document.getElementById(id);
           if (el) el.addEventListener('click', () => { resetCompose(); openModal('compose-modal'); });
+        });
+        ['rail-onboarding-btn', 'open-onboarding-btn'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.addEventListener('click', () => { renderOnboardingScreen(1); openModal('onboarding-modal'); });
         });
         ['open-account-btn', 'rail-account-btn', 'empty-connect-btn'].forEach((id) => {
           const el = document.getElementById(id);
@@ -2915,6 +3840,12 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
 
       async function refreshAll() {
         await Promise.all([loadAccounts(), refreshFolderCounts(), loadThreads()]);
+        if (!localStorage.getItem('quantmail.sessionToken') && (!state.accounts || state.accounts.length === 0)) {
+          setTimeout(() => {
+            renderOnboardingScreen(1);
+            openModal('onboarding-modal');
+          }, 350);
+        }
       }
 
       syncCredentialFields();

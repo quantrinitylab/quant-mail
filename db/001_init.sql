@@ -9,6 +9,37 @@
 CREATE SCHEMA IF NOT EXISTS quant_mail;
 
 -- ---------------------------------------------------------------------------
+-- Users
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS quant_mail.users (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  handle TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  avatar_url TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_users_email ON quant_mail.users(email);
+CREATE INDEX IF NOT EXISTS idx_users_handle ON quant_mail.users(handle);
+
+-- ---------------------------------------------------------------------------
+-- Auth verifications
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS quant_mail.auth_verifications (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  code TEXT NOT NULL,
+  verification_token TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_auth_verifications_email ON quant_mail.auth_verifications(email);
+CREATE INDEX IF NOT EXISTS idx_auth_verifications_token ON quant_mail.auth_verifications(verification_token);
+
+-- ---------------------------------------------------------------------------
 -- Accounts
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS quant_mail.accounts (

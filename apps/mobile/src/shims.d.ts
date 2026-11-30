@@ -168,7 +168,25 @@ declare module 'lucide-react-native' {
   export const Code: any;
   export const Sliders: any;
   export const User: any;
+  export const Users: any;
   export const CheckCircle: any;
   export const XCircle: any;
   export const Paperclip: any;
+  export const Shield: any;
+  export const Circle: any;
+  export const CircleCheck: any;
+  export const SlidersHorizontal: any;
+  export const SquarePen: any;
+  export const X: any;
+  export const ChevronDown: any;
+  export const CheckCheck: any;
+  export const Calendar: any;
+  export const Video: any;
+  export const MapPin: any;
+  export const FileText: any;
+  export const UserPlus: any;
+  export const HelpCircle: any;
+  export const Tag: any;
+  export const Briefcase: any;
+  export const Phone: any;
 }

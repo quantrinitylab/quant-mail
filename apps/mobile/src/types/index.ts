@@ -291,19 +291,72 @@ export interface AiAssistResponse {
 }
 
 // ============================================================================
+// Calendar, Contacts & Templates Models
+// ============================================================================
+
+export type CalendarRsvpStatus = 'PENDING' | 'ACCEPTED' | 'MAYBE' | 'DECLINED';
+
+export interface CalendarEvent {
+  eventId: string;
+  title: string;
+  organizerName: string;
+  organizerEmail: string;
+  startIso: string;
+  endIso: string;
+  location?: string;
+  meetingUrl?: string;
+  isInvite: boolean;
+  rsvpStatus: CalendarRsvpStatus;
+  attendeesCount: number;
+  notes?: string;
+}
+
+export interface Contact {
+  contactId: string;
+  name: string;
+  email: string;
+  role?: string;
+  organization?: string;
+  vip: boolean;
+  lastContactedAt?: string;
+}
+
+export type TemplateCategory = 'QUICK_REPLY' | 'SNIPPET' | 'OUTREACH';
+
+export interface EmailTemplateSnippet {
+  templateId: string;
+  title: string;
+  category: TemplateCategory;
+  subject?: string;
+  body: string;
+  shortcut?: string;
+}
+
+// ============================================================================
 // Navigation Param List
 // ============================================================================
 
 export type RootTabParamList = {
   Mail: { folder?: Folder; category?: Category } | undefined;
   Search: { query?: string } | undefined;
-  DevPortal: undefined;
+  Calendar: undefined;
   Settings: undefined;
+  DevPortal: undefined;
 };
 
 export type RootStackParamList = {
   MainTabs: undefined;
   ThreadDetail: { threadId: string; subject: string };
-  Compose: { threadId?: string; inReplyTo?: string; subject?: string; to?: string[] } | undefined;
+  Compose:
+    | {
+        threadId?: string;
+        inReplyTo?: string;
+        subject?: string;
+        to?: string[];
+        body?: string;
+      }
+    | undefined;
   AccountConnect: undefined;
+  Contacts: undefined;
+  Templates: { returnToCompose?: boolean } | undefined;
 };

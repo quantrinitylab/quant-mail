@@ -85,7 +85,7 @@ describe('QuantMail Auth & Onboarding REST API', () => {
     const recheckBody = (await recheckRes.json()) as { available: boolean };
     expect(recheckBody.available).toBe(false);
 
-    // 6. Verify welcome email was seeded into their inbox
+    // 6. Verify welcome email was seeded into their inbox (both by user.id and by handle)
     const threadsRes = await fetch(`${url}/v1/mail/threads?ownerId=${completeBody.user.id}`, {
       headers: { authorization: `Bearer ${completeBody.token}` },
     });
@@ -93,6 +93,14 @@ describe('QuantMail Auth & Onboarding REST API', () => {
     const threadsData = (await threadsRes.json()) as { threads: Array<{ subject: string; primarySender: string }> };
     expect(threadsData.threads.length).toBeGreaterThanOrEqual(1);
     expect(threadsData.threads[0]?.primarySender).toContain('founder@quantmail.in');
+
+    const threadsByHandleRes = await fetch(`${url}/v1/mail/threads?ownerId=${testHandle}`, {
+      headers: { authorization: `Bearer ${completeBody.token}` },
+    });
+    expect(threadsByHandleRes.status).toBe(200);
+    const threadsByHandle = (await threadsByHandleRes.json()) as { threads: Array<{ subject: string; primarySender: string }> };
+    expect(threadsByHandle.threads.length).toBeGreaterThanOrEqual(1);
+    expect(threadsByHandle.threads[0]?.primarySender).toContain('founder@quantmail.in');
 
     // 7. Test Login endpoint
     const loginRes = await fetch(`${url}/v1/auth/login`, {

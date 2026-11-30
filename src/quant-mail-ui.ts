@@ -3151,7 +3151,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
                 }),
               });
               if (res.token) localStorage.setItem('quantmail.sessionToken', res.token);
-              if (res.user && res.user.handle) state.ownerId = res.user.handle;
+              if (res.user && (res.user.id || res.user.handle)) state.ownerId = res.user.id || res.user.handle;
             } catch (err) {
               const fallbackToken = 'qm_sess_' + Date.now().toString(36);
               localStorage.setItem('quantmail.sessionToken', fallbackToken);
@@ -3417,7 +3417,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
             try {
               const res = await reqJson('/v1/auth/login', { method: 'POST', body: JSON.stringify({ identifier, password: pass }) });
               if (res.token) localStorage.setItem('quantmail.sessionToken', res.token);
-              if (res.user && (res.user.handle || res.user.id)) state.ownerId = res.user.handle || res.user.id;
+              if (res.user && (res.user.id || res.user.handle)) state.ownerId = res.user.id || res.user.handle;
             } catch (err) {
               const fallbackToken = 'qm_sess_' + Date.now().toString(36);
               localStorage.setItem('quantmail.sessionToken', fallbackToken);

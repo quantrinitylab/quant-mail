@@ -1,6 +1,6 @@
 ﻿import React, { useEffect, useMemo, useRef } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { Archive, Clock, Inbox, Mail, Send, Trash2, AlertTriangle } from 'lucide-react-native';
+import { Archive, Clock, Inbox, Mail, Send, Trash2, AlertTriangle, Users, FileText } from 'lucide-react-native';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Folder } from '../types';
@@ -14,6 +14,8 @@ export interface FolderDrawerProps {
   unreadCounts?: Partial<Record<Folder, number>>;
   onSelectAccount: (account: Account) => void;
   onSelectFolder: (folder: Folder) => void;
+  onOpenContacts?: () => void;
+  onOpenTemplates?: () => void;
   onClose: () => void;
 }
 
@@ -64,6 +66,8 @@ export function FolderDrawer({
   unreadCounts,
   onSelectAccount,
   onSelectFolder,
+  onOpenContacts,
+  onOpenTemplates,
   onClose,
 }: FolderDrawerProps): React.ReactNode {
   const translateX = useRef(new rn.Animated.Value(0)).current;
@@ -180,6 +184,47 @@ export function FolderDrawer({
                 </TouchableOpacity>
               );
             })}
+
+            {(onOpenContacts || onOpenTemplates) ? (
+              <>
+                <View style={styles.divider} />
+                <Text style={styles.sectionLabel}>WORKSPACE</Text>
+                {onOpenContacts ? (
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      onClose();
+                      onOpenContacts();
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Contacts"
+                    style={styles.folderRow}
+                  >
+                    <View style={styles.folderIcon}>
+                      <Users size={17} color={colors.accent} />
+                    </View>
+                    <Text style={styles.folderLabel}>Contacts</Text>
+                  </TouchableOpacity>
+                ) : null}
+                {onOpenTemplates ? (
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      onClose();
+                      onOpenTemplates();
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Templates"
+                    style={styles.folderRow}
+                  >
+                    <View style={styles.folderIcon}>
+                      <FileText size={17} color={colors.secondaryAccent} />
+                    </View>
+                    <Text style={styles.folderLabel}>Templates</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </>
+            ) : null}
           </ScrollView>
 
           <View style={styles.footer}>

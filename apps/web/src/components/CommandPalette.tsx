@@ -1,0 +1,469 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArrowDown,
+  ArrowUp,
+  Calendar,
+  CheckCheck,
+  Code2,
+  CornerDownLeft,
+  FileEdit,
+  Inbox,
+  LayoutGrid,
+  Plus,
+  Search,
+  Send,
+  Settings,
+  ShieldAlert,
+  Star,
+  Trash2,
+  Users,
+} from 'lucide-react';
+
+export interface CommandPaletteProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onCompose: () => void;
+  onNavigate: (folder: string) => void;
+  onOpenSettings: () => void;
+  onOpenCalendar: () => void;
+  onOpenContacts: () => void;
+  onOpenDevConsole: () => void;
+  onToggleDensity: () => void;
+  onMarkAllRead: () => void;
+}
+
+interface CommandItem {
+  id: string;
+  label: string;
+  section: 'Quick Actions' | 'Mailbox';
+  hint: string;
+  icon: typeof Inbox;
+  keywords: string[];
+  run: () => void;
+}
+
+export default function CommandPalette({
+  isOpen,
+  onClose,
+  onCompose,
+  onNavigate,
+  onOpenSettings,
+  onOpenCalendar,
+  onOpenContacts,
+  onOpenDevConsole,
+  onToggleDensity,
+  onMarkAllRead,
+}: CommandPaletteProps) {
+  const [query, setQuery] = useState('');
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const commands = useMemo<CommandItem[]>(
+    () => [
+      {
+        id: 'compose',
+        label: 'Compose New Email',
+        section: 'Quick Actions',
+        hint: 'C',
+        icon: Plus,
+        keywords: ['compose', 'new', 'email', 'write', 'message', 'draft'],
+        run: () => {
+          onClose();
+          onCompose();
+        },
+      },
+      {
+        id: 'inbox',
+        label: 'Go to Inbox',
+        section: 'Quick Actions',
+        hint: 'G I',
+        icon: Inbox,
+        keywords: ['inbox', 'go', 'navigate', 'mailbox'],
+        run: () => {
+          onClose();
+          onNavigate('INBOX');
+        },
+      },
+      {
+        id: 'starred',
+        label: 'Go to Starred',
+        section: 'Quick Actions',
+        hint: 'G S',
+        icon: Star,
+        keywords: ['starred', 'flagged', 'important', 'go', 'star'],
+        run: () => {
+          onClose();
+          onNavigate('FLAGGED');
+        },
+      },
+      {
+        id: 'sent',
+        label: 'Go to Sent',
+        section: 'Quick Actions',
+        hint: 'G T',
+        icon: Send,
+        keywords: ['sent', 'outbox', 'go', 'navigate'],
+        run: () => {
+          onClose();
+          onNavigate('SENT');
+        },
+      },
+      {
+        id: 'settings',
+        label: 'Open Settings',
+        section: 'Quick Actions',
+        hint: 'S',
+        icon: Settings,
+        keywords: ['settings', 'preferences', 'config', 'account', 'theme', 'aliases'],
+        run: () => {
+          onClose();
+          onOpenSettings();
+        },
+      },
+      {
+        id: 'calendar',
+        label: 'Open Calendar',
+        section: 'Quick Actions',
+        hint: 'G C',
+        icon: Calendar,
+        keywords: ['calendar', 'schedule', 'events', 'meetings'],
+        run: () => {
+          onClose();
+          onOpenCalendar();
+        },
+      },
+      {
+        id: 'contacts',
+        label: 'Open Contacts',
+        section: 'Quick Actions',
+        hint: 'G O',
+        icon: Users,
+        keywords: ['contacts', 'people', 'address book', 'directory'],
+        run: () => {
+          onClose();
+          onOpenContacts();
+        },
+      },
+      {
+        id: 'dev-console',
+        label: 'Open Dev Console',
+        section: 'Quick Actions',
+        hint: 'D',
+        icon: Code2,
+        keywords: ['developer', 'console', 'dev', 'api', 'platform', 'dkim'],
+        run: () => {
+          onClose();
+          onOpenDevConsole();
+        },
+      },
+      {
+        id: 'toggle-density',
+        label: 'Toggle Density',
+        section: 'Quick Actions',
+        hint: 'V D',
+        icon: LayoutGrid,
+        keywords: ['density', 'layout', 'compact', 'cozy', 'roomy', 'toggle'],
+        run: () => {
+          onClose();
+          onToggleDensity();
+        },
+      },
+      {
+        id: 'mark-all-read',
+        label: 'Mark all read',
+        section: 'Quick Actions',
+        hint: 'Shift+I',
+        icon: CheckCheck,
+        keywords: ['mark', 'read', 'all', 'clear', 'unread'],
+        run: () => {
+          onClose();
+          onMarkAllRead();
+        },
+      },
+      {
+        id: 'drafts',
+        label: 'Go to Drafts',
+        section: 'Mailbox',
+        hint: 'G D',
+        icon: FileEdit,
+        keywords: ['drafts', 'unsent', 'go'],
+        run: () => {
+          onClose();
+          onNavigate('DRAFTS');
+        },
+      },
+      {
+        id: 'archive',
+        label: 'Go to Archive',
+        section: 'Mailbox',
+        hint: 'G A',
+        icon: Archive,
+        keywords: ['archive', 'archived', 'go'],
+        run: () => {
+          onClose();
+          onNavigate('ARCHIVE');
+        },
+      },
+      {
+        id: 'spam',
+        label: 'Go to Spam',
+        section: 'Mailbox',
+        hint: 'G !',
+        icon: ShieldAlert,
+        keywords: ['spam', 'junk', 'phishing', 'go'],
+        run: () => {
+          onClose();
+          onNavigate('SPAM');
+        },
+      },
+      {
+        id: 'trash',
+        label: 'Go to Trash',
+        section: 'Mailbox',
+        hint: 'G #',
+        icon: Trash2,
+        keywords: ['trash', 'deleted', 'bin', 'go'],
+        run: () => {
+          onClose();
+          onNavigate('TRASH');
+        },
+      },
+    ],
+    [
+      onClose,
+      onCompose,
+      onMarkAllRead,
+      onNavigate,
+      onOpenCalendar,
+      onOpenContacts,
+      onOpenDevConsole,
+      onOpenSettings,
+      onToggleDensity,
+    ],
+  );
+
+  const filteredCommands = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return commands;
+    return commands.filter(
+      (cmd) =>
+        cmd.label.toLowerCase().includes(needle) ||
+        cmd.hint.toLowerCase().includes(needle) ||
+        cmd.keywords.some((kw) => kw.toLowerCase().includes(needle)),
+    );
+  }, [commands, query]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setQuery('');
+    setSelectedIndex(0);
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (filteredCommands.length === 0) {
+      setSelectedIndex(0);
+    } else if (selectedIndex >= filteredCommands.length) {
+      setSelectedIndex(filteredCommands.length - 1);
+    }
+  }, [filteredCommands.length, selectedIndex]);
+
+  useEffect(() => {
+    const item = itemRefs.current[selectedIndex];
+    if (item && listRef.current) {
+      item.scrollIntoView({ block: 'nearest' });
+    }
+  }, [selectedIndex]);
+
+  const moveSelection = useCallback(
+    (delta: number) => {
+      if (filteredCommands.length === 0) return;
+      setSelectedIndex((prev) => (prev + delta + filteredCommands.length) % filteredCommands.length);
+    },
+    [filteredCommands.length],
+  );
+
+  const executeSelected = useCallback(() => {
+    const cmd = filteredCommands[selectedIndex];
+    if (cmd) {
+      cmd.run();
+    }
+  }, [filteredCommands, selectedIndex]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        moveSelection(1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        moveSelection(-1);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        executeSelected();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [executeSelected, isOpen, moveSelection, onClose]);
+
+  const handleOverlayMouseDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget) {
+        onClose();
+      }
+    },
+    [onClose],
+  );
+
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="palette-overlay"
+      onMouseDown={handleOverlayMouseDown}
+      role="presentation"
+      style={{ background: 'rgba(0, 0, 0, 0.76)' }}
+    >
+      <div
+        className="palette"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
+        style={{
+          background: '#000000',
+          border: '1px solid #2F3336',
+          color: '#EFF3F4',
+        }}
+      >
+        <div
+          className="palette-input-wrap"
+          style={{ borderBottom: '1px solid #2F3336', background: '#16181C' }}
+        >
+          <Search size={15} aria-hidden style={{ color: '#71767B' }} />
+          <input
+            ref={inputRef}
+            className="palette-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search actions, folders, or settings..."
+            aria-label="Search commands"
+            style={{ color: '#EFF3F4' }}
+            autoFocus
+          />
+          <span className="kbd" style={{ borderColor: '#2F3336', color: '#71767B', background: '#000000' }}>
+            Esc
+          </span>
+        </div>
+
+        <div ref={listRef} className="palette-list" role="listbox" style={{ background: '#000000' }}>
+          {filteredCommands.length === 0 ? (
+            <div className="palette-empty" style={{ color: '#71767B' }}>
+              No command matches &quot;{query}&quot;.
+            </div>
+          ) : (
+            filteredCommands.map((command, index) => {
+              const Icon = command.icon;
+              const isSelected = index === selectedIndex;
+              const showSectionHeader =
+                index === 0 || filteredCommands[index - 1]?.section !== command.section;
+              return (
+                <React.Fragment key={command.id}>
+                  {showSectionHeader ? (
+                    <div
+                      style={{
+                        padding: '6px 10px 4px',
+                        fontSize: 10,
+                        fontWeight: 700,
+                        letterSpacing: '0.08em',
+                        textTransform: 'uppercase',
+                        color: '#71767B',
+                      }}
+                    >
+                      {command.section}
+                    </div>
+                  ) : null}
+                  <button
+                    ref={(el) => {
+                      itemRefs.current[index] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className="palette-item"
+                    onMouseEnter={() => setSelectedIndex(index)}
+                    onClick={() => command.run()}
+                    style={{
+                      background: isSelected ? 'rgba(29, 155, 240, 0.14)' : 'transparent',
+                      color: isSelected ? '#EFF3F4' : '#71767B',
+                      border: isSelected ? '1px solid rgba(29, 155, 240, 0.35)' : '1px solid transparent',
+                    }}
+                  >
+                    <Icon
+                      size={14}
+                      aria-hidden
+                      style={{ color: isSelected ? '#1D9BF0' : '#71767B' }}
+                    />
+                    <span style={{ color: isSelected ? '#EFF3F4' : '#EFF3F4' }}>{command.label}</span>
+                    {command.hint ? (
+                      <span
+                        className="kbd"
+                        style={{
+                          borderColor: '#2F3336',
+                          background: '#16181C',
+                          color: isSelected ? '#1D9BF0' : '#71767B',
+                        }}
+                      >
+                        {command.hint}
+                      </span>
+                    ) : null}
+                  </button>
+                </React.Fragment>
+              );
+            })
+          )}
+        </div>
+
+        <div
+          className="palette-foot"
+          style={{
+            borderTop: '1px solid #2F3336',
+            background: '#16181C',
+            color: '#71767B',
+            alignItems: 'center',
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <ArrowUp size={11} aria-hidden />
+            <ArrowDown size={11} aria-hidden />
+            Navigate
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <CornerDownLeft size={11} aria-hidden />
+            Execute
+          </span>
+          <span style={{ marginLeft: 'auto' }}>Cmd+K / Ctrl+K toggle</span>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -47,6 +47,9 @@ import {
   Sparkles,
   User,
   CheckCircle,
+  Calendar as CalendarIcon,
+  Users as UsersIcon,
+  FileText as FileTextIcon,
 } from 'lucide-react-native';
 
 import { colors } from '../theme/colors';
@@ -67,6 +70,9 @@ import {
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
 import { OnboardingScreen } from '../screens/OnboardingScreen';
+import { CalendarScreen } from '../screens/CalendarScreen';
+import { ContactsScreen } from '../screens/ContactsScreen';
+import { TemplatesScreen } from '../screens/TemplatesScreen';
 import * as LucideIcons from 'lucide-react-native';
 
 const Tab = createBottomTabNavigator<RootTabParamList>();
@@ -1004,6 +1010,43 @@ export function SettingsScreen() {
       </View>
 
       <View style={styles.settingsSection}>
+        <Text style={styles.sectionHeader}>Workspace & Tools</Text>
+        <TouchableOpacity
+          style={styles.itemCard}
+          activeOpacity={0.8}
+          onPress={() => navigation.navigate('Contacts')}
+        >
+          <View style={styles.itemCardHeader}>
+            <View style={styles.keyTitleBox}>
+              <UsersIcon size={16} color={colors.accent} />
+              <View>
+                <Text style={styles.itemName}>Contacts & VIP Directory</Text>
+                <Text style={styles.itemMetaText}>Search contacts, toggle VIP stars, one-tap compose</Text>
+              </View>
+            </View>
+            <ChevronRight size={16} color={colors.muted} />
+          </View>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.itemCard}
+          activeOpacity={0.8}
+          onPress={() => navigation.navigate('Templates')}
+        >
+          <View style={styles.itemCardHeader}>
+            <View style={styles.keyTitleBox}>
+              <FileTextIcon size={16} color={colors.secondaryAccent} />
+              <View>
+                <Text style={styles.itemName}>Templates & Snippets</Text>
+                <Text style={styles.itemMetaText}>Saved quick replies and reusable email blocks</Text>
+              </View>
+            </View>
+            <ChevronRight size={16} color={colors.muted} />
+          </View>
+        </TouchableOpacity>
+      </View>
+
+      <View style={styles.settingsSection}>
         <Text style={styles.sectionHeader}>Security & Architecture</Text>
         <View style={cardStyles.obsidian}>
           <Text style={styles.aboutTitle}>QuantMail Sovereign Engine</Text>
@@ -1188,10 +1231,22 @@ export function ComposeScreen() {
 
   const [to, setTo] = useState<string>(params.to ? params.to.join(', ') : '');
   const [subject, setSubject] = useState<string>(params.subject || '');
-  const [body, setBody] = useState<string>('');
+  const [body, setBody] = useState<string>(params.body || '');
   const [sending, setSending] = useState(false);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+
+  useEffect(() => {
+    if (params.to && params.to.length > 0) {
+      setTo(params.to.join(', '));
+    }
+    if (typeof params.subject === 'string') {
+      setSubject(params.subject);
+    }
+    if (typeof params.body === 'string') {
+      setBody(params.body);
+    }
+  }, [params.to, params.subject, params.body]);
 
   useEffect(() => {
     (async () => {
@@ -1243,6 +1298,12 @@ export function ComposeScreen() {
           <ArrowLeft size={20} color={colors.text} />
         </TouchableOpacity>
         <Text style={styles.composeTitle}>New Message</Text>
+        <TouchableOpacity
+          onPress={() => navigation.navigate('Templates', { returnToCompose: true })}
+          style={[styles.iconButton, { marginRight: spacing.xs }]}
+        >
+          <FileTextIcon size={18} color={colors.accent} />
+        </TouchableOpacity>
         <TouchableOpacity
           style={[buttonStyles.mox, styles.sendButtonHeader]}
           onPress={handleSend}
@@ -1456,6 +1517,10 @@ export function MainTabNavigator() {
         },
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.muted,
+        tabBarLabelStyle: {
+          fontSize: 10,
+          fontWeight: '600',
+        },
       }}
     >
       <Tab.Screen
@@ -1479,12 +1544,12 @@ export function MainTabNavigator() {
         }}
       />
       <Tab.Screen
-        name="DevPortal"
-        component={DevPortalScreen}
+        name="Calendar"
+        component={CalendarScreen}
         options={{
-          tabBarLabel: 'Dev Portal',
+          tabBarLabel: 'Calendar',
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
-            <TerminalIcon size={size} color={color} />
+            <CalendarIcon size={size} color={color} />
           ),
         }}
       />
@@ -1495,6 +1560,16 @@ export function MainTabNavigator() {
           tabBarLabel: 'Settings',
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
             <SettingsIcon size={size} color={color} />
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="DevPortal"
+        component={DevPortalScreen}
+        options={{
+          tabBarLabel: 'Dev Portal',
+          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
+            <TerminalIcon size={size} color={color} />
           ),
         }}
       />
@@ -1560,6 +1635,8 @@ export function RootNavigator() {
         component={AccountConnectScreen}
         options={{ presentation: 'modal' }}
       />
+      <Stack.Screen name="Contacts" component={ContactsScreen} />
+      <Stack.Screen name="Templates" component={TemplatesScreen} />
     </Stack.Navigator>
   );
 }

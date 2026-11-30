@@ -1,5 +1,17 @@
 ﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Archive, Clock, Mail, ShieldAlert, ShieldCheck, Star, Trash2 } from 'lucide-react-native';
+import {
+  Archive,
+  Circle,
+  CircleCheck,
+  Clock,
+  Mail,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Trash2,
+  Users,
+} from 'lucide-react-native';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -24,6 +36,9 @@ export interface ThreadCardProps {
   thread: Thread;
   onPress: (thread: Thread) => void;
   onAction: (action: ThreadAction, thread: Thread) => void;
+  onLongPress?: (thread: Thread) => void;
+  selected?: boolean;
+  selectionMode?: boolean;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -34,7 +49,22 @@ const CATEGORY_LABELS: Record<string, string> = {
   FORUMS: 'Forums',
 };
 
-export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): React.ReactNode {
+function getTwoLetterInitials(name: string, address?: string): string {
+  const init = initialsFor(name || address || 'QM');
+  if (init.length >= 2) return init.slice(0, 2);
+  const raw = (name || address || 'QM').replace(/[^a-zA-Z0-9]/g, '');
+  if (raw.length >= 2) return raw.slice(0, 2).toUpperCase();
+  return (raw + 'M').slice(0, 2).toUpperCase();
+}
+
+export function ThreadCard({
+  thread,
+  onPress,
+  onAction,
+  onLongPress,
+  selected = false,
+  selectionMode = false,
+}: ThreadCardProps): React.ReactNode {
   const [actionsOpen, setActionsOpen] = useState(false);
   const translateX = useRef(new rn.Animated.Value(0)).current;
   const actionRef = useRef(onAction);
@@ -61,11 +91,16 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
     () =>
       rn.PanResponder.create({
         onMoveShouldSetPanResponder: (_event: any, gesture: any) =>
-          Math.abs(gesture.dx) > 10 && Math.abs(gesture.dx) > Math.abs(gesture.dy),
+          !selectionMode && Math.abs(gesture.dx) > 10 && Math.abs(gesture.dx) > Math.abs(gesture.dy),
         onPanResponderMove: (_event: any, gesture: any) => {
+          if (selectionMode) return;
           translateX.setValue(Math.max(-150, Math.min(150, gesture.dx)));
         },
         onPanResponderRelease: (_event: any, gesture: any) => {
+          if (selectionMode) {
+            settle();
+            return;
+          }
           if (gesture.dx > 96) {
             actionRef.current('archive', thread);
             settle();
@@ -80,7 +115,7 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
         },
         onPanResponderTerminate: settle,
       }),
-    [thread, translateX],
+    [thread, translateX, selectionMode],
   );
 
   const senderName = threadSenderName(thread);
@@ -102,6 +137,7 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
     0,
   );
   const snoozed = thread.folder === 'SNOOZED' && thread.snoozedUntil ? thread.snoozedUntil : null;
+  const participantCount = Math.max(thread.participants?.length ?? 0, thread.messageCount ?? 1);
 
   const phishingColor =
     phishing === 'phishing'
@@ -112,38 +148,73 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
           ? colors.security.legitimate
           : colors.security.neutral;
 
-  const PhishingIcon = phishing === 'phishing' ? ShieldAlert : ShieldCheck;
+  const ShieldIcon =
+    phishing === 'phishing' || phishing === 'suspicious'
+      ? ShieldAlert
+      : phishing === 'legitimate'
+        ? ShieldCheck
+        : Shield;
+
+  const shieldLabel =
+    phishing === 'legitimate'
+      ? 'SAFE'
+      : phishing === 'suspicious'
+        ? `SUSPICIOUS ${risk}`
+        : phishing === 'phishing'
+          ? 'PHISHING'
+          : 'SECURE';
+
+  const categoryColor = colors.categories[thread.category] ?? colors.accent;
 
   const runAction = (action: ThreadAction) => {
     setActionsOpen(false);
     onAction(action, thread);
   };
 
+  const handleCardPress = () => {
+    onPress(thread);
+  };
+
+  const handleCardLongPress = () => {
+    if (onLongPress) {
+      onLongPress(thread);
+    } else {
+      setActionsOpen((open) => !open);
+    }
+  };
+
   return (
     <View style={styles.shell}>
-      <View style={[styles.swipeHint, styles.swipeArchive]}>
-        <Archive size={16} color={colors.success} />
-        <Text style={[styles.swipeLabel, { color: colors.success }]}>ARCHIVE</Text>
-      </View>
-      <View style={[styles.swipeHint, styles.swipeTrash]}>
-        <Text style={[styles.swipeLabel, { color: colors.danger }]}>TRASH</Text>
-        <Trash2 size={16} color={colors.danger} />
-      </View>
+      {!selectionMode ? (
+        <>
+          <View style={[styles.swipeHint, styles.swipeArchive]}>
+            <Archive size={16} color={colors.success} />
+            <Text style={[styles.swipeLabel, { color: colors.success }]}>ARCHIVE</Text>
+          </View>
+          <View style={[styles.swipeHint, styles.swipeTrash]}>
+            <Text style={[styles.swipeLabel, { color: colors.danger }]}>TRASH</Text>
+            <Trash2 size={16} color={colors.danger} />
+          </View>
+        </>
+      ) : null}
 
-      <rn.Animated.View style={{ transform: [{ translateX }] }} {...responder.panHandlers}>
+      <rn.Animated.View
+        style={{ transform: [{ translateX: selectionMode ? 0 : translateX }] }}
+        {...responder.panHandlers}
+      >
         <TouchableOpacity
           activeOpacity={0.82}
-          onPress={() => onPress(thread)}
-          onLongPress={() => setActionsOpen((open) => !open)}
-          delayLongPress={280}
+          onPress={handleCardPress}
+          onLongPress={handleCardLongPress}
+          delayLongPress={260}
           accessibilityRole="button"
-          accessibilityLabel={`${thread.unread ? 'Unread. ' : ''}${senderName}. ${thread.subject}`}
-          accessibilityHint="Swipe right to archive, swipe left to trash, long press for actions"
+          accessibilityLabel={`${selected ? 'Selected. ' : ''}${thread.unread ? 'Unread. ' : ''}${senderName}. ${thread.subject}`}
+          accessibilityHint="Tap to view or select, swipe right to archive, swipe left to trash, long press to select"
           accessibilityActions={[
             { name: 'archive', label: 'Archive' },
             { name: 'trash', label: 'Trash' },
             { name: 'snooze', label: 'Snooze' },
-            { name: 'flag', label: thread.flagged ? 'Unflag' : 'Flag' },
+            { name: 'flag', label: thread.flagged ? 'Unstar' : 'Star' },
           ]}
           onAccessibilityAction={(event: any) => {
             const name = event.nativeEvent.actionName;
@@ -152,27 +223,81 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
             else if (name === 'snooze') runAction('snooze');
             else if (name === 'flag') runAction('toggleFlag');
           }}
-          style={[styles.card, thread.unread && styles.cardUnread]}
+          style={[
+            styles.card,
+            thread.unread && styles.cardUnread,
+            selected && styles.cardSelected,
+          ]}
         >
           {thread.unread ? <View style={styles.unreadEdge} /> : null}
 
           <View style={styles.row}>
-            <View style={[styles.avatar, { backgroundColor: avatarColor(senderAddress || senderName) }]}>
-              <Text style={styles.avatarText}>{initialsFor(senderName)}</Text>
+            {selectionMode ? (
+              <View style={styles.selectionIndicator}>
+                {selected ? (
+                  <CircleCheck size={22} color={colors.accent} fill={colors.accent} />
+                ) : (
+                  <Circle size={22} color={colors.muted} />
+                )}
+              </View>
+            ) : null}
+
+            <View
+              style={[
+                styles.avatar,
+                { backgroundColor: avatarColor(senderAddress || senderName) },
+              ]}
+            >
+              <Text style={styles.avatarText}>
+                {getTwoLetterInitials(senderName, senderAddress)}
+              </Text>
             </View>
 
             <View style={styles.content}>
               <View style={styles.topRow}>
                 <View style={styles.senderWrap}>
                   {thread.unread ? <View style={styles.unreadDot} /> : null}
-                  <Text style={[styles.sender, thread.unread && styles.senderUnread]} numberOfLines={1}>
+                  <Text
+                    style={[styles.sender, thread.unread && styles.senderUnread]}
+                    numberOfLines={1}
+                  >
                     {senderName}
                   </Text>
-                  {thread.messageCount > 1 ? (
-                    <Text style={styles.count}>({thread.messageCount})</Text>
+                  {participantCount > 1 ? (
+                    <View style={styles.participantBadge}>
+                      <Users size={10} color={colors.textSecondary} />
+                      <Text style={styles.participantCountText}>{participantCount}</Text>
+                    </View>
                   ) : null}
                 </View>
-                <Text style={styles.time}>{formatMailDate(thread.lastMessageAt)}</Text>
+
+                <View style={styles.topRightWrap}>
+                  <View
+                    style={[
+                      styles.shieldBadge,
+                      { borderColor: `${phishingColor}44`, backgroundColor: `${phishingColor}12` },
+                    ]}
+                  >
+                    <ShieldIcon size={10} color={phishingColor} />
+                    <Text style={[styles.shieldLabel, { color: phishingColor }]}>
+                      {shieldLabel}
+                    </Text>
+                  </View>
+                  <Text style={styles.time}>{formatMailDate(thread.lastMessageAt)}</Text>
+                  <TouchableOpacity
+                    onPress={() => runAction('toggleFlag')}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    style={styles.starToggle}
+                    accessibilityRole="button"
+                    accessibilityLabel={thread.flagged ? 'Unstar thread' : 'Star thread'}
+                  >
+                    <Star
+                      size={15}
+                      color={thread.flagged ? colors.warning : colors.muted}
+                      fill={thread.flagged ? colors.warning : 'transparent'}
+                    />
+                  </TouchableOpacity>
+                </View>
               </View>
 
               <Text style={[styles.subject, thread.unread && styles.subjectUnread]} numberOfLines={1}>
@@ -183,8 +308,17 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
               </Text>
 
               <View style={styles.metaRow}>
-                <View style={[styles.badge, { backgroundColor: `${colors.categories[thread.category]}22` }]}>
-                  <Text style={[styles.badgeText, { color: colors.categories[thread.category] }]}>
+                <View
+                  style={[
+                    styles.categoryChip,
+                    {
+                      backgroundColor: `${categoryColor}18`,
+                      borderColor: `${categoryColor}44`,
+                    },
+                  ]}
+                >
+                  <View style={[styles.categoryDot, { backgroundColor: categoryColor }]} />
+                  <Text style={[styles.categoryChipText, { color: categoryColor }]}>
                     {CATEGORY_LABELS[thread.category] ?? thread.category}
                   </Text>
                 </View>
@@ -209,51 +343,20 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
 
                 <View style={styles.metaSpacer} />
 
-                {thread.flagged ? <Star size={13} color={colors.warning} fill={colors.warning} /> : null}
-
-                <View style={[styles.badge, styles.phishingBadge, { borderColor: phishingColor }]}>
-                  <PhishingIcon size={11} color={phishingColor} />
-                  <Text style={[styles.badgeText, { color: phishingColor }]}>
-                    {phishing === 'legitimate'
-                      ? 'SAFE'
-                      : phishing === 'suspicious'
-                        ? `SUSPICIOUS ${risk}`
-                        : phishing === 'phishing'
-                          ? 'PHISHING'
-                          : 'UNSCANNED'}
-                  </Text>
-                </View>
-
-                <TouchableOpacity
-                  onPress={() => setActionsOpen((open) => !open)}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  accessibilityRole="button"
-                  accessibilityLabel={actionsOpen ? 'Hide message actions' : 'Show message actions'}
-                >
-                  <Text style={styles.actionsToggle}>{actionsOpen ? 'HIDE' : 'ACTIONS'}</Text>
-                </TouchableOpacity>
+                {!selectionMode ? (
+                  <TouchableOpacity
+                    onPress={() => setActionsOpen((open) => !open)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel={actionsOpen ? 'Hide message actions' : 'Show message actions'}
+                  >
+                    <Text style={styles.actionsToggle}>{actionsOpen ? 'HIDE' : 'ACTIONS'}</Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
 
-              {actionsOpen ? (
+              {actionsOpen && !selectionMode ? (
                 <View style={styles.actionRail}>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('toggleRead')}
-                    accessibilityRole="button"
-                    accessibilityLabel={thread.unread ? 'Mark as read' : 'Mark as unread'}
-                  >
-                    <Mail size={14} color={colors.textSecondary} />
-                    <Text style={styles.actionLabel}>{thread.unread ? 'Read' : 'Unread'}</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('toggleFlag')}
-                    accessibilityRole="button"
-                    accessibilityLabel={thread.flagged ? 'Remove star' : 'Star thread'}
-                  >
-                    <Star size={14} color={colors.warning} />
-                    <Text style={styles.actionLabel}>{thread.flagged ? 'Unstar' : 'Star'}</Text>
-                  </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.actionButton}
                     onPress={() => runAction('archive')}
@@ -261,16 +364,7 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
                     accessibilityLabel="Archive thread"
                   >
                     <Archive size={14} color={colors.success} />
-                    <Text style={styles.actionLabel}>Archive</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('snooze')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Snooze thread"
-                  >
-                    <Clock size={14} color={colors.warning} />
-                    <Text style={styles.actionLabel}>Snooze</Text>
+                    <Text style={[styles.actionLabel, { color: colors.success }]}>Archive</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.actionButton}
@@ -279,7 +373,42 @@ export function ThreadCard({ thread, onPress, onAction }: ThreadCardProps): Reac
                     accessibilityLabel="Move to trash"
                   >
                     <Trash2 size={14} color={colors.danger} />
-                    <Text style={styles.actionLabel}>Trash</Text>
+                    <Text style={[styles.actionLabel, { color: colors.danger }]}>Trash</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.actionButton}
+                    onPress={() => runAction('snooze')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Snooze thread"
+                  >
+                    <Clock size={14} color={colors.warning} />
+                    <Text style={[styles.actionLabel, { color: colors.warning }]}>Snooze</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.actionButton}
+                    onPress={() => runAction('toggleFlag')}
+                    accessibilityRole="button"
+                    accessibilityLabel={thread.flagged ? 'Remove star' : 'Star thread'}
+                  >
+                    <Star
+                      size={14}
+                      color={colors.warning}
+                      fill={thread.flagged ? colors.warning : 'transparent'}
+                    />
+                    <Text style={[styles.actionLabel, { color: colors.warning }]}>
+                      {thread.flagged ? 'Unstar' : 'Star'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.actionButton}
+                    onPress={() => runAction('toggleRead')}
+                    accessibilityRole="button"
+                    accessibilityLabel={thread.unread ? 'Mark as read' : 'Mark as unread'}
+                  >
+                    <Mail size={14} color={colors.accent} />
+                    <Text style={[styles.actionLabel, { color: colors.accent }]}>
+                      {thread.unread ? 'Read' : 'Unread'}
+                    </Text>
                   </TouchableOpacity>
                 </View>
               ) : null}
@@ -326,6 +455,9 @@ const styles = StyleSheet.create({
   cardUnread: {
     backgroundColor: colors.surface,
   },
+  cardSelected: {
+    backgroundColor: colors.surfaceActive,
+  },
   unreadEdge: {
     position: 'absolute',
     left: 0,
@@ -336,7 +468,13 @@ const styles = StyleSheet.create({
   },
   row: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
     gap: spacing.md,
+  },
+  selectionIndicator: {
+    paddingTop: spacing.xs,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   avatar: {
     width: 38,
@@ -347,7 +485,7 @@ const styles = StyleSheet.create({
     marginTop: 1,
   },
   avatarText: {
-    color: colors.textInverse,
+    color: '#FFFFFF',
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.heavy,
     letterSpacing: typography.letterSpacing.wide,
@@ -385,13 +523,48 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontWeight: typography.fontWeights.bold,
   },
-  count: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
+  participantBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  participantCountText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.tiny,
+    fontWeight: typography.fontWeights.bold,
+  },
+  topRightWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  shieldBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: radii.full,
+    borderWidth: 1,
+  },
+  shieldLabel: {
+    fontSize: 9,
+    fontWeight: typography.fontWeights.heavy,
+    letterSpacing: typography.letterSpacing.wide,
   },
   time: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
+  },
+  starToggle: {
+    padding: 2,
+    marginLeft: 2,
   },
   subject: {
     color: colors.textSecondary,
@@ -419,19 +592,21 @@ const styles = StyleSheet.create({
   metaSpacer: {
     flex: 1,
   },
-  badge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 1,
-    borderRadius: radii.full,
+  categoryChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-  },
-  phishingBadge: {
+    gap: 4,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderRadius: radii.full,
     borderWidth: 1,
-    backgroundColor: colors.background,
   },
-  badgeText: {
+  categoryDot: {
+    width: 5,
+    height: 5,
+    borderRadius: radii.full,
+  },
+  categoryChipText: {
     fontSize: typography.fontSizes.tiny,
     fontWeight: typography.fontWeights.bold,
     letterSpacing: typography.letterSpacing.wide,
@@ -458,17 +633,21 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: colors.borderSubtle,
     paddingTop: spacing.sm,
+    gap: spacing.xs,
   },
   actionButton: {
     flex: 1,
     alignItems: 'center',
-    gap: 2,
+    gap: 3,
     paddingVertical: spacing.xs,
+    borderRadius: radii.sm,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
   },
   actionLabel: {
     color: colors.textSecondary,
     fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.medium,
+    fontWeight: typography.fontWeights.semibold,
   },
 });
-

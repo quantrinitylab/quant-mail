@@ -617,6 +617,27 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return true;
   };
 
+  const resolveOwnerId = (rawOwnerId: string | undefined): string | undefined => {
+    if (!rawOwnerId) return rawOwnerId;
+    const trimmed = rawOwnerId.trim();
+    if (!trimmed) return undefined;
+    if (sqliteStore) {
+      try {
+        const byHandle = sqliteStore.getUserByHandle(trimmed);
+        if (byHandle) return byHandle.id;
+        const byId = sqliteStore.getUserById(trimmed);
+        if (byId) return byId.id;
+      } catch {
+        // Fall through
+      }
+    }
+    const lower = trimmed.toLowerCase();
+    for (const u of inMemoryUsers.values()) {
+      if (u.handle.toLowerCase() === lower || u.id === trimmed) return u.id;
+    }
+    return trimmed;
+  };
+
   const storeVerification = (email: string, code: string, expiresAt: string): string => {
     const normEmail = email.trim().toLowerCase();
     const trimmedCode = code.trim();
@@ -1439,8 +1460,31 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // GET /v1/accounts
       if (method === 'GET' && pathname === '/v1/accounts') {
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
-        const accounts = accountSync.listAccounts(ownerId);
+        const rawOwnerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
+        const ownerId = resolveOwnerId(rawOwnerId);
+        let accounts = accountSync.listAccounts(ownerId);
+        if (accounts.length === 0 && sqliteStore && ownerId) {
+          try {
+            const sqlAccs = sqliteStore.listAccounts(ownerId);
+            if (sqlAccs.length > 0) {
+              accounts = sqlAccs.map((sa) => ({
+                accountId: sa.accountId,
+                ownerId: sa.ownerId,
+                provider: sa.provider as any,
+                email: sa.email,
+                displayName: sa.displayName,
+                status: sa.status as any,
+                aliases: sa.aliases,
+                createdAt: sa.createdAt,
+                updatedAt: sa.updatedAt,
+                syncStats: { totalSynced: 0, lastSyncStatus: 'OK' as const },
+                credentialVault: { fingerprint: sa.encryptedCredentials },
+              })) as any;
+            }
+          } catch {
+            // Ignore SQLite fallback errors
+          }
+        }
         sendJson(res, 200, { accounts, total: accounts.length });
         return;
       }
@@ -1616,7 +1660,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // GET /v1/mail/threads
       if (method === 'GET' && pathname === '/v1/mail/threads') {
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
+        const rawOwnerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
+        const ownerId = resolveOwnerId(rawOwnerId);
         const accountId = parsedUrl.searchParams.get('accountId') ?? undefined;
         const categoryParam = parsedUrl.searchParams.get('category') ?? undefined;
         const focusParam = parsedUrl.searchParams.get('focus') ?? undefined;
@@ -1634,7 +1679,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_FOCUS', `Invalid focus filter '${focusParam}'`, 400);
         }
 
-        const threads = inbox.listThreads({
+        let threads = inbox.listThreads({
           ownerId,
           accountId,
           category: categoryParam as MailCategory | undefined,
@@ -1644,6 +1689,42 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           flaggedOnly,
         });
 
+        if (threads.length === 0 && sqliteStore && ownerId) {
+          try {
+            const sqlThreads = sqliteStore.listThreads({
+              ownerId,
+              folder: folderParam as any,
+              category: categoryParam as any,
+              focus: focusParam as any,
+              flaggedOnly,
+              q,
+            });
+            if (sqlThreads.length > 0) {
+              threads = sqlThreads.map((st) => ({
+                threadId: st.threadId,
+                ownerId: st.ownerId,
+                accountIds: st.accountIds,
+                subject: st.subject,
+                snippet: st.snippet,
+                participants: st.participants,
+                primarySender: st.primarySender,
+                folder: st.folder as any,
+                category: st.category as any,
+                focus: st.focus as any,
+                unread: Boolean(st.unread),
+                flagged: Boolean(st.flagged),
+                highestPhishingRiskScore: st.highestPhishingRisk,
+                phishingVerdict: st.phishingVerdict as any,
+                messageCount: st.messageCount,
+                lastMessageAt: st.lastMessageAt,
+                messages: [],
+              }));
+            }
+          } catch {
+            // Ignore SQLite fallback errors
+          }
+        }
+
         sendJson(res, 200, { threads, total: threads.length });
         return;
       }
@@ -1652,8 +1733,60 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const singleThreadMatch = /^\/v1\/mail\/threads\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && singleThreadMatch) {
         const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
-        const ownerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
-        const thread = inbox.getThread(threadId, ownerId);
+        const rawOwnerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
+        const ownerId = resolveOwnerId(rawOwnerId);
+        let thread = inbox.getThread(threadId, ownerId);
+        if (!thread && sqliteStore && ownerId) {
+          try {
+            const st = sqliteStore.getThread(threadId);
+            if (st && st.ownerId === ownerId) {
+              const msgs = sqliteStore.listMessagesByThread(threadId);
+              thread = {
+                threadId: st.threadId,
+                ownerId: st.ownerId,
+                accountIds: st.accountIds,
+                subject: st.subject,
+                snippet: st.snippet,
+                participants: st.participants,
+                primarySender: st.primarySender,
+                folder: st.folder as any,
+                category: st.category as any,
+                focus: st.focus as any,
+                unread: Boolean(st.unread),
+                flagged: Boolean(st.flagged),
+                highestPhishingRiskScore: st.highestPhishingRisk,
+                phishingVerdict: st.phishingVerdict as any,
+                messageCount: st.messageCount,
+                lastMessageAt: st.lastMessageAt,
+                messages: msgs.map((m: any) => ({
+                  id: m.id,
+                  threadId: m.threadId,
+                  ownerId: m.ownerId,
+                  accountId: m.accountId,
+                  messageId: m.messageId,
+                  inReplyTo: m.inReplyTo ?? null,
+                  references: m.references || [],
+                  from: { address: m.from, name: m.fromName ?? undefined, raw: m.from },
+                  to: (m.to || []).map((a: string) => ({ address: a, raw: a })),
+                  cc: (m.cc || []).map((a: string) => ({ address: a, raw: a })),
+                  replyTo: (m.replyTo || []).map((a: string) => ({ address: a, raw: a })),
+                  subject: m.subject,
+                  body: m.body,
+                  htmlBody: m.htmlBody ?? undefined,
+                  date: m.sentAt,
+                  folder: m.folder as any,
+                  category: m.category as any,
+                  focus: m.focus as any,
+                  classification: { category: m.category as any, focus: m.focus as any, confidence: 1, signals: [], source: 'HEURISTIC', matchedRule: 'RESTORE' },
+                  unread: Boolean(m.unread),
+                  phishing: { riskScore: 0, verdict: 'SAFE', signals: m.phishingSignals || [], suspiciousLinks: [], scannedAt: m.createdAt },
+                  attachments: m.attachments,
+                  createdAt: m.createdAt,
+                })),
+              };
+            }
+          } catch {}
+        }
         if (!thread) {
           throw new QuantMailServerError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
         }

@@ -21,6 +21,7 @@ import {
   Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useNavigation } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import {
   Sliders,
@@ -36,6 +37,8 @@ import {
   ChevronRight,
   Info,
   Server,
+  Users,
+  FileText,
 } from 'lucide-react-native';
 import { colors } from '../theme/colors';
 import { spacing, radii, typography, cardStyles } from '../theme/spacing';
@@ -53,6 +56,7 @@ interface AccountSignature {
 
 export const SettingsScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
+  const navigation = useNavigation<any>();
 
   // Settings State
   const [swipeLeft, setSwipeLeft] = useState<SwipeLeftAction>('TRASH');
@@ -414,7 +418,48 @@ export const SettingsScreen: React.FC = () => {
           </View>
         </View>
 
-        {/* Section 5: Platform Manifest & About */}
+        {/* Section 5: Workspace Directory & Templates */}
+        <View style={[cardStyles.obsidian, styles.sectionCard]}>
+          <View style={styles.sectionTitleRow}>
+            <Users size={16} color={colors.accent} />
+            <Text style={styles.sectionTitle}>Workspace Tools</Text>
+          </View>
+          <Text style={styles.sectionSubtitle}>
+            Manage VIP contacts and reusable message templates
+          </Text>
+
+          <TouchableOpacity
+            style={styles.settingRow}
+            onPress={() => navigation.navigate('Contacts')}
+            activeOpacity={0.8}
+          >
+            <View style={styles.settingLabelGroup}>
+              <Text style={styles.settingLabel}>Contacts & VIP Directory</Text>
+              <Text style={styles.settingDescription}>
+                Search contacts, toggle VIP stars, and quick-compose
+              </Text>
+            </View>
+            <ChevronRight size={16} color={colors.muted} />
+          </TouchableOpacity>
+
+          <View style={styles.divider} />
+
+          <TouchableOpacity
+            style={styles.settingRow}
+            onPress={() => navigation.navigate('Templates')}
+            activeOpacity={0.8}
+          >
+            <View style={styles.settingLabelGroup}>
+              <Text style={styles.settingLabel}>Templates & Snippets</Text>
+              <Text style={styles.settingDescription}>
+                Copy or insert saved email snippets and quick replies
+              </Text>
+            </View>
+            <ChevronRight size={16} color={colors.muted} />
+          </TouchableOpacity>
+        </View>
+
+        {/* Section 6: Platform Manifest & About */}
         <View style={[cardStyles.obsidian, styles.aboutCard]}>
           <View style={styles.aboutHeader}>
             <ShieldCheck size={20} color={colors.secondaryAccent} />

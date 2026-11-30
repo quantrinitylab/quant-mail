@@ -4,9 +4,12 @@ import {
   Archive,
   ArrowRight,
   Bell,
+  Calendar,
   ChevronDown,
   Clock3,
   Code2,
+  Contact2,
+  FileCode,
   FileEdit,
   Flag,
   Inbox,
@@ -18,6 +21,7 @@ import {
   Reply,
   Search,
   Send,
+  Settings,
   ShieldAlert,
   Sparkles,
   Tag,
@@ -51,13 +55,18 @@ import {
   type MailProviderType,
   type MailThreadSummary,
 } from '@/lib/api';
+import CalendarView from './CalendarView';
 import ComposeModal, { type ComposePrefill } from './ComposeModal';
+import CommandPalette from './CommandPalette';
+import ContactsModal from './ContactsModal';
 import DeveloperConsole from './DeveloperConsole';
 import MailList, { type FocusFilter } from './MailList';
 import OnboardingModal from './OnboardingModal';
+import SettingsModal from './SettingsModal';
+import TemplatesModal from './TemplatesModal';
 import ThreadView, { type NotifyKind } from './ThreadView';
 
-type View = 'mail' | 'dev';
+type View = 'mail' | 'dev' | 'calendar';
 
 const FOLDERS = [
   { key: 'INBOX', label: 'Inbox', short: 'inbox', icon: Inbox },
@@ -181,6 +190,10 @@ export default function MailApp() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [contactsOpen, setContactsOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -372,6 +385,30 @@ export default function MailApp() {
     [drafts, folderKey, refreshCounts],
   );
 
+  const openThreadById = useCallback(
+    async (threadId: string) => {
+      const match = threads.find((entry) => entry.threadId === threadId);
+      if (match) {
+        await openThread(match);
+      } else {
+        setSelectedId(threadId);
+        setReaderOpen(true);
+        setThread(null);
+        setThreadLoading(true);
+        setThreadError(null);
+        try {
+          const loaded = await getThread(threadId);
+          setThread(loaded);
+        } catch (cause) {
+          setThreadError(cause instanceof Error ? cause.message : 'Could not load thread');
+        } finally {
+          setThreadLoading(false);
+        }
+      }
+    },
+    [threads, openThread],
+  );
+
   const refreshThread = useCallback(async () => {
     if (!selectedId) return;
     try {
@@ -530,6 +567,48 @@ export default function MailApp() {
     });
   }, [openCompose, thread]);
 
+  const handlePaletteCompose = useCallback(() => {
+    openCompose(null);
+  }, [openCompose]);
+
+  const handlePaletteOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+  }, []);
+
+  const handlePaletteOpenCalendar = useCallback(() => {
+    setView('calendar');
+  }, []);
+
+  const handlePaletteOpenContacts = useCallback(() => {
+    setContactsOpen(true);
+  }, []);
+
+  const handlePaletteOpenDevConsole = useCallback(() => {
+    setView('dev');
+  }, []);
+
+  const handlePaletteToggleDensity = useCallback(() => {
+    const densities: Array<'compact' | 'cozy' | 'roomy'> = ['compact', 'cozy', 'roomy'];
+    const current = document.documentElement.getAttribute('data-density') || 'cozy';
+    const next = densities[(densities.indexOf(current as 'compact' | 'cozy' | 'roomy') + 1) % densities.length];
+    document.documentElement.setAttribute('data-density', next);
+    notify(`Density: ${next}`, 'info');
+  }, [notify]);
+
+  const handlePaletteMarkAllRead = useCallback(async () => {
+    try {
+      const inbox = await listThreads({ folder: 'INBOX' });
+      const unread = inbox.filter((t) => t.unread);
+      for (const thread of unread) {
+        await patchThread(thread.threadId, { unread: false });
+      }
+      notify(`Marked ${unread.length} threads as read`, 'ok');
+      reloadAll();
+    } catch {
+      notify('Failed to mark all read', 'error');
+    }
+  }, [notify, reloadAll]);
+
   const defaultFrom = useMemo(() => {
     const account = accounts.find((entry) => entry.accountId === activeAccountId);
     return account?.email ?? `${owner}@quantmail.in`;
@@ -543,6 +622,13 @@ export default function MailApp() {
     setThread(null);
     setReaderOpen(false);
   }, []);
+
+  const handlePaletteNavigate = useCallback(
+    (folder: string) => {
+      selectFolder(folder as FolderKey);
+    },
+    [selectFolder],
+  );
 
   const selectCategory = useCallback((next: MailCategory) => {
     setCategory(next);
@@ -773,6 +859,34 @@ export default function MailApp() {
             <button
               type="button"
               className="rail-btn"
+              aria-current={view === 'calendar'}
+              onClick={() => setView('calendar')}
+              aria-label="Calendar"
+              title="Calendar"
+            >
+              <Calendar size={19} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="rail-btn"
+              onClick={() => setContactsOpen(true)}
+              aria-label="Contacts & Directory"
+              title="Contacts & Directory"
+            >
+              <Contact2 size={19} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="rail-btn"
+              onClick={() => setTemplatesOpen(true)}
+              aria-label="Templates & Snippets"
+              title="Templates & Snippets"
+            >
+              <FileCode size={19} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="rail-btn"
               aria-current={view === 'dev'}
               onClick={() => setView('dev')}
               aria-label="Developer Platform"
@@ -814,6 +928,16 @@ export default function MailApp() {
           </div>
         </div>
         <div className="rail-bottom">
+          <button
+            type="button"
+            className="rail-btn"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="Settings"
+            title="Settings (,)"
+            style={{ marginBottom: 8 }}
+          >
+            <Settings size={18} aria-hidden />
+          </button>
           <button
             type="button"
             className="avatar mox"
@@ -962,6 +1086,43 @@ export default function MailApp() {
           </div>
 
           <div className="nav-section">
+            <div className="nav-label">Workspace</div>
+            <button
+              type="button"
+              className="nav-item"
+              aria-current={view === 'calendar'}
+              onClick={() => setView('calendar')}
+            >
+              <Calendar size={15} aria-hidden />
+              <span>Calendar</span>
+            </button>
+            <button
+              type="button"
+              className="nav-item"
+              onClick={() => setContactsOpen(true)}
+            >
+              <Contact2 size={15} aria-hidden />
+              <span>Contacts</span>
+            </button>
+            <button
+              type="button"
+              className="nav-item"
+              onClick={() => setTemplatesOpen(true)}
+            >
+              <FileCode size={15} aria-hidden />
+              <span>Templates</span>
+            </button>
+            <button
+              type="button"
+              className="nav-item"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings size={15} aria-hidden />
+              <span>Settings</span>
+            </button>
+          </div>
+
+          <div className="nav-section">
             <div className="nav-label">Platform</div>
             <button
               type="button"
@@ -1014,6 +1175,10 @@ export default function MailApp() {
             onFocusChange={setFocus}
             onSelect={(item) => void openThread(item)}
             onRefresh={reloadAll}
+            keyboardEnabled={
+              view === 'mail' && !composeOpen && !connectOpen && !paletteOpen && !showOnboarding && !settingsOpen
+            }
+            onNotify={notify}
           />
 
           <ThreadView
@@ -1036,6 +1201,25 @@ export default function MailApp() {
             notify={notify}
           />
         </>
+      ) : null}
+
+      {view === 'calendar' ? (
+        <section className="calendar-shell" style={{ flex: 1, height: '100%', overflow: 'hidden' }} aria-label="Calendar">
+          <CalendarView
+            ownerId={owner}
+            onOpenThread={(threadId) => {
+              setView('mail');
+              void openThreadById(threadId);
+            }}
+            onComposeMeeting={(attendees, subject) => {
+              openCompose({
+                to: attendees,
+                subject,
+                body: `Hi,\n\nLooking forward to our meeting.\n\nBest,\n${owner}`,
+              });
+            }}
+          />
+        </section>
       ) : null}
 
       <section className="dev-shell" aria-label="Developer platform">
@@ -1074,72 +1258,53 @@ export default function MailApp() {
         onComplete={handleOnboardingComplete}
       />
 
-      {paletteOpen ? (
-        <div
-          className="palette-overlay"
-          role="presentation"
-          onMouseDown={(event) => event.target === event.currentTarget && setPaletteOpen(false)}
-        >
-          <div className="palette" role="dialog" aria-modal="true" aria-label="Command palette">
-            <div className="palette-input-wrap">
-              <Sparkles size={15} aria-hidden />
-              <input
-                className="palette-input"
-                value={paletteQuery}
-                onChange={(event) => setPaletteQuery(event.target.value)}
-                placeholder="Run a command or jump to a view"
-                autoFocus
-                onKeyDown={(event) => {
-                  if (event.key === 'ArrowDown') {
-                    event.preventDefault();
-                    setPaletteIndex((index) => Math.min(filteredCommands.length - 1, index + 1));
-                  } else if (event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    setPaletteIndex((index) => Math.max(0, index - 1));
-                  } else if (event.key === 'Enter') {
-                    event.preventDefault();
-                    const command = filteredCommands[paletteIndex];
-                    if (command) runCommand(command.id);
-                  }
-                }}
-              />
-              <span className="kbd">esc</span>
-            </div>
-            <div className="palette-list" role="listbox">
-              {filteredCommands.length === 0 ? (
-                <div className="palette-empty">No command matches that query.</div>
-              ) : (
-                filteredCommands.map((command, index) => {
-                  const Icon = command.icon;
-                  return (
-                    <button
-                      key={command.id}
-                      type="button"
-                      role="option"
-                      aria-selected={index === paletteIndex}
-                      className="palette-item"
-                      onMouseEnter={() => setPaletteIndex(index)}
-                      onClick={() => runCommand(command.id)}
-                    >
-                      <Icon size={14} aria-hidden />
-                      <span>{command.label}</span>
-                      {command.hint ? <span className="kbd">{command.hint}</span> : null}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-            <div className="palette-foot">
-              <span>Ctrl+K toggle</span>
-              <span>J / K navigate</span>
-              <span>C compose</span>
-              <span>R reply</span>
-              <span>E archive</span>
-              <span># delete</span>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <CommandPalette
+        isOpen={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onCompose={handlePaletteCompose}
+        onNavigate={handlePaletteNavigate}
+        onOpenSettings={handlePaletteOpenSettings}
+        onOpenCalendar={handlePaletteOpenCalendar}
+        onOpenContacts={handlePaletteOpenContacts}
+        onOpenDevConsole={handlePaletteOpenDevConsole}
+        onToggleDensity={handlePaletteToggleDensity}
+        onMarkAllRead={handlePaletteMarkAllRead}
+      />
+
+      <SettingsModal
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        owner={owner}
+        activeAccountEmail={activeAccount?.email || defaultFrom}
+        accounts={accounts}
+      />
+
+      <ContactsModal
+        isOpen={contactsOpen}
+        onClose={() => setContactsOpen(false)}
+        threads={threads}
+        onCompose={(email) => {
+          setContactsOpen(false);
+          openCompose({ to: [email] });
+        }}
+        onSelectThread={(threadId) => {
+          setContactsOpen(false);
+          setView('mail');
+          void openThreadById(threadId);
+        }}
+      />
+
+      <TemplatesModal
+        isOpen={templatesOpen}
+        onClose={() => setTemplatesOpen(false)}
+        onInsertTemplate={(tpl) => {
+          setTemplatesOpen(false);
+          openCompose({
+            subject: tpl.subject,
+            body: tpl.body,
+          });
+        }}
+      />
 
       <div className="toast-wrap" aria-live="polite">
         {toasts.map((toast) => (

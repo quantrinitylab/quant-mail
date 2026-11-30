@@ -1,9 +1,39 @@
 'use client';
 
-import { Flag, Inbox, Search, ShieldAlert, X } from 'lucide-react';
-import type { InboxFocus, MailThreadSummary } from '@/lib/api';
+import {
+  Archive,
+  Bell,
+  Check,
+  ChevronDown,
+  Clock3,
+  FolderInput,
+  Mail,
+  MailOpen,
+  MessagesSquare,
+  Minus,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldX,
+  Star,
+  Tag,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  patchThread,
+  reassignCategory,
+  snoozeThread,
+  type InboxFocus,
+  type MailCategory,
+  type MailThreadSummary,
+} from '@/lib/api';
 
 export type FocusFilter = '' | InboxFocus;
+
+type Notify = (message: string, kind?: 'info' | 'ok' | 'error') => void;
 
 interface MailListProps {
   title: string;
@@ -18,6 +48,8 @@ interface MailListProps {
   onFocusChange: (focus: FocusFilter) => void;
   onSelect: (thread: MailThreadSummary) => void;
   onRefresh: () => void;
+  keyboardEnabled?: boolean;
+  onNotify?: Notify;
 }
 
 const FOCUS_TABS: Array<{ value: FocusFilter; label: string }> = [
@@ -25,6 +57,34 @@ const FOCUS_TABS: Array<{ value: FocusFilter; label: string }> = [
   { value: 'FOCUSED', label: 'Focused' },
   { value: 'OTHER', label: 'Other' },
 ];
+
+const CATEGORY_META: Array<{ value: MailCategory; label: string; icon: typeof Mail }> = [
+  { value: 'PRIMARY', label: 'Primary', icon: Mail },
+  { value: 'UPDATES', label: 'Updates', icon: Bell },
+  { value: 'SOCIAL', label: 'Social', icon: Users },
+  { value: 'PROMOTIONS', label: 'Promotions', icon: Tag },
+  { value: 'FORUMS', label: 'Forums', icon: MessagesSquare },
+];
+
+const AVATAR_GRADIENTS: Array<[string, string]> = [
+  ['#1d9bf0', '#082f49'],
+  ['#3b6e8f', '#101c24'],
+  ['#2f3336', '#0b0c0e'],
+  ['#58748a', '#121a21'],
+  ['#186b96', '#0a1d2a'],
+  ['#454b52', '#101215'],
+];
+
+type SnoozePreset = 'later' | 'tomorrow' | 'weekend' | 'nextweek';
+
+const SNOOZE_PRESETS: Array<{ value: SnoozePreset; label: string }> = [
+  { value: 'later', label: 'Later today' },
+  { value: 'tomorrow', label: 'Tomorrow morning' },
+  { value: 'weekend', label: 'This weekend' },
+  { value: 'nextweek', label: 'Next week' },
+];
+
+type ThreadOverride = { unread?: boolean; flagged?: boolean };
 
 function formatTimestamp(iso: string): string {
   const date = new Date(iso);
@@ -53,11 +113,111 @@ function senderLabel(thread: MailThreadSummary): string {
   return namePart && namePart.length > 0 ? namePart.replace(/^"|"$/g, '') : raw;
 }
 
-function phishingBadge(thread: MailThreadSummary): { className: string; label: string } | null {
-  if (thread.phishingVerdict === 'PHISHING') return { className: 'badge danger', label: 'Phishing' };
-  if (thread.phishingVerdict === 'SUSPICIOUS') return { className: 'badge warn', label: 'Suspicious' };
-  if (thread.highestPhishingRiskScore >= 45) return { className: 'badge warn', label: 'Review' };
-  return null;
+function hashString(value: string): number {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) | 0;
+  }
+  return Math.abs(hash);
+}
+
+function senderAvatarStyle(name: string): string {
+  const hash = hashString(name.toLowerCase());
+  const pair = AVATAR_GRADIENTS[hash % AVATAR_GRADIENTS.length] ?? AVATAR_GRADIENTS[0];
+  const angle = 115 + (hash % 5) * 27;
+  return `linear-gradient(${angle}deg, ${pair[0]}, ${pair[1]})`;
+}
+
+function senderInitials(name: string): string {
+  const words = name
+    .replace(/["'<>]/g, ' ')
+    .split(/[\s._@-]+/)
+    .filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0]?.charAt(0) ?? ''}${words[1]?.charAt(0) ?? ''}`.toUpperCase();
+  }
+  const token = words[0] ?? name.trim();
+  return token.slice(0, 2).toUpperCase() || '?';
+}
+
+function participantCount(thread: MailThreadSummary): number {
+  const unique = new Set(
+    thread.participants
+      .map((participant) => participant.trim().toLowerCase())
+      .filter((participant) => participant.length > 0),
+  );
+  return unique.size;
+}
+
+function categoryMeta(category: MailCategory) {
+  return CATEGORY_META.find((entry) => entry.value === category) ?? CATEGORY_META[0];
+}
+
+function securityState(thread: MailThreadSummary): {
+  tone: 'safe' | 'warn' | 'danger';
+  label: string;
+  Icon: typeof ShieldCheck;
+} {
+  if (thread.phishingVerdict === 'PHISHING') {
+    return {
+      tone: 'danger',
+      label: `Phishing risk ${thread.highestPhishingRiskScore}`,
+      Icon: ShieldX,
+    };
+  }
+  if (thread.phishingVerdict === 'SUSPICIOUS' || thread.highestPhishingRiskScore >= 45) {
+    return {
+      tone: 'warn',
+      label: `Suspicious, risk ${thread.highestPhishingRiskScore}`,
+      Icon: ShieldAlert,
+    };
+  }
+  return {
+    tone: 'safe',
+    label: `Security scan clean, risk ${thread.highestPhishingRiskScore}`,
+    Icon: ShieldCheck,
+  };
+}
+
+function snoozeTarget(preset: SnoozePreset): Date {
+  const now = new Date();
+
+  if (preset === 'later') {
+    const target = new Date(now);
+    target.setHours(18, 0, 0, 0);
+    if (target.getTime() <= now.getTime() + 30 * 60_000) {
+      return new Date(now.getTime() + 3 * 60 * 60_000);
+    }
+    return target;
+  }
+
+  const target = new Date(now);
+  target.setHours(9, 0, 0, 0);
+
+  if (preset === 'tomorrow') {
+    target.setDate(target.getDate() + 1);
+    return target;
+  }
+
+  if (preset === 'weekend') {
+    let delta = (6 - target.getDay() + 7) % 7;
+    if (delta === 0 && now.getTime() >= target.getTime()) delta = 7;
+    target.setDate(target.getDate() + delta);
+    return target;
+  }
+
+  let delta = (1 - target.getDay() + 7) % 7;
+  if (delta === 0) delta = 7;
+  target.setDate(target.getDate() + delta);
+  return target;
+}
+
+function snoozeHint(preset: SnoozePreset): string {
+  const target = snoozeTarget(preset);
+  if (preset === 'later') {
+    return `Today, ${target.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+  }
+  return target.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
 export default function MailList({
@@ -73,58 +233,663 @@ export default function MailList({
   onFocusChange,
   onSelect,
   onRefresh,
+  keyboardEnabled = true,
+  onNotify,
 }: MailListProps) {
+  const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [highlightIndex, setHighlightIndex] = useState(-1);
+  const [openMenu, setOpenMenu] = useState<'snooze' | 'move' | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [starPending, setStarPending] = useState<Set<string>>(() => new Set());
+
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevSelectedIdRef = useRef<string | null>(selectedId);
+
+  const displayThreads = useMemo(
+    () =>
+      threads.map((thread) =>
+        overrides[thread.threadId] ? { ...thread, ...overrides[thread.threadId] } : thread,
+      ),
+    [overrides, threads],
+  );
+
+  const selectedThreads = useMemo(
+    () => displayThreads.filter((thread) => selectedIds.has(thread.threadId)),
+    [displayThreads, selectedIds],
+  );
+
+  const selectionCount = selectedIds.size;
+  const allSelected = displayThreads.length > 0 && selectedIds.size === displayThreads.length;
+
+  useEffect(() => {
+    setSelectedIds((current) => {
+      if (current.size === 0) return current;
+      const available = new Set(threads.map((thread) => thread.threadId));
+      let changed = false;
+      const next = new Set<string>();
+      current.forEach((id) => {
+        if (available.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : current;
+    });
+  }, [threads]);
+
+  useEffect(() => {
+    setOverrides((current) => {
+      const keys = Object.keys(current);
+      if (keys.length === 0) return current;
+      const byThread = new Map(threads.map((thread) => [thread.threadId, thread] as const));
+      let changed = false;
+      const next: Record<string, ThreadOverride> = { ...current };
+      keys.forEach((id) => {
+        const base = byThread.get(id);
+        const override = current[id];
+        if (!base || !override) {
+          delete next[id];
+          changed = true;
+          return;
+        }
+        const redundant =
+          (override.unread === undefined || override.unread === base.unread) &&
+          (override.flagged === undefined || override.flagged === base.flagged);
+        if (redundant) {
+          delete next[id];
+          changed = true;
+        }
+      });
+      return changed ? next : current;
+    });
+  }, [threads]);
+
+  useEffect(() => {
+    if (displayThreads.length === 0) {
+      setHighlightIndex(-1);
+      prevSelectedIdRef.current = selectedId;
+      return;
+    }
+    if (selectedId && selectedId !== prevSelectedIdRef.current) {
+      const index = displayThreads.findIndex((thread) => thread.threadId === selectedId);
+      if (index >= 0) {
+        setHighlightIndex(index);
+      }
+    } else {
+      setHighlightIndex((current) => {
+        if (current < 0) {
+          if (selectedId) {
+            const index = displayThreads.findIndex((thread) => thread.threadId === selectedId);
+            return index >= 0 ? index : -1;
+          }
+          return -1;
+        }
+        return Math.min(current, displayThreads.length - 1);
+      });
+    }
+    prevSelectedIdRef.current = selectedId;
+  }, [displayThreads, selectedId]);
+
+  useEffect(() => {
+    if (highlightIndex < 0) return;
+    const thread = displayThreads[highlightIndex];
+    if (!thread) return;
+    rowRefs.current.get(thread.threadId)?.scrollIntoView({ block: 'nearest' });
+  }, [displayThreads, highlightIndex]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && toolbarRef.current?.contains(target)) return;
+      setOpenMenu(null);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [openMenu]);
+
+  useEffect(() => {
+    if (selectionCount === 0) setOpenMenu(null);
+  }, [selectionCount]);
+
+  const toggleSelected = useCallback((threadId: string) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(threadId)) next.delete(threadId);
+      else next.add(threadId);
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAll = useCallback(() => {
+    setSelectedIds((current) => {
+      if (current.size === displayThreads.length && displayThreads.length > 0) {
+        return new Set();
+      }
+      return new Set(displayThreads.map((thread) => thread.threadId));
+    });
+  }, [displayThreads]);
+
+  const runBatch = useCallback(
+    async (
+      ids: string[],
+      operation: (id: string) => Promise<void>,
+      message: string,
+      clearSelection: boolean,
+    ): Promise<boolean> => {
+      if (ids.length === 0 || batchBusy) return false;
+      setBatchBusy(true);
+      try {
+        await Promise.all(ids.map((id) => operation(id)));
+        onNotify?.(message, 'ok');
+        if (clearSelection) setSelectedIds(new Set());
+        onRefresh();
+        return true;
+      } catch (cause) {
+        onNotify?.(cause instanceof Error ? cause.message : 'Action failed', 'error');
+        return false;
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [batchBusy, onNotify, onRefresh],
+  );
+
+  const revertOverrides = useCallback((ids: string[]) => {
+    setOverrides((current) => {
+      const next = { ...current };
+      ids.forEach((id) => {
+        delete next[id];
+      });
+      return next;
+    });
+  }, []);
+
+  const markSelectedReadState = useCallback(() => {
+    const ids = selectedThreads.map((thread) => thread.threadId);
+    if (ids.length === 0) return;
+    const anyUnread = selectedThreads.some((thread) => thread.unread);
+    const nextUnread = !anyUnread;
+    setOverrides((current) => {
+      const next = { ...current };
+      ids.forEach((id) => {
+        next[id] = { ...next[id], unread: nextUnread };
+      });
+      return next;
+    });
+    void runBatch(
+      ids,
+      (id) => patchThread(id, { unread: nextUnread }),
+      nextUnread ? `Marked ${ids.length} as unread` : `Marked ${ids.length} as read`,
+      false,
+    ).then((ok) => {
+      if (!ok) revertOverrides(ids);
+    });
+  }, [revertOverrides, runBatch, selectedThreads]);
+
+  const starSelected = useCallback(() => {
+    const ids = selectedThreads.map((thread) => thread.threadId);
+    if (ids.length === 0) return;
+    const allFlagged = selectedThreads.every((thread) => thread.flagged);
+    const nextFlagged = !allFlagged;
+    setOverrides((current) => {
+      const next = { ...current };
+      ids.forEach((id) => {
+        next[id] = { ...next[id], flagged: nextFlagged };
+      });
+      return next;
+    });
+    void runBatch(
+      ids,
+      (id) => patchThread(id, { flagged: nextFlagged }),
+      nextFlagged ? `Starred ${ids.length}` : `Removed star from ${ids.length}`,
+      false,
+    ).then((ok) => {
+      if (!ok) revertOverrides(ids);
+    });
+  }, [revertOverrides, runBatch, selectedThreads]);
+
+  const archiveSelected = useCallback(() => {
+    const ids = selectedThreads.map((thread) => thread.threadId);
+    if (ids.length === 0) return;
+    void runBatch(
+      ids,
+      (id) => patchThread(id, { folder: 'ARCHIVE' }),
+      ids.length === 1 ? 'Thread archived' : `${ids.length} threads archived`,
+      true,
+    );
+  }, [runBatch, selectedThreads]);
+
+  const deleteSelected = useCallback(() => {
+    const ids = selectedThreads.map((thread) => thread.threadId);
+    if (ids.length === 0) return;
+    void runBatch(
+      ids,
+      (id) => patchThread(id, { folder: 'TRASH' }),
+      ids.length === 1 ? 'Moved to Trash' : `${ids.length} threads moved to Trash`,
+      true,
+    );
+  }, [runBatch, selectedThreads]);
+
+  const snoozeSelected = useCallback(
+    (preset: SnoozePreset) => {
+      const ids = selectedThreads.map((thread) => thread.threadId);
+      if (ids.length === 0) return;
+      setOpenMenu(null);
+      const until = snoozeTarget(preset);
+      const label = until.toLocaleString(undefined, {
+        weekday: 'short',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+      void runBatch(
+        ids,
+        (id) => snoozeThread(id, until.toISOString()),
+        ids.length === 1 ? `Snoozed until ${label}` : `${ids.length} threads snoozed`,
+        true,
+      );
+    },
+    [runBatch, selectedThreads],
+  );
+
+  const moveSelected = useCallback(
+    (category: MailCategory) => {
+      const ids = selectedThreads.map((thread) => thread.threadId);
+      if (ids.length === 0) return;
+      setOpenMenu(null);
+      const label = categoryMeta(category).label;
+      void runBatch(
+        ids,
+        (id) => reassignCategory(id, category, true),
+        ids.length === 1 ? `Moved to ${label}` : `${ids.length} threads moved to ${label}`,
+        true,
+      );
+    },
+    [runBatch, selectedThreads],
+  );
+
+  const toggleThreadStar = useCallback(
+    async (thread: MailThreadSummary) => {
+      if (starPending.has(thread.threadId)) return;
+      const id = thread.threadId;
+      const nextFlagged = !thread.flagged;
+      setStarPending((current) => new Set(current).add(id));
+      setOverrides((current) => ({ ...current, [id]: { ...current[id], flagged: nextFlagged } }));
+      try {
+        await patchThread(id, { flagged: nextFlagged });
+        onRefresh();
+      } catch (cause) {
+        setOverrides((current) => {
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+        onNotify?.(cause instanceof Error ? cause.message : 'Could not update star', 'error');
+      } finally {
+        setStarPending((current) => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+    [onNotify, onRefresh, starPending],
+  );
+
+  const moveHighlight = useCallback(
+    (delta: number) => {
+      if (displayThreads.length === 0) return;
+      setHighlightIndex((current) => {
+        const base = current < 0 ? (delta > 0 ? -1 : 0) : current;
+        return Math.max(0, Math.min(displayThreads.length - 1, base + delta));
+      });
+    },
+    [displayThreads.length],
+  );
+
+  useEffect(() => {
+    if (!keyboardEnabled) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase() ?? '';
+      if (target && (target.isContentEditable || tag === 'input' || tag === 'textarea' || tag === 'select')) {
+        return;
+      }
+      if (target?.closest('.overlay, .palette-overlay')) return;
+
+      const rawKey = event.key;
+      const key = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
+      const interactive = target?.closest('button, a, [role="button"], [role="checkbox"]');
+
+      if (key === 'Escape') {
+        if (openMenu !== null) {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpenMenu(null);
+          return;
+        }
+        if (selectionCount === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setSelectedIds(new Set());
+        return;
+      }
+
+      const handled = ['j', 'k', 'x', 'e', 's', 'o', 'Enter', 'ArrowDown', 'ArrowUp'];
+      if (!handled.includes(key)) return;
+      if (key === 'Enter' && interactive) return;
+
+      const activeThread = highlightIndex >= 0 ? displayThreads[highlightIndex] : undefined;
+      const keyboardIds = selectionCount > 0
+        ? selectedThreads.map((thread) => thread.threadId)
+        : activeThread
+          ? [activeThread.threadId]
+          : [];
+
+      if (key === 'j' || key === 'ArrowDown') {
+        event.preventDefault();
+        event.stopPropagation();
+        moveHighlight(1);
+        return;
+      }
+      if (key === 'k' || key === 'ArrowUp') {
+        event.preventDefault();
+        event.stopPropagation();
+        moveHighlight(-1);
+        return;
+      }
+      if (key === 'x') {
+        if (!activeThread) return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggleSelected(activeThread.threadId);
+        return;
+      }
+      if (key === 'e') {
+        if (keyboardIds.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void runBatch(
+          keyboardIds,
+          (id) => patchThread(id, { folder: 'ARCHIVE' }),
+          keyboardIds.length === 1 ? 'Thread archived' : `${keyboardIds.length} threads archived`,
+          true,
+        );
+        return;
+      }
+      if (key === 's') {
+        if (keyboardIds.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const chosen = displayThreads.filter((thread) => keyboardIds.includes(thread.threadId));
+        const shouldStar = chosen.some((thread) => !thread.flagged);
+        setOverrides((current) => {
+          const next = { ...current };
+          keyboardIds.forEach((id) => {
+            next[id] = { ...next[id], flagged: shouldStar };
+          });
+          return next;
+        });
+        void runBatch(
+          keyboardIds,
+          (id) => patchThread(id, { flagged: shouldStar }),
+          shouldStar ? 'Starred' : 'Removed star',
+          false,
+        ).then((ok) => {
+          if (!ok) revertOverrides(keyboardIds);
+        });
+        return;
+      }
+      if (key === 'o' || key === 'Enter') {
+        if (!activeThread) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onSelect(activeThread);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    displayThreads,
+    highlightIndex,
+    keyboardEnabled,
+    moveHighlight,
+    onSelect,
+    openMenu,
+    revertOverrides,
+    runBatch,
+    selectedThreads,
+    selectionCount,
+    toggleSelected,
+  ]);
+
+  const isSearching = query.trim().length > 0;
+  const emptyTitle = isSearching ? 'No matching mail' : 'All caught up';
+  const emptySubtext = isSearching
+    ? 'Try a different search term or clear the focus filter.'
+    : subtitle === 'inbox'
+      ? 'Inbox zero. Nothing needs your attention right now.'
+      : 'This view is quiet. New mail will surface here.';
+
   return (
     <section className="pane list" aria-label="Thread list">
       <div className="list-head">
-        <div className="list-title-row">
-          <h1 className="list-title">{title}</h1>
-          <span className="list-count">
-            {loading ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
-          </span>
-        </div>
+        {selectionCount > 0 ? (
+          <div className="batch-bar">
+            <div className="batch-head">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={allSelected ? true : 'mixed'}
+                className="select-check checked"
+                aria-label={allSelected ? 'Clear selection' : 'Select all threads'}
+                onClick={toggleSelectAll}
+              >
+                {allSelected ? <Check size={11} strokeWidth={3} aria-hidden /> : <Minus size={11} strokeWidth={3} aria-hidden />}
+              </button>
+              <span className="batch-count">{selectionCount} selected</span>
+              <button type="button" className="batch-link" onClick={toggleSelectAll}>
+                {allSelected ? 'Deselect all' : 'Select all'}
+              </button>
+              <button
+                type="button"
+                className="batch-close"
+                aria-label="Clear selection"
+                onClick={() => setSelectedIds(new Set())}
+              >
+                <X size={14} aria-hidden />
+              </button>
+            </div>
 
-        <div className="search">
-          <Search size={15} aria-hidden />
-          <input
-            id="mail-search"
-            type="search"
-            value={query}
-            onChange={(event) => onQueryChange(event.target.value)}
-            placeholder={`Search ${subtitle.toLowerCase()} - full text`}
-            aria-label="Search mail"
-            spellCheck={false}
-            autoComplete="off"
-          />
-          {query.length > 0 ? (
-            <button
-              type="button"
-              className="search-clear"
-              aria-label="Clear search"
-              onClick={() => onQueryChange('')}
-            >
-              <X size={13} aria-hidden />
-            </button>
-          ) : null}
-        </div>
+            <div className="batch-actions" ref={toolbarRef}>
+              <button
+                type="button"
+                className="batch-act"
+                title={selectedThreads.some((thread) => thread.unread) ? 'Mark as read' : 'Mark as unread'}
+                aria-label={selectedThreads.some((thread) => thread.unread) ? 'Mark as read' : 'Mark as unread'}
+                onClick={markSelectedReadState}
+                disabled={batchBusy}
+              >
+                {selectedThreads.some((thread) => thread.unread) ? (
+                  <MailOpen size={15} aria-hidden />
+                ) : (
+                  <Mail size={15} aria-hidden />
+                )}
+              </button>
+              <button
+                type="button"
+                className={`batch-act${selectedThreads.length > 0 && selectedThreads.every((thread) => thread.flagged) ? ' active' : ''}`}
+                title={selectedThreads.length > 0 && selectedThreads.every((thread) => thread.flagged) ? 'Remove star' : 'Add star'}
+                aria-label={selectedThreads.length > 0 && selectedThreads.every((thread) => thread.flagged) ? 'Remove star' : 'Add star'}
+                onClick={starSelected}
+                disabled={batchBusy}
+              >
+                <Star
+                  size={15}
+                  fill={selectedThreads.length > 0 && selectedThreads.every((thread) => thread.flagged) ? 'currentColor' : 'none'}
+                  aria-hidden
+                />
+              </button>
+              <span className="batch-sep" aria-hidden />
+              <button
+                type="button"
+                className="batch-act"
+                title="Archive"
+                aria-label="Archive selected threads"
+                onClick={archiveSelected}
+                disabled={batchBusy}
+              >
+                <Archive size={15} aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="batch-act danger"
+                title="Delete"
+                aria-label="Delete selected threads"
+                onClick={deleteSelected}
+                disabled={batchBusy}
+              >
+                <Trash2 size={15} aria-hidden />
+              </button>
+              <div className="batch-pop-wrap">
+                <button
+                  type="button"
+                  className="batch-act wide"
+                  title="Snooze"
+                  aria-label="Snooze selected threads"
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === 'snooze'}
+                  onClick={() => setOpenMenu((current) => (current === 'snooze' ? null : 'snooze'))}
+                  disabled={batchBusy}
+                >
+                  <Clock3 size={15} aria-hidden />
+                  <ChevronDown size={10} className="batch-caret" aria-hidden />
+                </button>
+                {openMenu === 'snooze' ? (
+                  <div className="batch-menu" role="menu" aria-label="Snooze presets">
+                    <span className="batch-menu-label">Snooze until</span>
+                    {SNOOZE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        role="menuitem"
+                        className="batch-menu-item"
+                        onClick={() => snoozeSelected(preset.value)}
+                      >
+                        <Clock3 size={13} aria-hidden />
+                        <span>{preset.label}</span>
+                        <span className="batch-menu-meta">{snoozeHint(preset.value)}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <div className="batch-pop-wrap">
+                <button
+                  type="button"
+                  className="batch-act wide"
+                  title="Move to category"
+                  aria-label="Move selected threads to a category"
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === 'move'}
+                  onClick={() => setOpenMenu((current) => (current === 'move' ? null : 'move'))}
+                  disabled={batchBusy}
+                >
+                  <FolderInput size={15} aria-hidden />
+                  <ChevronDown size={10} className="batch-caret" aria-hidden />
+                </button>
+                {openMenu === 'move' ? (
+                  <div className="batch-menu" role="menu" aria-label="Move to category">
+                    <span className="batch-menu-label">Move to</span>
+                    {CATEGORY_META.map((entry) => {
+                      const Icon = entry.icon;
+                      return (
+                        <button
+                          key={entry.value}
+                          type="button"
+                          role="menuitem"
+                          className="batch-menu-item"
+                          onClick={() => moveSelected(entry.value)}
+                        >
+                          <Icon size={13} aria-hidden />
+                          <span>{entry.label}</span>
+                          {selectedThreads.length > 0 && selectedThreads.every((thread) => thread.category === entry.value) ? (
+                            <Check size={13} className="batch-menu-check" aria-hidden />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+              <span className="batch-sep" aria-hidden />
+              <button
+                type="button"
+                className="batch-act"
+                title="Cancel selection"
+                aria-label="Cancel selection"
+                onClick={() => setSelectedIds(new Set())}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="list-title-row">
+              <h1 className="list-title">{title}</h1>
+              <span className="list-count">
+                {loading ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
+              </span>
+            </div>
 
-        <div className="focus-tabs" role="tablist" aria-label="Inbox focus">
-          {FOCUS_TABS.map((tab) => (
-            <button
-              key={tab.label}
-              type="button"
-              role="tab"
-              className="focus-tab"
-              aria-selected={focus === tab.value}
-              onClick={() => onFocusChange(tab.value)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+            <div className="search">
+              <Search size={15} aria-hidden />
+              <input
+                id="mail-search"
+                type="search"
+                value={query}
+                onChange={(event) => onQueryChange(event.target.value)}
+                placeholder={`Search ${subtitle.toLowerCase()} - full text`}
+                aria-label="Search mail"
+                spellCheck={false}
+                autoComplete="off"
+              />
+              {query.length > 0 ? (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="Clear search"
+                  onClick={() => onQueryChange('')}
+                >
+                  <X size={13} aria-hidden />
+                </button>
+              ) : null}
+            </div>
+
+            <div className="focus-tabs" role="tablist" aria-label="Inbox focus">
+              {FOCUS_TABS.map((tab) => (
+                <button
+                  key={tab.label}
+                  type="button"
+                  role="tab"
+                  className="focus-tab"
+                  aria-selected={focus === tab.value}
+                  onClick={() => onFocusChange(tab.value)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
 
-      <div className="list-scroll" role="list">
+      <div className="list-scroll" role="list" aria-label="Threads">
         {error ? (
           <div className="center-state">
             <ShieldAlert size={22} aria-hidden />
@@ -137,59 +902,124 @@ export default function MailList({
 
         {!error && loading && threads.length === 0
           ? Array.from({ length: 7 }).map((_, index) => (
-              <div key={`skeleton-${index}`} className="skeleton" style={{ height: 84 }} aria-hidden />
+              <div key={`skeleton-${index}`} className="skeleton" style={{ height: 92 }} aria-hidden />
             ))
           : null}
 
         {!error && !loading && threads.length === 0 ? (
-          <div className="center-state">
-            <Inbox size={26} aria-hidden />
-            <span>No threads in this view.</span>
-            <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-              {query ? 'Adjust the search query or focus tab.' : 'Folders populate as messages sync.'}
-            </span>
+          <div className="empty-state">
+            <svg
+              className="empty-art"
+              width="88"
+              height="88"
+              viewBox="0 0 88 88"
+              fill="none"
+              aria-hidden
+            >
+              <rect x="13" y="27" width="62" height="43" rx="11" stroke="#2F3336" strokeWidth="1.5" />
+              <path d="M13 40h19l6.5 8h11L56 40h19" stroke="#2F3336" strokeWidth="1.5" strokeLinejoin="round" />
+              <circle cx="44" cy="50" r="13" fill="#16181C" stroke="#2F3336" strokeWidth="1.5" />
+              <path d="M38.5 50.2l3.8 3.8 7.6-8.2" stroke="#1D9BF0" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M26 19h36" stroke="#16181C" strokeWidth="2" strokeLinecap="round" />
+              <path d="M32 13h24" stroke="#16181C" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+            <span className="empty-title">{emptyTitle}</span>
+            <span className="empty-subtext">{emptySubtext}</span>
           </div>
         ) : null}
 
         {!error
-          ? threads.map((thread) => {
-              const badge = phishingBadge(thread);
+          ? displayThreads.map((thread, index) => {
               const unread = thread.unread;
+              const selected = selectedIds.has(thread.threadId);
+              const active = highlightIndex === index;
+              const sender = senderLabel(thread);
+              const participants = participantCount(thread);
+              const security = securityState(thread);
+              const SecurityIcon = security.Icon;
+              const category = categoryMeta(thread.category);
+              const CategoryIcon = category.icon;
               return (
-                <button
+                <div
                   key={thread.threadId}
-                  type="button"
                   role="listitem"
-                  className={`thread${unread ? ' unread' : ''}`}
-                  aria-current={selectedId === thread.threadId}
+                  ref={(node) => {
+                    if (node) rowRefs.current.set(thread.threadId, node);
+                    else rowRefs.current.delete(thread.threadId);
+                  }}
+                  className={`thread-row${unread ? ' unread' : ''}${selected ? ' is-selected' : ''}${active ? ' is-active' : ''}`}
+                  aria-current={active ? 'true' : undefined}
                   onClick={() => onSelect(thread)}
                   title={thread.subject || '(no subject)'}
                 >
-                  <div className="thread-gutter">
-                    <span className={`unread-dot${unread ? '' : ' read'}`} aria-hidden />
-                  </div>
-                  <div className="thread-main">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={selected}
+                    aria-label={selected ? `Deselect ${sender}` : `Select ${sender}`}
+                    className={`select-check${selected ? ' checked' : ''}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setHighlightIndex(index);
+                      toggleSelected(thread.threadId);
+                    }}
+                  >
+                    {selected ? <Check size={11} strokeWidth={3} aria-hidden /> : null}
+                  </button>
+
+                  <span
+                    className="thread-avatar"
+                    style={{ backgroundImage: senderAvatarStyle(sender) }}
+                    aria-hidden
+                  >
+                    {senderInitials(sender)}
+                  </span>
+
+                  <div className="thread-body">
                     <div className="thread-top">
-                      <span className="thread-sender">{senderLabel(thread)}</span>
-                      {thread.flagged ? <Flag size={12} className="icon-flag" aria-label="Flagged" /> : null}
+                      {unread ? <span className="unread-dot" role="img" aria-label="Unread" /> : null}
+                      <span className="thread-sender">{sender}</span>
+                      {participants > 1 ? (
+                        <span className="participant-pill" title={`${participants} participants`}>
+                          {participants}
+                        </span>
+                      ) : null}
+                      <span className={`security-icon ${security.tone}`} title={security.label} aria-label={security.label}>
+                        <SecurityIcon size={12} aria-hidden />
+                      </span>
                       <span className="thread-time">{formatTimestamp(thread.lastMessageAt)}</span>
                     </div>
+
                     <div className="thread-subject-row">
                       <span className="thread-subject">{thread.subject || '(no subject)'}</span>
-                      {badge ? <span className={badge.className}>{badge.label}</span> : null}
                     </div>
+
                     <p className="thread-snippet">{thread.snippet || 'No preview available.'}</p>
+
                     <div className="thread-bottom">
-                      {thread.messageCount > 1 ? (
-                        <span className="thread-count">{thread.messageCount}</span>
-                      ) : null}
-                      <span className="badge neutral">{thread.category.toLowerCase()}</span>
+                      <span className="cat-chip" title={`Category: ${category.label}`}>
+                        <CategoryIcon size={10} aria-hidden />
+                        {category.label}
+                      </span>
                       {thread.folder !== 'INBOX' ? (
-                        <span className="badge neutral">{thread.folder.toLowerCase()}</span>
+                        <span className="cat-chip ghost">{thread.folder.toLowerCase()}</span>
                       ) : null}
                     </div>
                   </div>
-                </button>
+
+                  <button
+                    type="button"
+                    className={`thread-star${thread.flagged ? ' active' : ''}`}
+                    aria-label={thread.flagged ? 'Remove star' : 'Add star'}
+                    aria-pressed={thread.flagged}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void toggleThreadStar(thread);
+                    }}
+                  >
+                    <Star size={15} fill={thread.flagged ? 'currentColor' : 'none'} aria-hidden />
+                  </button>
+                </div>
               );
             })
           : null}

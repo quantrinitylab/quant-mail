@@ -717,7 +717,18 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const moxClient: MoxClientPort =
     deps.moxClient ??
     createSovereignMailEngine({
-      ...(relayConfig ? { relay: relayConfig, starttls: 'require' as const } : {}),
+      ...(relayConfig
+        ? {
+            relay: relayConfig,
+            starttls: 'require' as const,
+            // Relays such as OCI Email Delivery only accept approved senders; unapproved
+            // user addresses are resent from this address with Reply-To set to the user.
+            relayFallbackFrom:
+              process.env['QUANTMAIL_RELAY_FALLBACK_FROM']?.trim() ||
+              process.env['QUANTMAIL_OTP_FROM']?.trim() ||
+              'QuantMail <no-reply@quantmail.in>',
+          }
+        : {}),
       localDomains: localMailDomains,
       localDeliver: ({ recipients, raw }) => deliverToLocalMailboxes(recipients, raw),
       dkimLookup: (domain) => {

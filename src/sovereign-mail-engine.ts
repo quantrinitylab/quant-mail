@@ -52,6 +52,16 @@ function stripCrLf(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
+/**
+ * True when a relay refused the sender address itself (envelope or header From),
+ * e.g. OCI Email Delivery: "535 Authorization failed: Envelope From address <x> not authorized".
+ */
+function isSenderNotAuthorized(error: unknown): boolean {
+  if (!(error instanceof MoxAdapterError)) return false;
+  if (error.code !== 'SMTP_MAIL_FROM_REJECTED' && error.code !== 'SMTP_MESSAGE_REJECTED') return false;
+  return /from address .*not authori[sz]ed/i.test(error.message);
+}
+
 function domainOf(address: string): string {
   const parsed = parseEmailAddress(address);
   const email = parsed?.address ?? address;
@@ -735,6 +745,13 @@ export interface SovereignMailEngineOptions {
   localDomains?: string[];
   /** Stores a message in local mailboxes. Returns the recipients that were accepted. */
   localDeliver?: (envelope: { from: string; recipients: string[]; raw: string }) => Promise<string[]> | string[];
+  /**
+   * Relay-approved sender used when the relay refuses the user's own address
+   * (e.g. OCI Email Delivery requires every From address to be approved).
+   * The message is resent as `"Name via QuantMail" <fallback>` with a Reply-To
+   * pointing back at the user, so replies still reach them.
+   */
+  relayFallbackFrom?: string;
   onDelivery?: (event: {
     messageId: string;
     domain: string;
@@ -770,6 +787,9 @@ export class SovereignMailEngine implements MoxClientPort {
   private readonly onDelivery?: SovereignMailEngineOptions['onDelivery'];
   private readonly localDomains: Set<string>;
   private readonly localDeliver?: SovereignMailEngineOptions['localDeliver'];
+  private readonly relayFallbackFrom?: string;
+  /** Sender addresses the relay has refused; later sends go straight to the fallback. */
+  private readonly relayRefusedSenders = new Set<string>();
   private readonly suppressions: MoxSuppressionEntry[] = [];
   private readonly retryTimers = new Set<NodeJS.Timeout>();
   private readonly pending = new Map<string, QueuedDelivery>();
@@ -789,6 +809,8 @@ export class SovereignMailEngine implements MoxClientPort {
     this.onDelivery = options.onDelivery;
     this.localDomains = new Set((options.localDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean));
     this.localDeliver = options.localDeliver;
+    const fallback = options.relayFallbackFrom ? parseEmailAddress(options.relayFallbackFrom)?.address : undefined;
+    this.relayFallbackFrom = fallback?.toLowerCase();
   }
 
   getSuppressionList(): Promise<MoxSuppressionEntry[]> {
@@ -871,18 +893,33 @@ export class SovereignMailEngine implements MoxClientPort {
         }
         continue;
       }
+      let item: QueuedDelivery = { messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 };
+      // The relay already refused this sender once; skip the doomed first attempt.
+      if (this.canUseRelayFallback(envelopeFrom) && this.relayRefusedSenders.has(envelopeFrom.toLowerCase())) {
+        item = this.toRelayFallback(item, request);
+      }
       try {
-        const result = await this.deliverDomain({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+        let result: RawSmtpDeliveryResult;
+        try {
+          result = await this.deliverDomain(item);
+        } catch (error) {
+          if (!this.canUseRelayFallback(item.envelopeFrom) || !isSenderNotAuthorized(error)) throw error;
+          this.relayRefusedSenders.add(item.envelopeFrom.toLowerCase());
+          item = this.toRelayFallback(item, request);
+          result = await this.deliverDomain(item);
+        }
         acceptedTotal += result.accepted.length;
         if (result.rejected.length > 0) {
-          this.scheduleRetry({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+          this.scheduleRetry(item);
         }
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
         // A null MX is a permanent "this domain accepts no mail"; retrying cannot succeed.
-        const permanent = error instanceof MoxAdapterError && error.code === 'SMTP_NULL_MX';
+        // A sender the relay refuses even after the fallback will not succeed on retry either.
+        const permanent =
+          error instanceof MoxAdapterError && (error.code === 'SMTP_NULL_MX' || isSenderNotAuthorized(error));
         if (!permanent) {
-          this.scheduleRetry({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+          this.scheduleRetry(item);
         }
       }
     }
@@ -912,6 +949,26 @@ export class SovereignMailEngine implements MoxClientPort {
   }
 
   // -- internals ----------------------------------------------------------
+
+  private canUseRelayFallback(envelopeFrom: string): boolean {
+    return Boolean(this.relay && this.relayFallbackFrom && envelopeFrom.toLowerCase() !== this.relayFallbackFrom);
+  }
+
+  /** Rebuilds a delivery so it is sent from the relay-approved fallback address, with Reply-To kept on the user. */
+  private toRelayFallback(item: QueuedDelivery, request: SovereignSendRequest): QueuedDelivery {
+    const fallback = this.relayFallbackFrom as string;
+    const original = parseEmailAddress(request.from);
+    const originalAddress = original?.address ?? request.from;
+    const baseName = (original?.name || originalAddress.split('@')[0] || 'QuantMail').replace(/["<>\r\n]/g, '').trim();
+    const headers = { ...(request.headers ?? {}) };
+    const hasReplyTo = Object.keys(headers).some((key) => key.toLowerCase() === 'reply-to');
+    if (!hasReplyTo) headers['Reply-To'] = request.replyTo ?? originalAddress;
+    const rawMessage = this.buildRawMessage(
+      { ...request, from: `"${baseName} via QuantMail" <${fallback}>`, headers },
+      item.messageId,
+    );
+    return { ...item, envelopeFrom: fallback, rawMessage };
+  }
 
   private buildRawMessage(request: SovereignSendRequest, messageId: string): string {
     const attachments = (request.attachedFiles ?? request.AttachedFiles ?? []).map((file) => ({

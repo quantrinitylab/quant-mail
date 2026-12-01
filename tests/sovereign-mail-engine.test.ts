@@ -1,5 +1,6 @@
 import { describe, expect, it, afterEach } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import {
   SmtpInboundServer,
   SovereignMailEngine,
@@ -332,6 +333,136 @@ describe('sovereign MX resolution and error reporting', () => {
         timeoutMs: 2_000,
       }),
     ).rejects.toThrow(/127\.0\.0\.1:1 failed: .*ECONNREFUSED/);
+  });
+});
+
+describe('sovereign relay sender fallback', () => {
+  /** Minimal relay that only accepts approved senders, like OCI Email Delivery. */
+  async function startStrictRelay(approved: string[]) {
+    const messages: Array<{ envelopeFrom: string; data: string }> = [];
+    let mailFromAttempts = 0;
+    const server = createNetServer((socket) => {
+      let buffer = '';
+      let inData = false;
+      let envelopeFrom = '';
+      socket.write('220 relay.test ESMTP\r\n');
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        for (;;) {
+          if (inData) {
+            const end = buffer.indexOf('\r\n.\r\n');
+            if (end === -1) return;
+            const data = buffer.slice(0, end);
+            buffer = buffer.slice(end + 5);
+            inData = false;
+            const fromHeader = /^From: .*<([^>]+)>/im.exec(data)?.[1] ?? /^From: (\S+)/im.exec(data)?.[1] ?? '';
+            if (approved.includes(fromHeader.toLowerCase())) {
+              messages.push({ envelopeFrom, data });
+              socket.write('250 queued\r\n');
+            } else {
+              socket.write(`535 Authorization failed: Body From address <${fromHeader}> not authorized\r\n`);
+            }
+            continue;
+          }
+          const lineEnd = buffer.indexOf('\r\n');
+          if (lineEnd === -1) return;
+          const line = buffer.slice(0, lineEnd);
+          buffer = buffer.slice(lineEnd + 2);
+          const upper = line.toUpperCase();
+          if (upper.startsWith('EHLO') || upper.startsWith('HELO')) socket.write('250 relay.test\r\n');
+          else if (upper.startsWith('MAIL FROM:')) {
+            mailFromAttempts += 1;
+            envelopeFrom = (/<([^>]*)>/.exec(line)?.[1] ?? '').toLowerCase();
+            socket.write(
+              approved.includes(envelopeFrom)
+                ? '250 ok\r\n'
+                : `535 Authorization failed: Envelope From address <${envelopeFrom}> not authorized\r\n`,
+            );
+          } else if (upper.startsWith('RCPT TO:')) socket.write('250 ok\r\n');
+          else if (upper === 'DATA') {
+            inData = true;
+            socket.write('354 go ahead\r\n');
+          } else if (upper === 'QUIT') {
+            socket.end('221 bye\r\n');
+            return;
+          } else socket.write('250 ok\r\n');
+        }
+      });
+      socket.on('error', () => undefined);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      port,
+      messages,
+      attempts: () => mailFromAttempts,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  function relayEngine(port: number, fallback?: string) {
+    return new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+      ...(fallback ? { relayFallbackFrom: fallback } : {}),
+    });
+  }
+
+  it('resends from the approved fallback with Reply-To when the relay refuses the user address', async () => {
+    const relay = await startStrictRelay(['no-reply@quantmail.in']);
+    const engine = relayEngine(relay.port, 'QuantMail <no-reply@quantmail.in>');
+    try {
+      const result = await engine.sendMessage({
+        from: 'Alice <alice@quantmail.in>',
+        to: ['someone@elsewhere.net'],
+        subject: 'fallback',
+        text: 'hi',
+      });
+      expect(result.status).toBe('ACCEPTED');
+      expect(relay.messages).toHaveLength(1);
+      expect(relay.messages[0]!.envelopeFrom).toBe('no-reply@quantmail.in');
+      expect(relay.messages[0]!.data).toMatch(/^From: "Alice via QuantMail" <no-reply@quantmail\.in>/m);
+      expect(relay.messages[0]!.data).toMatch(/^Reply-To: alice@quantmail\.in/m);
+
+      // The refusal is remembered, so the next send goes straight to the fallback.
+      const before = relay.attempts();
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['x@elsewhere.net'], subject: 'again', text: 'hi' });
+      expect(relay.attempts() - before).toBe(1);
+      expect(engine.pendingCount).toBe(0);
+    } finally {
+      engine.close();
+      await relay.close();
+    }
+  });
+
+  it('keeps the user address when the relay approves it', async () => {
+    const relay = await startStrictRelay(['alice@quantmail.in', 'no-reply@quantmail.in']);
+    const engine = relayEngine(relay.port, 'no-reply@quantmail.in');
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['someone@elsewhere.net'], subject: 'own', text: 'hi' });
+      expect(relay.messages[0]!.envelopeFrom).toBe('alice@quantmail.in');
+      expect(relay.messages[0]!.data).not.toMatch(/via QuantMail/);
+    } finally {
+      engine.close();
+      await relay.close();
+    }
+  });
+
+  it('fails without retrying when no fallback is configured', async () => {
+    const relay = await startStrictRelay(['no-reply@quantmail.in']);
+    const engine = relayEngine(relay.port);
+    try {
+      await expect(
+        engine.sendMessage({ from: 'alice@quantmail.in', to: ['someone@elsewhere.net'], subject: 'x', text: 'y' }),
+      ).rejects.toMatchObject({ code: 'SMTP_DELIVERY_FAILED', statusCode: 502 });
+      expect(engine.pendingCount).toBe(0);
+    } finally {
+      engine.close();
+      await relay.close();
+    }
   });
 });
 

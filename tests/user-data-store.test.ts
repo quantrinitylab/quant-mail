@@ -160,6 +160,28 @@ describe('UserDataStore', () => {
       expect(store.putPrefs('u1', { undoSendSeconds: 30 }).undoSendSeconds).toBe(30);
       expect(store.putPrefs('u1', { notifications: { push: false } }).notifications).toEqual({ push: false });
     });
+
+    it('accepts list-shaped hover, swipe and shortcut prefs', () => {
+      const saved = store.putPrefs('u1', {
+        hoverActions: ['archive', 'trash', 'read'],
+        swipeActions: { left: ['archive', 'trash'], right: 'snooze' },
+        shortcuts: { archive: 'e', reply: 'r' },
+      });
+      expect(saved.hoverActions).toEqual(['archive', 'trash', 'read']);
+      expect(saved.swipeActions).toEqual({ left: ['archive', 'trash'], right: 'snooze' });
+      expect(saved.shortcuts).toEqual({ archive: 'e', reply: 'r' });
+      expect(store.putPrefs('u1', { hoverActions: false }).hoverActions).toBe(false);
+    });
+
+    it.each([
+      [{ hoverActions: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] }],
+      [{ hoverActions: ['ok', 'not ok'] }],
+      [{ hoverActions: [1] }],
+      [{ swipeActions: { left: ['a', 'b', 'c'], right: 'x' } }],
+      [{ shortcuts: { archive: 1 } }],
+    ])('rejects invalid list prefs %j', (partial) => {
+      expectUserDataError(() => store.putPrefs('u1', partial as never), 'INVALID_PREFS', 400);
+    });
   });
 
   describe('blocked senders', () => {

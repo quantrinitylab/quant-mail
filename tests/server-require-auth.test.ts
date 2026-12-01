@@ -28,7 +28,7 @@ const post = (url: string, path: string, body: unknown, token?: string) =>
     body: JSON.stringify(body),
   });
 
-async function signup(url: string, handle: string): Promise<{ token: string; userId: string }> {
+async function signup(url: string, handle: string): Promise<{ token: string; userId: string; accountId?: string }> {
   const email = `${handle}@example.com`;
   const start = (await (await post(url, '/v1/auth/signup/start', { email })).json()) as { code: string };
   const verify = (await (await post(url, '/v1/auth/signup/verify', { email, code: start.code })).json()) as {
@@ -41,8 +41,8 @@ async function signup(url: string, handle: string): Promise<{ token: string; use
     password: 'Correct-Horse-Battery-Staple-2026',
   });
   expect(res.status).toBe(200);
-  const json = (await res.json()) as { token: string; user: { id: string } };
-  return { token: json.token, userId: json.user.id };
+  const json = (await res.json()) as { token: string; user: { id: string }; account?: { accountId: string } };
+  return { token: json.token, userId: json.user.id, accountId: json.account?.accountId };
 }
 
 describe('requireAuth without QUANTMAIL_AUTH_SECRET', () => {
@@ -104,5 +104,61 @@ describe('requireAuth without QUANTMAIL_AUTH_SECRET', () => {
       })
     ).json()) as { total: number };
     expect(aliceView.total).toBe(1);
+  });
+});
+
+describe('account test / resume routes', () => {
+  it('requires auth', async () => {
+    const url = await startServer();
+    expect((await post(url, '/v1/accounts/test', { credentials: {} })).status).toBe(401);
+    expect((await post(url, '/v1/accounts/acc_x/test', {})).status).toBe(401);
+    expect((await post(url, '/v1/accounts/acc_x/resume', {})).status).toBe(401);
+  });
+
+  it('reports missing credentials without probing or saving anything', async () => {
+    const url = await startServer();
+    const alice = await signup(url, 'aliceprobe');
+    const res = await post(url, '/v1/accounts/test', {}, alice.token);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      imap: { ok: boolean; error?: string };
+      smtp: { ok: boolean; error?: string };
+    };
+    expect(json.ok).toBe(false);
+    expect(json.imap).toEqual({ ok: false, error: 'MISSING_CREDENTIALS' });
+    expect(json.smtp).toEqual({ ok: false, error: 'MISSING_CREDENTIALS' });
+
+    const before = (await (
+      await fetch(`${url}/v1/accounts`, { headers: { authorization: `Bearer ${alice.token}` } })
+    ).json()) as { accounts?: unknown[] } | unknown[];
+    const list = Array.isArray(before) ? before : (before.accounts ?? []);
+    expect(list.every((a) => (a as { provider?: string }).provider !== 'CUSTOM_IMAP')).toBe(true);
+  });
+
+  it('returns 404 for unknown accounts on test and resume', async () => {
+    const url = await startServer();
+    const alice = await signup(url, 'alicemissing');
+    for (const path of ['/v1/accounts/acc_does_not_exist/test', '/v1/accounts/acc_does_not_exist/resume']) {
+      const res = await post(url, path, {}, alice.token);
+      expect(res.status, path).toBe(404);
+      const json = (await res.json()) as { error?: { code?: string } };
+      expect(json.error?.code).toBe('ACCOUNT_NOT_FOUND');
+    }
+  });
+
+  it("cannot test or resume another user's account", async () => {
+    const url = await startServer();
+    const alice = await signup(url, 'aliceowner');
+    const bob = await signup(url, 'bobintruder');
+
+    expect(alice.accountId, 'signup provisions a mailbox').toBeTruthy();
+    const aliceAccount = alice.accountId!;
+
+    for (const path of [`/v1/accounts/${aliceAccount}/test`, `/v1/accounts/${aliceAccount}/resume`]) {
+      // Bob even claims to be Alice; ownerId is pinned to Bob's session.
+      const res = await post(url, `${path}?ownerId=${encodeURIComponent(alice.userId)}`, { ownerId: alice.userId }, bob.token);
+      expect([403, 404], path).toContain(res.status);
+    }
   });
 });

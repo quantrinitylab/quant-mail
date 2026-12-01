@@ -102,6 +102,8 @@ export interface SqliteThreadRecord {
   lastMessageAt: string;
   createdAt: string;
   updatedAt: string;
+  /** User labels. When omitted on upsert, stored labels are left unchanged. */
+  labels?: string[];
 }
 
 export interface SqliteThreadQueryFilters {
@@ -113,8 +115,35 @@ export interface SqliteThreadQueryFilters {
   q?: string;
   unreadOnly?: boolean;
   flaggedOnly?: boolean;
+  /** Case-insensitive exact label match. */
+  label?: string;
+  /** true = unread only, false = read only. */
+  unread?: boolean;
+  /** true = flagged only, false = unflagged only. */
+  flagged?: boolean;
+  /** true = threads with at least one attachment, false = without. */
+  hasAttachments?: boolean;
+  /** Substring match on any message sender address/name in the thread. */
+  from?: string;
+  /** ISO timestamp; last_message_at >= since. */
+  since?: string;
+  /** ISO timestamp; last_message_at < before. */
+  before?: string;
   limit?: number;
   offset?: number;
+}
+
+export type SqliteThreadReportReason = 'SPAM' | 'PHISHING' | 'ABUSE' | 'OTHER';
+
+export interface SqliteThreadReportRecord {
+  reportId: string;
+  ownerId: string;
+  threadId: string;
+  reason: SqliteThreadReportReason;
+  note?: string | null;
+  senderEmail?: string | null;
+  previousFolder?: string | null;
+  createdAt: string;
 }
 
 export interface SqliteThreadPatch {
@@ -380,6 +409,18 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE INDEX IF NOT EXISTS idx_threads_owner_folder ON threads(owner_id, folder, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_threads_owner_category ON threads(owner_id, category, last_message_at DESC);
 
+CREATE TABLE IF NOT EXISTS thread_reports (
+  report_id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  note TEXT,
+  sender_email TEXT,
+  previous_folder TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_reports_owner ON thread_reports(owner_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -642,6 +683,27 @@ function likePattern(query: string): string {
   return `%${query.replace(/[\\%_]/g, '\\$&')}%`;
 }
 
+/** Trims, drops empties/over-long values, dedupes case-insensitively (first spelling wins). */
+function normalizeLabels(labels: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of stringArray(labels)) {
+    const label = raw.trim().slice(0, 64);
+    if (!label) continue;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+  }
+  return out;
+}
+
+function applyLabelChange(current: string[], change: { add?: string[]; remove?: string[] }): string[] {
+  const removeKeys = new Set(normalizeLabels(change.remove ?? []).map((l) => l.toLowerCase()));
+  const kept = normalizeLabels(current).filter((l) => !removeKeys.has(l.toLowerCase()));
+  return normalizeLabels([...kept, ...normalizeLabels(change.add ?? []).filter((l) => !removeKeys.has(l.toLowerCase()))]);
+}
+
 function toFtsQuery(query: string): string {
   const tokens = query
     .split(/[^\p{L}\p{N}@._-]+/u)
@@ -671,7 +733,19 @@ export class SqliteMailStore {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec(SCHEMA_SQL);
+    this.applyColumnMigrations();
     this.fts5Available = this.initializeFts5(config.enableFts5 !== false);
+  }
+
+  /** Guarded additive migrations: only ADD COLUMN when PRAGMA table_info lacks it. */
+  private applyColumnMigrations(): void {
+    this.addColumnIfMissing('threads', 'labels_json', "TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  private addColumnIfMissing(table: string, column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[];
+    if (columns.some((col) => toText(col.name) === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 
   private initializeFts5(enabled: boolean): boolean {
@@ -778,12 +852,13 @@ export class SqliteMailStore {
   upsertThread(thread: SqliteThreadRecord): void {
     const createdAt = thread.createdAt || nowIso();
     const updatedAt = thread.updatedAt || createdAt;
+    const labelsParam: string | null = thread.labels === undefined ? null : jsonText(normalizeLabels(thread.labels), '[]');
     this.db
       .prepare(
         `INSERT INTO threads (thread_id, owner_id, account_ids_json, subject, snippet, participants_json,
            primary_sender, folder, previous_folder, category, focus, unread, flagged, snoozed_until,
-           highest_phishing_risk, phishing_verdict, message_count, last_message_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           highest_phishing_risk, phishing_verdict, message_count, last_message_at, created_at, updated_at, labels_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '[]'))
          ON CONFLICT(thread_id) DO UPDATE SET
            owner_id = excluded.owner_id,
            account_ids_json = excluded.account_ids_json,
@@ -802,7 +877,8 @@ export class SqliteMailStore {
            phishing_verdict = excluded.phishing_verdict,
            message_count = excluded.message_count,
            last_message_at = excluded.last_message_at,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           labels_json = CASE WHEN ? IS NULL THEN threads.labels_json ELSE excluded.labels_json END`,
       )
       .run(
         thread.threadId,
@@ -825,6 +901,8 @@ export class SqliteMailStore {
         thread.lastMessageAt,
         createdAt,
         updatedAt,
+        labelsParam,
+        labelsParam,
       );
   }
 
@@ -834,6 +912,86 @@ export class SqliteMailStore {
   }
 
   listThreads(filters: SqliteThreadQueryFilters = {}): SqliteThreadRecord[] {
+    const { where, params } = this.buildThreadWhere(filters);
+    const limit = clamp(filters.limit, 1, 1_000, 50);
+    const offset = clamp(filters.offset, 0, 1_000_000, 0);
+    const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_message_at DESC LIMIT ? OFFSET ?`;
+    const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
+    return rows.map(rowToThread);
+  }
+
+  /** Counts threads matching the same filters as listThreads (limit/offset ignored). */
+  countThreads(filters: SqliteThreadQueryFilters = {}): number {
+    const { where, params } = this.buildThreadWhere(filters);
+    const sql = `SELECT COUNT(*) AS count FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}`;
+    const row = this.db.prepare(sql).get(...params) as Row | undefined;
+    return toNumber(row?.count);
+  }
+
+  /** Adds/removes labels on an owner's thread. Returns null when the thread does not exist. */
+  setThreadLabels(
+    threadId: string,
+    ownerId: string,
+    change: { add?: string[]; remove?: string[] },
+  ): SqliteThreadRecord | null {
+    const existing = this.getThread(threadId);
+    if (!existing) return null;
+    if (existing.ownerId !== ownerId) {
+      throw new SqliteStoreError('OWNER_MISMATCH', `Thread '${threadId}' does not belong to owner '${ownerId}'`);
+    }
+    const labels = applyLabelChange(existing.labels ?? [], change);
+    this.db
+      .prepare('UPDATE threads SET labels_json = ?, updated_at = ? WHERE thread_id = ?')
+      .run(jsonText(labels, '[]'), nowIso(), threadId);
+    return this.getThread(threadId);
+  }
+
+  /** Distinct labels used across an owner's threads, sorted. */
+  listLabels(ownerId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT json_each.value AS label FROM threads, json_each(threads.labels_json)
+         WHERE threads.owner_id = ? ORDER BY label`,
+      )
+      .all(ownerId) as Row[];
+    return rows.map((row) => toText(row.label)).filter(Boolean);
+  }
+
+  insertThreadReport(report: SqliteThreadReportRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO thread_reports (report_id, owner_id, thread_id, reason, note, sender_email, previous_folder, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        report.reportId,
+        report.ownerId,
+        report.threadId,
+        report.reason,
+        report.note ?? null,
+        report.senderEmail ?? null,
+        report.previousFolder ?? null,
+        report.createdAt || nowIso(),
+      );
+  }
+
+  listThreadReports(ownerId: string, limit = 100): SqliteThreadReportRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM thread_reports WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(ownerId, clamp(limit, 1, 1_000, 100)) as Row[];
+    return rows.map((row) => ({
+      reportId: toText(row.report_id),
+      ownerId: toText(row.owner_id),
+      threadId: toText(row.thread_id),
+      reason: toText(row.reason) as SqliteThreadReportReason,
+      note: toOptionalText(row.note),
+      senderEmail: toOptionalText(row.sender_email),
+      previousFolder: toOptionalText(row.previous_folder),
+      createdAt: toText(row.created_at),
+    }));
+  }
+
+  private buildThreadWhere(filters: SqliteThreadQueryFilters): { where: string[]; params: SqlParam[] } {
     const where: string[] = [];
     const params: SqlParam[] = [];
     if (filters.ownerId) {
@@ -862,16 +1020,44 @@ export class SqliteMailStore {
     if (filters.flaggedOnly) {
       where.push('flagged = 1');
     }
+    if (typeof filters.unread === 'boolean') {
+      where.push(`unread = ${filters.unread ? 1 : 0}`);
+    }
+    if (typeof filters.flagged === 'boolean') {
+      where.push(`flagged = ${filters.flagged ? 1 : 0}`);
+    }
+    if (filters.label && filters.label.trim()) {
+      where.push('EXISTS (SELECT 1 FROM json_each(labels_json) WHERE lower(json_each.value) = lower(?))');
+      params.push(filters.label.trim());
+    }
+    if (typeof filters.hasAttachments === 'boolean') {
+      where.push(
+        `${filters.hasAttachments ? '' : 'NOT '}EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
+           AND json_array_length(m.attachments_json) > 0)`,
+      );
+    }
+    if (filters.from && filters.from.trim()) {
+      const like = likePattern(filters.from.trim().toLowerCase());
+      where.push(
+        `(lower(primary_sender) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
+           AND (lower(m.from_address) LIKE ? ESCAPE '\\' OR lower(COALESCE(m.from_name, '')) LIKE ? ESCAPE '\\')))`,
+      );
+      params.push(like, like, like);
+    }
+    if (filters.since) {
+      where.push('last_message_at >= ?');
+      params.push(filters.since);
+    }
+    if (filters.before) {
+      where.push('last_message_at < ?');
+      params.push(filters.before);
+    }
     if (filters.q && filters.q.trim()) {
       const like = likePattern(filters.q.trim());
       where.push(`(subject LIKE ? ESCAPE '\\' OR snippet LIKE ? ESCAPE '\\' OR primary_sender LIKE ? ESCAPE '\\')`);
       params.push(like, like, like);
     }
-    const limit = clamp(filters.limit, 1, 1_000, 50);
-    const offset = clamp(filters.offset, 0, 1_000_000, 0);
-    const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_message_at DESC LIMIT ? OFFSET ?`;
-    const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
-    return rows.map(rowToThread);
+    return { where, params };
   }
 
   updateThread(threadId: string, ownerId: string, patch: SqliteThreadPatch): SqliteThreadRecord | null {
@@ -2094,6 +2280,7 @@ function rowToThread(row: Row): SqliteThreadRecord {
     lastMessageAt: toText(row.last_message_at),
     createdAt: toText(row.created_at),
     updatedAt: toText(row.updated_at),
+    labels: normalizeLabels(parseJson<unknown>(row.labels_json, [])),
   };
 }
 

@@ -7,10 +7,10 @@ export interface StagedAttachment {
 }
 
 /**
- * The server rejects request bodies over 2 MiB. Base64 inflates by 4/3 and the rest of the
- * message needs headroom, so total raw attachment bytes are capped well below that.
+ * Total raw attachment bytes per message. Matches the backend's MAX_TOTAL_ATTACHMENT_BYTES
+ * (20 MiB); send/draft routes accept 30 MiB bodies to cover base64 inflation.
  */
-export const MAX_ATTACHMENT_BYTES = 1_200_000;
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export async function readUriAsBase64(uri: string): Promise<string> {
   const response = await fetch(uri);

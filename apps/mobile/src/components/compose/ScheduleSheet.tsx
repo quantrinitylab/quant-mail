@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { ArrowLeft, Calendar } from 'lucide-react-native';
-import { colors } from '../../theme/colors';
+import { makeStyles, useTheme, type ThemeColors } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { formatScheduledAt } from '../../lib/mail-utils';
 import { ComposeSheet } from './ComposeSheet';
@@ -61,6 +61,7 @@ interface WheelColumnProps {
 }
 
 function WheelColumn({ items, index, onChange, flex, label }: WheelColumnProps): React.ReactNode {
+  const styles = useStyles();
   const ref = useRef<any>(null);
   const mounted = useRef(false);
 
@@ -118,6 +119,8 @@ type Page = 'presets' | 'custom';
 type Picker = 'date' | 'time';
 
 export function ScheduleSheet({ visible, onClose, onSchedule }: ScheduleSheetProps): React.ReactNode {
+  const styles = useStyles();
+  const { colors } = useTheme();
   const [page, setPage] = useState<Page>('presets');
   const [picker, setPicker] = useState<Picker>('time');
   const [now, setNow] = useState<Date>(new Date());
@@ -267,7 +270,7 @@ export function ScheduleSheet({ visible, onClose, onSchedule }: ScheduleSheetPro
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   title: {
     color: colors.muted,
     fontSize: typography.fontSizes.sm,
@@ -391,4 +394,4 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.sm,
     marginTop: spacing.sm,
   },
-});
+}));

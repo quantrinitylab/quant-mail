@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Paperclip } from 'lucide-react-native';
-import { colors } from '../../theme/colors';
+import { makeStyles, useTheme, type ThemeColors } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { ActiveFormats, InlineKind, ListKind } from './markdown';
 
@@ -20,6 +20,7 @@ export interface FormattingToolbarProps {
 }
 
 function ListGlyph({ numbered, color }: { numbered: boolean; color: string }): React.ReactNode {
+  const styles = useStyles();
   return (
     <View style={styles.glyph}>
       {[1, 2, 3].map((n) => (
@@ -45,6 +46,7 @@ interface ToolButtonProps {
 }
 
 function ToolButton({ label, active, onPress, children, outlined }: ToolButtonProps): React.ReactNode {
+  const styles = useStyles();
   return (
     <TouchableOpacity
       style={[styles.tool, active && styles.toolActive, outlined && styles.toolOutlined]}
@@ -71,6 +73,8 @@ export function FormattingToolbar({
   onAttach,
   onDone,
 }: FormattingToolbarProps): React.ReactNode {
+  const styles = useStyles();
+  const { colors } = useTheme();
   const [url, setUrl] = useState('');
   const [urlError, setUrlError] = useState(false);
 
@@ -174,7 +178,7 @@ export function FormattingToolbar({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -290,4 +294,4 @@ const styles = StyleSheet.create({
   linkInputError: {
     borderColor: colors.danger,
   },
-});
+}));

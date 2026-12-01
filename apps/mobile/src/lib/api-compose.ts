@@ -1,0 +1,263 @@
+/**
+ * Compose-specific API wrappers for the mobile app.
+ *
+ * Contract (brief): POST /v1/mail/send, /v1/mail/drafts[/:id], DELETE /v1/mail/scheduled/:jobId,
+ * GET /v1/accounts, GET /v1/contacts?q=, GET /v1/templates. Parsers are tolerant of wrapped
+ * (`{draft}`, `{contacts}`) and bare responses so the screen keeps working while routes land.
+ */
+import { apiClient, isApiError } from './api-client';
+import { readCachedPrefs } from './api-settings';
+import type { Account, Draft, EmailTemplateSnippet, TemplateCategory } from '../types';
+
+export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+export const UNDO_SEND_MAX_SECONDS = 30;
+export const UNDO_SEND_DEFAULT_SECONDS = 5;
+
+export interface ComposeAttachmentInput {
+  filename: string;
+  contentType: string;
+  contentBase64: string;
+}
+
+export interface SendMailRequest {
+  accountId?: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
+  attachments?: ComposeAttachmentInput[];
+  scheduledAt?: string;
+  undoSendSeconds?: number;
+}
+
+/** Normalized send result. `jobId` is set when the send can still be cancelled. */
+export interface SendMailResult {
+  status: 'pending' | 'scheduled' | 'sent';
+  jobId?: string;
+  sendAt?: string;
+}
+
+export interface DraftInput {
+  accountId?: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
+  attachments?: ComposeAttachmentInput[];
+}
+
+export interface ContactSuggestion {
+  email: string;
+  name?: string;
+}
+
+type Json = Record<string, unknown>;
+
+function asObject(value: unknown): Json {
+  return value && typeof value === 'object' ? (value as Json) : {};
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function strList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+}
+
+function listFrom(res: unknown, key: string): unknown[] {
+  if (Array.isArray(res)) return res;
+  const wrapped = asObject(res)[key];
+  return Array.isArray(wrapped) ? wrapped : [];
+}
+
+// ---------------------------------------------------------------- errors
+
+export function isNotFoundError(err: unknown): boolean {
+  return isApiError(err) && err.status === 404;
+}
+
+/** User-facing message, mirroring apps/web/src/lib/api-compose.ts `composeErrorMessage`. */
+export function describeComposeError(err: unknown, fallback: string): string {
+  if (isApiError(err)) {
+    if (err.status === 0) return 'You appear to be offline. Check your connection and try again.';
+    if (err.status === 413 || err.code === 'ATTACHMENTS_TOO_LARGE' || err.code === 'PAYLOAD_TOO_LARGE') {
+      return 'Attachments are too large. Keep the total under 20 MB.';
+    }
+    if (err.status === 403 && err.code === 'APPROVAL_REQUIRED') {
+      return 'This send needs approval before it can go out.';
+    }
+    if (err.status === 404) return `${fallback} The server does not support this yet.`;
+    if (err.message && err.message !== '[object Object]') return err.message;
+    return fallback;
+  }
+  if (err instanceof Error && err.message && err.message !== '[object Object]') {
+    if (/network request failed/i.test(err.message)) {
+      return 'You appear to be offline. Check your connection and try again.';
+    }
+    return err.message;
+  }
+  return fallback;
+}
+
+// ---------------------------------------------------------------- send
+
+export function normalizeSendResult(res: unknown): SendMailResult {
+  const obj = asObject(res);
+  const job = asObject(obj.job);
+  const jobId = str(obj.jobId) ?? str(job.jobId) ?? str(job.id);
+  const sendAt = str(obj.sendAt) ?? str(obj.scheduledAt) ?? str(job.sendAt) ?? str(job.scheduledAt);
+  const raw = (str(obj.status) ?? '').toLowerCase();
+  let status: SendMailResult['status'];
+  if (raw === 'pending') status = 'pending';
+  else if (raw === 'scheduled') status = 'scheduled';
+  else if (raw === 'sent') status = 'sent';
+  else status = jobId ? 'pending' : 'sent';
+  return { status, jobId, sendAt };
+}
+
+export async function sendMail(input: SendMailRequest): Promise<SendMailResult> {
+  const res = await apiClient.call<unknown>('/v1/mail/send', { method: 'POST', body: input });
+  return normalizeSendResult(res);
+}
+
+/** Cancels a pending (undo window) or scheduled send. */
+export async function cancelScheduledSend(jobId: string): Promise<void> {
+  await apiClient.call<unknown>(`/v1/mail/scheduled/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+}
+
+/** Undo-send window in seconds from cached prefs, clamped to 0..30. */
+export async function readUndoSendSeconds(): Promise<number> {
+  try {
+    const prefs = (await readCachedPrefs()) as { undoSendSeconds?: unknown };
+    const value = prefs?.undoSendSeconds;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return Math.max(0, Math.min(UNDO_SEND_MAX_SECONDS, Math.round(value)));
+    }
+  } catch {
+    // fall through to default
+  }
+  return UNDO_SEND_DEFAULT_SECONDS;
+}
+
+// ---------------------------------------------------------------- drafts
+
+export function normalizeDraft(res: unknown): Draft | null {
+  const outer = asObject(res);
+  const obj = outer.draft && typeof outer.draft === 'object' ? asObject(outer.draft) : outer;
+  const draftId = str(obj.draftId) ?? str(obj.id);
+  if (!draftId) return null;
+  const now = new Date().toISOString();
+  return {
+    draftId,
+    ownerId: str(obj.ownerId) ?? '',
+    accountId: str(obj.accountId) ?? '',
+    from: str(obj.from) ?? '',
+    to: strList(obj.to),
+    cc: strList(obj.cc),
+    bcc: strList(obj.bcc),
+    subject: typeof obj.subject === 'string' ? obj.subject : '',
+    body: typeof obj.body === 'string' ? obj.body : '',
+    htmlBody: str(obj.htmlBody),
+    inReplyTo: str(obj.inReplyTo),
+    references: strList(obj.references),
+    threadId: str(obj.threadId),
+    createdAt: str(obj.createdAt) ?? now,
+    updatedAt: str(obj.updatedAt) ?? now,
+  } as Draft;
+}
+
+function requireDraft(res: unknown): Draft {
+  const draft = normalizeDraft(res);
+  if (!draft) throw new Error('The server returned an invalid draft.');
+  return draft;
+}
+
+export async function createDraft(input: DraftInput): Promise<Draft> {
+  return requireDraft(await apiClient.call<unknown>('/v1/mail/drafts', { method: 'POST', body: input }));
+}
+
+export async function updateDraft(draftId: string, input: DraftInput): Promise<Draft> {
+  const res = await apiClient.call<unknown>(`/v1/mail/drafts/${encodeURIComponent(draftId)}`, {
+    method: 'PATCH',
+    body: input,
+  });
+  return normalizeDraft(res) ?? requireDraft({ ...input, draftId });
+}
+
+export async function getDraft(draftId: string): Promise<Draft> {
+  return requireDraft(
+    await apiClient.call<unknown>(`/v1/mail/drafts/${encodeURIComponent(draftId)}`, { method: 'GET' }),
+  );
+}
+
+export async function deleteDraft(draftId: string): Promise<void> {
+  await apiClient.call<unknown>(`/v1/mail/drafts/${encodeURIComponent(draftId)}`, { method: 'DELETE' });
+}
+
+// ---------------------------------------------------------------- accounts, contacts, templates
+
+export async function listAccounts(): Promise<Account[]> {
+  const res = await apiClient.call<unknown>('/v1/accounts', { method: 'GET' });
+  return listFrom(res, 'accounts')
+    .map(asObject)
+    .filter((a) => str(a.accountId) && str(a.email)) as unknown as Account[];
+}
+
+export async function searchContacts(q: string, limit = 8): Promise<ContactSuggestion[]> {
+  const query = q.trim();
+  if (query.length === 0) return [];
+  const res = await apiClient.call<unknown>('/v1/contacts', {
+    method: 'GET',
+    params: { q: query, limit: String(limit) },
+  });
+  const seen = new Set<string>();
+  const out: ContactSuggestion[] = [];
+  for (const item of listFrom(res, 'contacts')) {
+    const obj = asObject(item);
+    const email = str(obj.email) ?? str(obj.address);
+    if (!email) continue;
+    const key = email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ email, name: str(obj.name) ?? str(obj.displayName) });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+const TEMPLATE_CATEGORIES: TemplateCategory[] = ['QUICK_REPLY', 'SNIPPET', 'OUTREACH'];
+
+export async function listTemplates(): Promise<EmailTemplateSnippet[]> {
+  const res = await apiClient.call<unknown>('/v1/templates', { method: 'GET' });
+  const out: EmailTemplateSnippet[] = [];
+  for (const item of listFrom(res, 'templates')) {
+    const obj = asObject(item);
+    const templateId = str(obj.templateId) ?? str(obj.id);
+    const body = typeof obj.body === 'string' ? obj.body : undefined;
+    if (!templateId || body === undefined) continue;
+    const category = TEMPLATE_CATEGORIES.includes(obj.category as TemplateCategory)
+      ? (obj.category as TemplateCategory)
+      : 'SNIPPET';
+    out.push({
+      templateId,
+      title: str(obj.title) ?? str(obj.name) ?? 'Untitled template',
+      category,
+      subject: str(obj.subject),
+      body,
+      shortcut: str(obj.shortcut),
+    });
+  }
+  return out;
+}

@@ -10,10 +10,11 @@ import {
   Star,
   Trash2,
 } from 'lucide-react-native';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { colors } from '../theme/colors';
+import { Text, TouchableOpacity, View } from 'react-native';
+import { makeStyles, ThemeColors, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Draft, Message, Thread } from '../types';
+import type { LabeledThread, MailLabel } from '../lib/api-mail';
 import {
   avatarColor,
   formatMailDate,
@@ -38,6 +39,8 @@ export const DEFAULT_SWIPE_PREFS: SwipePrefs = { left: 'archive', right: 'toggle
 
 function normalizeSwipeAction(value: unknown, fallback: ThreadAction | null): ThreadAction | null {
   if (value === null) return null;
+  // Settings stores an ordered list per side (short swipe first); the row acts on the first entry.
+  if (Array.isArray(value)) return value.length === 0 ? null : normalizeSwipeAction(value[0], fallback);
   if (typeof value !== 'string') return fallback;
   const key = value.toLowerCase().replace(/[^a-z]/g, '');
   switch (key) {
@@ -113,7 +116,11 @@ export interface ThreadCardProps {
   onSwipeStart?: () => void;
   /** Show the recipients instead of the sender (Sent view). */
   recipientMode?: boolean;
+  /** Label catalog from GET /v1/labels, used to render the thread's label chips. */
+  labels?: MailLabel[];
 }
+
+const MAX_LABEL_CHIPS = 2;
 
 export interface DraftRowProps {
   draft: Draft;
@@ -129,7 +136,6 @@ interface SwipeActionSpec {
   Icon: any;
 }
 
-const ORANGE = colors.secondaryAccent;
 const SWIPE_THRESHOLD = 96;
 const SWIPE_MAX = 132;
 const AVATAR_SIZE = 36;
@@ -167,7 +173,8 @@ function draftSnippet(body: string): string {
   return (body ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 
-function specFor(action: ThreadAction | null, thread: Thread): SwipeActionSpec | null {
+function specFor(action: ThreadAction | null, thread: Thread, colors: ThemeColors): SwipeActionSpec | null {
+  const ORANGE = colors.secondaryAccent;
   switch (action) {
     case 'archive':
       return { key: 'archive', label: 'Archive', color: colors.success, Icon: Archive };
@@ -224,6 +231,8 @@ function SwipeRow({
   resetKey,
   children,
 }: SwipeRowProps): React.ReactNode {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const translateX = useRef(new rn.Animated.Value(0)).current;
   const latest = useRef({ leftAction, rightAction, onTrigger, onSwipeStart, disabled });
   latest.current = { leftAction, rightAction, onTrigger, onSwipeStart, disabled };
@@ -326,7 +335,19 @@ export function ThreadCard({
   swipeRight = 'toggleRead',
   onSwipeStart,
   recipientMode = false,
+  labels,
 }: ThreadCardProps): React.ReactNode {
+  const { colors } = useTheme();
+  const styles = useStyles();
+  const ORANGE = colors.secondaryAccent;
+  const labeled = thread as LabeledThread;
+  const threadLabels = useMemo(() => {
+    const ids = labeled.labels ?? [];
+    if (ids.length === 0 || !labels || labels.length === 0) return [];
+    return ids
+      .map((id) => labels.find((label) => label.id === id || label.name === id))
+      .filter((label): label is MailLabel => label !== undefined);
+  }, [labeled.labels, labels]);
   const senderName = threadSenderName(thread);
   const senderAddress = threadSenderAddress(thread);
   const displayName = recipientMode
@@ -335,9 +356,9 @@ export function ThreadCard({
   const phishing = phishingKindOf(thread.phishingVerdict);
   const risky = phishing === 'phishing' || phishing === 'suspicious';
   const riskColor = phishing === 'phishing' ? colors.security.phishing : colors.security.suspicious;
-  const hasAttachment = threadMessages(thread).some(
-    (message: Message) => (message.attachments?.length ?? 0) > 0,
-  );
+  const hasAttachment =
+    labeled.hasAttachments === true ||
+    threadMessages(thread).some((message: Message) => (message.attachments?.length ?? 0) > 0);
   const snoozedAt = thread.folder === 'SNOOZED' && thread.snoozedUntil ? thread.snoozedUntil : null;
   const unread = thread.unread;
 
@@ -345,8 +366,8 @@ export function ThreadCard({
 
   return (
     <SwipeRow
-      leftAction={specFor(swipeLeft, thread)}
-      rightAction={specFor(swipeRight, thread)}
+      leftAction={specFor(swipeLeft, thread, colors)}
+      rightAction={specFor(swipeRight, thread, colors)}
       onTrigger={trigger}
       onSwipeStart={onSwipeStart}
       disabled={selectionMode}
@@ -444,7 +465,7 @@ export function ThreadCard({
               {thread.snippet || 'No preview text'}
             </Text>
             {hasAttachment ? (
-              <View style={styles.inlineIcon}>
+              <View style={styles.inlineIcon} accessibilityLabel="Has attachments">
                 <Paperclip size={13} color={colors.muted} />
               </View>
             ) : null}
@@ -463,6 +484,25 @@ export function ThreadCard({
               />
             </TouchableOpacity>
           </View>
+
+          {threadLabels.length > 0 ? (
+            <View style={styles.labelRow}>
+              {threadLabels.slice(0, MAX_LABEL_CHIPS).map((label) => (
+                <View
+                  key={label.id}
+                  style={[styles.labelChip, { borderColor: label.color || colors.border }]}
+                >
+                  <View style={[styles.labelDot, { backgroundColor: label.color || colors.muted }]} />
+                  <Text style={styles.labelText} numberOfLines={1}>
+                    {label.name}
+                  </Text>
+                </View>
+              ))}
+              {threadLabels.length > MAX_LABEL_CHIPS ? (
+                <Text style={styles.labelMore}>+{threadLabels.length - MAX_LABEL_CHIPS}</Text>
+              ) : null}
+            </View>
+          ) : null}
         </View>
         <View style={styles.separator} />
       </TouchableOpacity>
@@ -476,6 +516,8 @@ export function DraftRow({
   onDelete,
   onSwipeStart,
 }: DraftRowProps): React.ReactNode {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const recipients = (draft.to ?? []).map(shortParticipant).filter((entry) => entry.length > 0);
   const recipientText = recipients.length > 0 ? recipients.join(', ') : 'No recipient';
   const snippet = draftSnippet(draft.body);
@@ -543,6 +585,7 @@ const SKELETON_WIDTHS: Array<[number, string, string]> = [
 ];
 
 export function ThreadCardSkeleton({ index = 0 }: { index?: number }): React.ReactNode {
+  const styles = useStyles();
   const pulse = useRef(new rn.Animated.Value(0.45)).current;
 
   useEffect(() => {
@@ -575,7 +618,7 @@ export function ThreadCardSkeleton({ index = 0 }: { index?: number }): React.Rea
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   skeletonBlock: {
     backgroundColor: colors.surfaceElevated,
   },
@@ -739,4 +782,37 @@ const styles = StyleSheet.create({
     height: 1,
     backgroundColor: colors.borderSubtle,
   },
-});
+  labelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+    marginTop: 4,
+  },
+  labelChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    maxWidth: 140,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    backgroundColor: colors.surface,
+  },
+  labelDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radii.full,
+  },
+  labelText: {
+    flexShrink: 1,
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.tiny,
+    fontWeight: typography.fontWeights.medium,
+  },
+  labelMore: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
+  },
+}));

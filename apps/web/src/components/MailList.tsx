@@ -3,42 +3,79 @@
 import {
   Archive,
   Bell,
+  Bookmark,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock3,
   FolderInput,
+  Inbox,
   Mail,
   MailOpen,
   MessagesSquare,
   Minus,
+  Paperclip,
+  Plus,
   Search,
+  SearchX,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
   Star,
   Tag,
   Trash2,
+  User,
   Users,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  patchThread,
   reassignCategory,
-  snoozeThread,
   type InboxFocus,
   type MailCategory,
   type MailThreadSummary,
 } from '@/lib/api';
+import {
+  DEFAULT_HOVER_ACTIONS,
+  apiErrorMessage,
+  createLabel,
+  labelColorVar,
+  labelSoftVar,
+  moveThread,
+  patchThreadState,
+  setThreadLabels,
+  snoozeThreadUntil,
+  type HoverActionKey,
+  type Label,
+  type MailThread,
+  type MoveFolder,
+} from '@/lib/api-mail';
 
 export type FocusFilter = '' | InboxFocus;
 
 type Notify = (message: string, kind?: 'info' | 'ok' | 'error') => void;
 
+/** Search refinements rendered as chips under the search box. */
+export interface ListFilters {
+  unread: boolean;
+  hasAttachment: boolean;
+  from: string;
+  label: string;
+}
+
+export const EMPTY_LIST_FILTERS: ListFilters = { unread: false, hasAttachment: false, from: '', label: '' };
+
+export interface ListPage {
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
 interface MailListProps {
   title: string;
   subtitle: string;
-  threads: MailThreadSummary[];
+  threads: MailThread[];
   loading: boolean;
   error: string | null;
   query: string;
@@ -50,7 +87,18 @@ interface MailListProps {
   onRefresh: () => void;
   keyboardEnabled?: boolean;
   onNotify?: Notify;
+  labels?: Label[];
+  hoverActions?: HoverActionKey[];
+  filters?: ListFilters;
+  onFiltersChange?: (filters: ListFilters) => void;
+  page?: ListPage;
+  onPageChange?: (offset: number) => void;
+  onLabelsChanged?: () => void;
+  onCreateLabel?: () => void;
+  emptyHint?: string;
 }
+
+const SAVE_LABEL_NAME = 'Saved';
 
 const FOCUS_TABS: Array<{ value: FocusFilter; label: string }> = [
   { value: '', label: 'All' },
@@ -66,14 +114,17 @@ const CATEGORY_META: Array<{ value: MailCategory; label: string; icon: typeof Ma
   { value: 'FORUMS', label: 'Forums', icon: MessagesSquare },
 ];
 
-const AVATAR_GRADIENTS: Array<[string, string]> = [
-  ['#1d9bf0', '#082f49'],
-  ['#3b6e8f', '#101c24'],
-  ['#2f3336', '#0b0c0e'],
-  ['#58748a', '#121a21'],
-  ['#186b96', '#0a1d2a'],
-  ['#454b52', '#101215'],
-];
+/** Avatar tones map to `.tone-N` classes in mail.css (theme variables only). */
+const AVATAR_TONES = 6;
+
+const HOVER_META: Record<HoverActionKey, { label: string }> = {
+  archive: { label: 'Archive' },
+  trash: { label: 'Delete' },
+  read: { label: 'Mark read / unread' },
+  snooze: { label: 'Snooze' },
+  label: { label: 'Labels' },
+  flag: { label: 'Star' },
+};
 
 type SnoozePreset = 'later' | 'tomorrow' | 'weekend' | 'nextweek';
 
@@ -84,7 +135,15 @@ const SNOOZE_PRESETS: Array<{ value: SnoozePreset; label: string }> = [
   { value: 'nextweek', label: 'Next week' },
 ];
 
-type ThreadOverride = { unread?: boolean; flagged?: boolean };
+type ThreadOverride = { unread?: boolean; flagged?: boolean; labels?: string[] };
+
+type RowMenu = { threadId: string; kind: 'snooze' | 'label' } | null;
+
+function sameLabels(a: string[] | undefined, b: string[] | undefined): boolean {
+  const left = [...(a ?? [])].sort().join('\u0000');
+  const right = [...(b ?? [])].sort().join('\u0000');
+  return left === right;
+}
 
 function formatTimestamp(iso: string): string {
   const date = new Date(iso);
@@ -121,11 +180,8 @@ function hashString(value: string): number {
   return Math.abs(hash);
 }
 
-function senderAvatarStyle(name: string): string {
-  const hash = hashString(name.toLowerCase());
-  const pair = AVATAR_GRADIENTS[hash % AVATAR_GRADIENTS.length] ?? AVATAR_GRADIENTS[0];
-  const angle = 115 + (hash % 5) * 27;
-  return `linear-gradient(${angle}deg, ${pair[0]}, ${pair[1]})`;
+function senderTone(name: string): number {
+  return hashString(name.toLowerCase()) % AVATAR_TONES;
 }
 
 function senderInitials(name: string): string {
@@ -235,25 +291,87 @@ export default function MailList({
   onRefresh,
   keyboardEnabled = true,
   onNotify,
+  labels = [],
+  hoverActions = DEFAULT_HOVER_ACTIONS,
+  filters = EMPTY_LIST_FILTERS,
+  onFiltersChange,
+  page,
+  onPageChange,
+  onLabelsChanged,
+  onCreateLabel,
+  emptyHint,
 }: MailListProps) {
   const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
+  const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set());
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [highlightIndex, setHighlightIndex] = useState(-1);
-  const [openMenu, setOpenMenu] = useState<'snooze' | 'move' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'snooze' | 'move' | 'label' | null>(null);
+  const [rowMenu, setRowMenu] = useState<RowMenu>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [starPending, setStarPending] = useState<Set<string>>(() => new Set());
+  const [fromDraft, setFromDraft] = useState(filters.from);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const rowMenuRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevSelectedIdRef = useRef<string | null>(selectedId);
 
+  useEffect(() => {
+    setFromDraft(filters.from);
+  }, [filters.from]);
+
+  const labelById = useMemo(() => {
+    const map = new Map<string, Label>();
+    labels.forEach((label) => {
+      map.set(label.id, label);
+      map.set(label.name.toLowerCase(), label);
+    });
+    return map;
+  }, [labels]);
+
+  const resolveLabel = useCallback(
+    (value: string): Label | undefined => labelById.get(value) ?? labelById.get(value.toLowerCase()),
+    [labelById],
+  );
+
   const displayThreads = useMemo(
     () =>
-      threads.map((thread) =>
-        overrides[thread.threadId] ? { ...thread, ...overrides[thread.threadId] } : thread,
-      ),
-    [overrides, threads],
+      threads
+        .filter((thread) => !hiddenIds.has(thread.threadId))
+        .map((thread) =>
+          overrides[thread.threadId] ? { ...thread, ...overrides[thread.threadId] } : thread,
+        ),
+    [hiddenIds, overrides, threads],
   );
+
+  // Hidden (moved) threads are reconciled once a refreshed list arrives.
+  useEffect(() => {
+    setHiddenIds((current) => {
+      if (current.size === 0) return current;
+      const present = new Set(threads.map((thread) => thread.threadId));
+      const next = new Set<string>();
+      current.forEach((id) => {
+        if (present.has(id)) next.add(id);
+      });
+      return next.size === current.size ? current : next;
+    });
+  }, [threads]);
+
+  const hideThreads = useCallback((ids: string[]) => {
+    setHiddenIds((current) => {
+      const next = new Set(current);
+      ids.forEach((id) => next.add(id));
+      return next;
+    });
+  }, []);
+
+  const unhideThreads = useCallback((ids: string[]) => {
+    setHiddenIds((current) => {
+      const next = new Set(current);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+  }, []);
 
   const selectedThreads = useMemo(
     () => displayThreads.filter((thread) => selectedIds.has(thread.threadId)),
@@ -294,7 +412,8 @@ export default function MailList({
         }
         const redundant =
           (override.unread === undefined || override.unread === base.unread) &&
-          (override.flagged === undefined || override.flagged === base.flagged);
+          (override.flagged === undefined || override.flagged === base.flagged) &&
+          (override.labels === undefined || sameLabels(override.labels, base.labels));
         if (redundant) {
           delete next[id];
           changed = true;
@@ -386,7 +505,8 @@ export default function MailList({
         onRefresh();
         return true;
       } catch (cause) {
-        onNotify?.(cause instanceof Error ? cause.message : 'Action failed', 'error');
+        onNotify?.(apiErrorMessage(cause, message), 'error');
+        onRefresh();
         return false;
       } finally {
         setBatchBusy(false);
@@ -419,7 +539,7 @@ export default function MailList({
     });
     void runBatch(
       ids,
-      (id) => patchThread(id, { unread: nextUnread }),
+      (id) => patchThreadState(id, { unread: nextUnread }),
       nextUnread ? `Marked ${ids.length} as unread` : `Marked ${ids.length} as read`,
       false,
     ).then((ok) => {
@@ -441,7 +561,7 @@ export default function MailList({
     });
     void runBatch(
       ids,
-      (id) => patchThread(id, { flagged: nextFlagged }),
+      (id) => patchThreadState(id, { flagged: nextFlagged }),
       nextFlagged ? `Starred ${ids.length}` : `Removed star from ${ids.length}`,
       false,
     ).then((ok) => {
@@ -449,27 +569,31 @@ export default function MailList({
     });
   }, [revertOverrides, runBatch, selectedThreads]);
 
+  const moveIds = useCallback(
+    (ids: string[], folder: MoveFolder, message: string, clearSelection: boolean) => {
+      if (ids.length === 0) return;
+      hideThreads(ids);
+      void runBatch(ids, (id) => moveThread(id, folder), message, clearSelection).then((ok) => {
+        if (!ok) unhideThreads(ids);
+      });
+    },
+    [hideThreads, runBatch, unhideThreads],
+  );
+
   const archiveSelected = useCallback(() => {
     const ids = selectedThreads.map((thread) => thread.threadId);
-    if (ids.length === 0) return;
-    void runBatch(
-      ids,
-      (id) => patchThread(id, { folder: 'ARCHIVE' }),
-      ids.length === 1 ? 'Thread archived' : `${ids.length} threads archived`,
-      true,
-    );
-  }, [runBatch, selectedThreads]);
+    moveIds(ids, 'ARCHIVE', ids.length === 1 ? 'Thread archived' : `${ids.length} threads archived`, true);
+  }, [moveIds, selectedThreads]);
 
   const deleteSelected = useCallback(() => {
     const ids = selectedThreads.map((thread) => thread.threadId);
-    if (ids.length === 0) return;
-    void runBatch(
+    moveIds(
       ids,
-      (id) => patchThread(id, { folder: 'TRASH' }),
+      'TRASH',
       ids.length === 1 ? 'Moved to Trash' : `${ids.length} threads moved to Trash`,
       true,
     );
-  }, [runBatch, selectedThreads]);
+  }, [moveIds, selectedThreads]);
 
   const snoozeSelected = useCallback(
     (preset: SnoozePreset) => {
@@ -482,14 +606,17 @@ export default function MailList({
         hour: 'numeric',
         minute: '2-digit',
       });
+      hideThreads(ids);
       void runBatch(
         ids,
-        (id) => snoozeThread(id, until.toISOString()),
+        (id) => snoozeThreadUntil(id, until.toISOString()),
         ids.length === 1 ? `Snoozed until ${label}` : `${ids.length} threads snoozed`,
         true,
-      );
+      ).then((ok) => {
+        if (!ok) unhideThreads(ids);
+      });
     },
-    [runBatch, selectedThreads],
+    [hideThreads, runBatch, selectedThreads, unhideThreads],
   );
 
   const moveSelected = useCallback(
@@ -516,7 +643,7 @@ export default function MailList({
       setStarPending((current) => new Set(current).add(id));
       setOverrides((current) => ({ ...current, [id]: { ...current[id], flagged: nextFlagged } }));
       try {
-        await patchThread(id, { flagged: nextFlagged });
+        await patchThreadState(id, { flagged: nextFlagged });
         onRefresh();
       } catch (cause) {
         setOverrides((current) => {
@@ -524,7 +651,7 @@ export default function MailList({
           delete next[id];
           return next;
         });
-        onNotify?.(cause instanceof Error ? cause.message : 'Could not update star', 'error');
+        onNotify?.(apiErrorMessage(cause, 'Update star'), 'error');
       } finally {
         setStarPending((current) => {
           const next = new Set(current);
@@ -578,7 +705,7 @@ export default function MailList({
         return;
       }
 
-      const handled = ['j', 'k', 'x', 'e', 's', 'o', 'Enter', 'ArrowDown', 'ArrowUp'];
+      const handled = ['j', 'k', 'x', 'e', 's', 'o', 'u', '#', 'Enter', 'ArrowDown', 'ArrowUp'];
       if (!handled.includes(key)) return;
       if (key === 'Enter' && interactive) return;
 
@@ -612,12 +739,47 @@ export default function MailList({
         if (keyboardIds.length === 0) return;
         event.preventDefault();
         event.stopPropagation();
-        void runBatch(
+        moveIds(
           keyboardIds,
-          (id) => patchThread(id, { folder: 'ARCHIVE' }),
+          'ARCHIVE',
           keyboardIds.length === 1 ? 'Thread archived' : `${keyboardIds.length} threads archived`,
           true,
         );
+        return;
+      }
+      if (key === '#') {
+        if (keyboardIds.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        moveIds(
+          keyboardIds,
+          'TRASH',
+          keyboardIds.length === 1 ? 'Moved to Trash' : `${keyboardIds.length} threads moved to Trash`,
+          true,
+        );
+        return;
+      }
+      if (key === 'u') {
+        if (keyboardIds.length === 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const chosen = displayThreads.filter((thread) => keyboardIds.includes(thread.threadId));
+        const nextUnread = !chosen.some((thread) => thread.unread);
+        setOverrides((current) => {
+          const next = { ...current };
+          keyboardIds.forEach((id) => {
+            next[id] = { ...next[id], unread: nextUnread };
+          });
+          return next;
+        });
+        void runBatch(
+          keyboardIds,
+          (id) => patchThreadState(id, { unread: nextUnread }),
+          nextUnread ? 'Marked as unread' : 'Marked as read',
+          false,
+        ).then((ok) => {
+          if (!ok) revertOverrides(keyboardIds);
+        });
         return;
       }
       if (key === 's') {
@@ -635,7 +797,7 @@ export default function MailList({
         });
         void runBatch(
           keyboardIds,
-          (id) => patchThread(id, { flagged: shouldStar }),
+          (id) => patchThreadState(id, { flagged: shouldStar }),
           shouldStar ? 'Starred' : 'Removed star',
           false,
         ).then((ok) => {
@@ -658,6 +820,7 @@ export default function MailList({
     highlightIndex,
     keyboardEnabled,
     moveHighlight,
+    moveIds,
     onSelect,
     openMenu,
     revertOverrides,
@@ -667,13 +830,194 @@ export default function MailList({
     toggleSelected,
   ]);
 
+  const threadLabelIds = useCallback(
+    (thread: MailThread): string[] => thread.labels ?? [],
+    [],
+  );
+
+  const applyLabels = useCallback(
+    async (ids: string[], change: { add?: string[]; remove?: string[] }, message: string) => {
+      if (ids.length === 0) return;
+      const add = change.add ?? [];
+      const remove = change.remove ?? [];
+      setOverrides((current) => {
+        const next = { ...current };
+        ids.forEach((id) => {
+          const base = displayThreads.find((thread) => thread.threadId === id);
+          const existing = next[id]?.labels ?? base?.labels ?? [];
+          const merged = existing.filter((label) => !remove.includes(label));
+          add.forEach((label) => {
+            if (!merged.includes(label)) merged.push(label);
+          });
+          next[id] = { ...next[id], labels: merged };
+        });
+        return next;
+      });
+      const ok = await runBatch(
+        ids,
+        async (id) => {
+          await setThreadLabels(id, { add, remove });
+        },
+        message,
+        false,
+      );
+      if (!ok) revertOverrides(ids);
+    },
+    [displayThreads, revertOverrides, runBatch],
+  );
+
+  const ensureSaveLabel = useCallback(async (): Promise<Label | null> => {
+    const existing = labels.find((label) => label.name.toLowerCase() === SAVE_LABEL_NAME.toLowerCase());
+    if (existing) return existing;
+    try {
+      const created = await createLabel({ name: SAVE_LABEL_NAME, color: 'accent' });
+      onLabelsChanged?.();
+      return created;
+    } catch (cause) {
+      onNotify?.(apiErrorMessage(cause, 'Create the Saved label'), 'error');
+      return null;
+    }
+  }, [labels, onLabelsChanged, onNotify]);
+
+  const saveThreads = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      const label = await ensureSaveLabel();
+      if (!label) return;
+      const allSaved = ids.every((id) => {
+        const thread = displayThreads.find((entry) => entry.threadId === id);
+        return thread ? threadLabelIds(thread).some((value) => resolveLabel(value)?.id === label.id) : false;
+      });
+      if (allSaved) {
+        await applyLabels(ids, { remove: [label.id] }, ids.length === 1 ? 'Removed from Saved' : `${ids.length} removed from Saved`);
+      } else {
+        await applyLabels(ids, { add: [label.id] }, ids.length === 1 ? 'Saved' : `${ids.length} threads saved`);
+      }
+    },
+    [applyLabels, displayThreads, ensureSaveLabel, resolveLabel, threadLabelIds],
+  );
+
+  const toggleLabelOn = useCallback(
+    (ids: string[], label: Label) => {
+      const allHave = ids.every((id) => {
+        const thread = displayThreads.find((entry) => entry.threadId === id);
+        return thread ? threadLabelIds(thread).some((value) => resolveLabel(value)?.id === label.id) : false;
+      });
+      void applyLabels(
+        ids,
+        allHave ? { remove: [label.id] } : { add: [label.id] },
+        allHave ? `Removed label ${label.name}` : `Labeled ${label.name}`,
+      );
+    },
+    [applyLabels, displayThreads, resolveLabel, threadLabelIds],
+  );
+
+  const runHoverAction = useCallback(
+    (action: HoverActionKey, thread: MailThread) => {
+      const ids = [thread.threadId];
+      switch (action) {
+        case 'archive':
+          moveIds(ids, 'ARCHIVE', 'Thread archived', false);
+          return;
+        case 'trash':
+          moveIds(ids, 'TRASH', 'Moved to Trash', false);
+          return;
+        case 'read': {
+          const nextUnread = !thread.unread;
+          setOverrides((current) => ({ ...current, [thread.threadId]: { ...current[thread.threadId], unread: nextUnread } }));
+          void runBatch(ids, (id) => patchThreadState(id, { unread: nextUnread }), nextUnread ? 'Marked as unread' : 'Marked as read', false).then(
+            (ok) => {
+              if (!ok) revertOverrides(ids);
+            },
+          );
+          return;
+        }
+        case 'flag':
+          void toggleThreadStar(thread);
+          return;
+        case 'snooze':
+          setRowMenu((current) =>
+            current?.threadId === thread.threadId && current.kind === 'snooze' ? null : { threadId: thread.threadId, kind: 'snooze' },
+          );
+          return;
+        case 'label':
+          setRowMenu((current) =>
+            current?.threadId === thread.threadId && current.kind === 'label' ? null : { threadId: thread.threadId, kind: 'label' },
+          );
+          return;
+        default:
+          return;
+      }
+    },
+    [moveIds, revertOverrides, runBatch, toggleThreadStar],
+  );
+
+  const snoozeOne = useCallback(
+    (threadId: string, preset: SnoozePreset) => {
+      setRowMenu(null);
+      const until = snoozeTarget(preset);
+      const label = until.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+      hideThreads([threadId]);
+      void runBatch([threadId], (id) => snoozeThreadUntil(id, until.toISOString()), `Snoozed until ${label}`, false).then((ok) => {
+        if (!ok) unhideThreads([threadId]);
+      });
+    },
+    [hideThreads, runBatch, unhideThreads],
+  );
+
+  useEffect(() => {
+    if (!rowMenu) return;
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && rowMenuRef.current?.contains(target)) return;
+      setRowMenu(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setRowMenu(null);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [rowMenu]);
+
+  const filtersActive =
+    filters.unread || filters.hasAttachment || filters.from.trim().length > 0 || filters.label.length > 0;
+
+  const updateFilters = useCallback(
+    (patch: Partial<ListFilters>) => {
+      onFiltersChange?.({ ...filters, ...patch });
+    },
+    [filters, onFiltersChange],
+  );
+
   const isSearching = query.trim().length > 0;
-  const emptyTitle = isSearching ? 'No matching mail' : 'All caught up';
-  const emptySubtext = isSearching
-    ? 'Try a different search term or clear the focus filter.'
-    : subtitle === 'inbox'
-      ? 'Inbox zero. Nothing needs your attention right now.'
-      : 'This view is quiet. New mail will surface here.';
+  const emptyKind: 'filters' | 'search' | 'trash' | 'spam' | 'label' | 'inbox' | 'quiet' = filtersActive
+    ? 'filters'
+    : isSearching
+      ? 'search'
+      : subtitle === 'trash'
+        ? 'trash'
+        : subtitle === 'spam'
+          ? 'spam'
+          : subtitle === 'label' || subtitle === 'view'
+            ? 'label'
+            : subtitle === 'inbox'
+              ? 'inbox'
+              : 'quiet';
+  const emptyCopy: Record<typeof emptyKind, { title: string; text: string }> = {
+    filters: { title: 'No mail matches these filters', text: 'Remove a filter to widen the results.' },
+    search: { title: 'No matching mail', text: 'Try a different search term or clear the focus filter.' },
+    trash: { title: 'Trash is empty', text: 'Deleted threads appear here before they are removed.' },
+    spam: { title: 'No spam', text: 'Suspicious mail QuantMail quarantines will show up here.' },
+    label: { title: 'Nothing here yet', text: 'Threads you label or that match this view will appear here.' },
+    inbox: { title: 'All caught up', text: 'Inbox zero. Nothing needs your attention right now.' },
+    quiet: { title: 'All caught up', text: 'This view is quiet. New mail will surface here.' },
+  };
+  const emptyTitle = emptyCopy[emptyKind].title;
+  const emptySubtext = emptyHint ?? emptyCopy[emptyKind].text;
 
   return (
     <section className="pane list" aria-label="Thread list">
@@ -826,6 +1170,76 @@ export default function MailList({
                   </div>
                 ) : null}
               </div>
+              <button
+                type="button"
+                className="batch-act"
+                title="Save"
+                aria-label="Save selected threads"
+                onClick={() => void saveThreads(selectedThreads.map((thread) => thread.threadId))}
+                disabled={batchBusy}
+              >
+                <Bookmark size={15} aria-hidden />
+              </button>
+              <div className="batch-pop-wrap">
+                <button
+                  type="button"
+                  className="batch-act wide"
+                  title="Labels"
+                  aria-label="Label selected threads"
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === 'label'}
+                  onClick={() => setOpenMenu((current) => (current === 'label' ? null : 'label'))}
+                  disabled={batchBusy}
+                >
+                  <Tag size={15} aria-hidden />
+                  <ChevronDown size={10} className="batch-caret" aria-hidden />
+                </button>
+                {openMenu === 'label' ? (
+                  <div className="batch-menu" role="menu" aria-label="Apply label">
+                    <span className="batch-menu-label">Label as</span>
+                    {labels.length === 0 ? <span className="batch-menu-empty">No labels yet</span> : null}
+                    {labels.map((label) => {
+                      const ids = selectedThreads.map((thread) => thread.threadId);
+                      const allHave =
+                        selectedThreads.length > 0 &&
+                        selectedThreads.every((thread) =>
+                          threadLabelIds(thread).some((value) => resolveLabel(value)?.id === label.id),
+                        );
+                      return (
+                        <button
+                          key={label.id}
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={allHave}
+                          className="batch-menu-item"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            toggleLabelOn(ids, label);
+                          }}
+                        >
+                          <span className="label-dot" style={{ background: labelColorVar(label.color) }} aria-hidden />
+                          <span>{label.name}</span>
+                          {allHave ? <Check size={13} className="batch-menu-check" aria-hidden /> : null}
+                        </button>
+                      );
+                    })}
+                    {onCreateLabel ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="batch-menu-item"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onCreateLabel();
+                        }}
+                      >
+                        <Plus size={13} aria-hidden />
+                        <span>New label…</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
               <span className="batch-sep" aria-hidden />
               <button
                 type="button"
@@ -885,6 +1299,83 @@ export default function MailList({
                 </button>
               ))}
             </div>
+
+            {onFiltersChange ? (
+              <div className="filter-bar" role="group" aria-label="Filters">
+                <button
+                  type="button"
+                  className={`filter-chip${filters.unread ? ' on' : ''}`}
+                  aria-pressed={filters.unread}
+                  onClick={() => updateFilters({ unread: !filters.unread })}
+                >
+                  <Mail size={12} aria-hidden />
+                  Unread
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip${filters.hasAttachment ? ' on' : ''}`}
+                  aria-pressed={filters.hasAttachment}
+                  onClick={() => updateFilters({ hasAttachment: !filters.hasAttachment })}
+                >
+                  <Paperclip size={12} aria-hidden />
+                  Attachments
+                </button>
+                <label className={`filter-chip filter-from${filters.from.trim() ? ' on' : ''}`}>
+                  <User size={12} aria-hidden />
+                  <input
+                    type="text"
+                    value={fromDraft}
+                    placeholder="From"
+                    aria-label="Filter by sender"
+                    spellCheck={false}
+                    autoComplete="off"
+                    onChange={(event) => setFromDraft(event.target.value)}
+                    onBlur={() => {
+                      if (fromDraft.trim() !== filters.from.trim()) updateFilters({ from: fromDraft.trim() });
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        updateFilters({ from: fromDraft.trim() });
+                      }
+                      if (event.key === 'Escape') {
+                        setFromDraft(filters.from);
+                        (event.target as HTMLInputElement).blur();
+                      }
+                    }}
+                  />
+                </label>
+                {labels.length > 0 ? (
+                  <label className={`filter-chip filter-select${filters.label ? ' on' : ''}`}>
+                    <Tag size={12} aria-hidden />
+                    <select
+                      value={filters.label}
+                      aria-label="Filter by label"
+                      onChange={(event) => updateFilters({ label: event.target.value })}
+                    >
+                      <option value="">Any label</option>
+                      {labels.map((label) => (
+                        <option key={label.id} value={label.id}>
+                          {label.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                {filtersActive ? (
+                  <button
+                    type="button"
+                    className="filter-clear"
+                    onClick={() => {
+                      setFromDraft('');
+                      onFiltersChange(EMPTY_LIST_FILTERS);
+                    }}
+                  >
+                    Clear
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </>
         )}
       </div>
@@ -906,25 +1397,47 @@ export default function MailList({
             ))
           : null}
 
-        {!error && !loading && threads.length === 0 ? (
-          <div className="empty-state">
-            <svg
-              className="empty-art"
-              width="88"
-              height="88"
-              viewBox="0 0 88 88"
-              fill="none"
-              aria-hidden
-            >
-              <rect x="13" y="27" width="62" height="43" rx="11" stroke="#2F3336" strokeWidth="1.5" />
-              <path d="M13 40h19l6.5 8h11L56 40h19" stroke="#2F3336" strokeWidth="1.5" strokeLinejoin="round" />
-              <circle cx="44" cy="50" r="13" fill="#16181C" stroke="#2F3336" strokeWidth="1.5" />
-              <path d="M38.5 50.2l3.8 3.8 7.6-8.2" stroke="#1D9BF0" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M26 19h36" stroke="#16181C" strokeWidth="2" strokeLinecap="round" />
-              <path d="M32 13h24" stroke="#16181C" strokeWidth="2" strokeLinecap="round" />
-            </svg>
+        {!error && !loading && displayThreads.length === 0 ? (
+          <div className={`empty-state empty-${emptyKind}`}>
+            <span className="empty-art" aria-hidden>
+              {emptyKind === 'filters' || emptyKind === 'search' ? (
+                <SearchX size={34} strokeWidth={1.5} />
+              ) : emptyKind === 'trash' ? (
+                <Trash2 size={34} strokeWidth={1.5} />
+              ) : emptyKind === 'spam' ? (
+                <ShieldCheck size={34} strokeWidth={1.5} />
+              ) : emptyKind === 'label' ? (
+                <Tag size={34} strokeWidth={1.5} />
+              ) : (
+                <svg width="88" height="88" viewBox="0 0 88 88" fill="none">
+                  <rect className="empty-line" x="13" y="27" width="62" height="43" rx="11" strokeWidth="1.5" />
+                  <path className="empty-line" d="M13 40h19l6.5 8h11L56 40h19" strokeWidth="1.5" strokeLinejoin="round" />
+                  <circle className="empty-fill empty-line" cx="44" cy="50" r="13" strokeWidth="1.5" />
+                  <path className="empty-accent" d="M38.5 50.2l3.8 3.8 7.6-8.2" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                  <path className="empty-faint" d="M26 19h36" strokeWidth="2" strokeLinecap="round" />
+                  <path className="empty-faint" d="M32 13h24" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+              )}
+            </span>
             <span className="empty-title">{emptyTitle}</span>
             <span className="empty-subtext">{emptySubtext}</span>
+            {emptyKind === 'filters' && onFiltersChange ? (
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => {
+                  setFromDraft('');
+                  onFiltersChange(EMPTY_LIST_FILTERS);
+                }}
+              >
+                Clear filters
+              </button>
+            ) : null}
+            {emptyKind === 'search' ? (
+              <button type="button" className="btn sm ghost" onClick={() => onQueryChange('')}>
+                Clear search
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -967,11 +1480,7 @@ export default function MailList({
                     {selected ? <Check size={11} strokeWidth={3} aria-hidden /> : null}
                   </button>
 
-                  <span
-                    className="thread-avatar"
-                    style={{ backgroundImage: senderAvatarStyle(sender) }}
-                    aria-hidden
-                  >
+                  <span className={`thread-avatar tone-${senderTone(sender)}`} aria-hidden>
                     {senderInitials(sender)}
                   </span>
 
@@ -1004,8 +1513,169 @@ export default function MailList({
                       {thread.folder !== 'INBOX' ? (
                         <span className="cat-chip ghost">{thread.folder.toLowerCase()}</span>
                       ) : null}
+                      {thread.hasAttachments ? (
+                        <span className="attach-icon" title="Has attachments" aria-label="Has attachments">
+                          <Paperclip size={11} aria-hidden />
+                        </span>
+                      ) : null}
+                      {threadLabelIds(thread).map((value) => {
+                        const label = resolveLabel(value);
+                        const name = label?.name ?? value;
+                        return (
+                          <span
+                            key={value}
+                            className="label-chip"
+                            style={{ color: labelColorVar(label?.color), background: labelSoftVar(label?.color) }}
+                          >
+                            {label?.name === SAVE_LABEL_NAME ? <Bookmark size={9} aria-hidden /> : null}
+                            {name}
+                          </span>
+                        );
+                      })}
                     </div>
                   </div>
+
+                  {hoverActions.length > 0 ? (
+                    <div
+                      className={`row-actions${rowMenu?.threadId === thread.threadId ? ' pinned' : ''}`}
+                      onClick={(event) => event.stopPropagation()}
+                      ref={rowMenu?.threadId === thread.threadId ? rowMenuRef : undefined}
+                    >
+                      {hoverActions.map((action) => {
+                        const meta = HOVER_META[action];
+                        const labelText =
+                          action === 'read'
+                            ? thread.unread
+                              ? 'Mark as read'
+                              : 'Mark as unread'
+                            : action === 'flag'
+                              ? thread.flagged
+                                ? 'Remove star'
+                                : 'Add star'
+                              : meta.label;
+                        const icon =
+                          action === 'archive' ? (
+                            <Archive size={14} aria-hidden />
+                          ) : action === 'trash' ? (
+                            <Trash2 size={14} aria-hidden />
+                          ) : action === 'read' ? (
+                            thread.unread ? (
+                              <MailOpen size={14} aria-hidden />
+                            ) : (
+                              <Mail size={14} aria-hidden />
+                            )
+                          ) : action === 'snooze' ? (
+                            <Clock3 size={14} aria-hidden />
+                          ) : action === 'label' ? (
+                            <Tag size={14} aria-hidden />
+                          ) : (
+                            <Star size={14} fill={thread.flagged ? 'currentColor' : 'none'} aria-hidden />
+                          );
+                        return (
+                          <button
+                            key={action}
+                            type="button"
+                            className={`row-act${action === 'trash' ? ' danger' : ''}`}
+                            title={labelText}
+                            aria-label={labelText}
+                            aria-haspopup={action === 'snooze' || action === 'label' ? 'menu' : undefined}
+                            aria-expanded={
+                              action === 'snooze' || action === 'label'
+                                ? rowMenu?.threadId === thread.threadId && rowMenu.kind === action
+                                : undefined
+                            }
+                            onClick={() => runHoverAction(action, thread)}
+                          >
+                            {icon}
+                          </button>
+                        );
+                      })}
+                      {!hoverActions.includes('label') ? (
+                        <button
+                          type="button"
+                          className="row-act"
+                          title="Save"
+                          aria-label="Save"
+                          onClick={() => void saveThreads([thread.threadId])}
+                        >
+                          <Bookmark size={14} aria-hidden />
+                        </button>
+                      ) : null}
+
+                      {rowMenu?.threadId === thread.threadId && rowMenu.kind === 'snooze' ? (
+                        <div className="batch-menu row-menu" role="menu" aria-label="Snooze presets">
+                          <span className="batch-menu-label">Snooze until</span>
+                          {SNOOZE_PRESETS.map((preset) => (
+                            <button
+                              key={preset.value}
+                              type="button"
+                              role="menuitem"
+                              className="batch-menu-item"
+                              onClick={() => snoozeOne(thread.threadId, preset.value)}
+                            >
+                              <Clock3 size={13} aria-hidden />
+                              <span>{preset.label}</span>
+                              <span className="batch-menu-meta">{snoozeHint(preset.value)}</span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {rowMenu?.threadId === thread.threadId && rowMenu.kind === 'label' ? (
+                        <div className="batch-menu row-menu" role="menu" aria-label="Labels">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="batch-menu-item"
+                            onClick={() => {
+                              setRowMenu(null);
+                              void saveThreads([thread.threadId]);
+                            }}
+                          >
+                            <Bookmark size={13} aria-hidden />
+                            <span>Save</span>
+                          </button>
+                          {labels.length > 0 ? <span className="batch-menu-label">Label as</span> : null}
+                          {labels
+                            .filter((label) => label.name !== SAVE_LABEL_NAME)
+                            .map((label) => {
+                              const has = threadLabelIds(thread).some((value) => resolveLabel(value)?.id === label.id);
+                              return (
+                                <button
+                                  key={label.id}
+                                  type="button"
+                                  role="menuitemcheckbox"
+                                  aria-checked={has}
+                                  className="batch-menu-item"
+                                  onClick={() => {
+                                    setRowMenu(null);
+                                    toggleLabelOn([thread.threadId], label);
+                                  }}
+                                >
+                                  <span className="label-dot" style={{ background: labelColorVar(label.color) }} aria-hidden />
+                                  <span>{label.name}</span>
+                                  {has ? <Check size={13} className="batch-menu-check" aria-hidden /> : null}
+                                </button>
+                              );
+                            })}
+                          {onCreateLabel ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="batch-menu-item"
+                              onClick={() => {
+                                setRowMenu(null);
+                                onCreateLabel();
+                              }}
+                            >
+                              <Plus size={13} aria-hidden />
+                              <span>New label…</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
 
                   <button
                     type="button"
@@ -1024,6 +1694,38 @@ export default function MailList({
             })
           : null}
       </div>
+
+      {page && onPageChange && (page.offset > 0 || page.hasMore) ? (
+        <div className="list-foot">
+          <span className="list-foot-range">
+            {displayThreads.length === 0
+              ? 'No threads'
+              : `${page.offset + 1}–${page.offset + displayThreads.length}`}
+          </span>
+          <div className="list-foot-nav">
+            <button
+              type="button"
+              className="row-act"
+              aria-label="Previous page"
+              title="Previous page"
+              disabled={loading || page.offset === 0}
+              onClick={() => onPageChange(Math.max(0, page.offset - page.limit))}
+            >
+              <ChevronLeft size={15} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="row-act"
+              aria-label="Next page"
+              title="Next page"
+              disabled={loading || !page.hasMore}
+              onClick={() => onPageChange(page.offset + page.limit)}
+            >
+              <ChevronRight size={15} aria-hidden />
+            </button>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

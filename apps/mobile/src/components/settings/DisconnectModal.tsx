@@ -1,13 +1,6 @@
 import React from 'react';
-import {
-  ActivityIndicator,
-  Modal,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
-import { colors } from '../../theme/colors';
+import { ActivityIndicator, Modal, Text, TouchableOpacity, View } from 'react-native';
+import { makeStyles, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 
 export interface DisconnectModalProps {
@@ -16,6 +9,8 @@ export interface DisconnectModalProps {
   isDisconnecting: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  /** Error from the last disconnect attempt, shown inline instead of closing. */
+  error?: string | null;
 }
 
 export function DisconnectModal({
@@ -24,7 +19,10 @@ export function DisconnectModal({
   isDisconnecting,
   onCancel,
   onConfirm,
+  error,
 }: DisconnectModalProps): React.ReactNode {
+  const styles = useStyles();
+  const { colors } = useTheme();
   return (
     <Modal
       visible={visible}
@@ -35,122 +33,117 @@ export function DisconnectModal({
       }}
     >
       <View style={styles.overlay}>
-        {isDisconnecting ? (
-          <View style={styles.loadingCard}>
-            <ActivityIndicator size="small" color={colors.text} />
-            <Text style={styles.loadingText}>Disconnecting account...</Text>
-          </View>
-        ) : (
-          <View style={styles.confirmCard}>
-            <Text style={styles.title}>Disconnect address?</Text>
-            <Text style={styles.description}>
-              This will permanently remove cached views, preferences, and tokens for{' '}
-              <Text style={styles.emailHighlight}>{email}</Text> from QuantMail. Your underlying
-              mail account will not be affected.
+        <View style={styles.card} accessibilityViewIsModal>
+          <Text style={styles.title} accessibilityRole="header">
+            Disconnect account?
+          </Text>
+          <Text style={styles.description}>
+            QuantMail will stop syncing <Text style={styles.emailHighlight}>{email}</Text> and remove its cached
+            mail from this device. The mailbox itself is not deleted.
+          </Text>
+          {error ? (
+            <Text style={styles.errorText} accessibilityRole="alert">
+              {error}
             </Text>
-            <View style={styles.buttonRow}>
-              <TouchableOpacity
-                style={styles.cancelButton}
-                onPress={onCancel}
-                activeOpacity={0.75}
-              >
-                <Text style={styles.cancelText}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.disconnectButton}
-                onPress={onConfirm}
-                activeOpacity={0.75}
-              >
+          ) : null}
+          <View style={styles.buttonRow}>
+            <TouchableOpacity
+              style={[styles.button, styles.cancelButton]}
+              onPress={onCancel}
+              disabled={isDisconnecting}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+            >
+              <Text style={styles.cancelText}>Cancel</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.button, styles.disconnectButton]}
+              onPress={onConfirm}
+              disabled={isDisconnecting}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityState={{ busy: isDisconnecting, disabled: isDisconnecting }}
+            >
+              {isDisconnecting ? (
+                <ActivityIndicator size="small" color={colors.danger} />
+              ) : (
                 <Text style={styles.disconnectText}>Disconnect</Text>
-              </TouchableOpacity>
-            </View>
+              )}
+            </TouchableOpacity>
           </View>
-        )}
+        </View>
       </View>
     </Modal>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((c) => ({
   overlay: {
     flex: 1,
-    backgroundColor: colors.overlay,
+    backgroundColor: c.overlay,
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.xl,
   },
-  confirmCard: {
+  card: {
     width: '100%',
     maxWidth: 340,
-    backgroundColor: colors.surface,
+    backgroundColor: c.modalBackground,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: c.border,
     borderRadius: radii.xl,
     padding: spacing.lg,
   },
   title: {
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.bold,
-    color: colors.text,
+    color: c.text,
     marginBottom: spacing.sm,
   },
   description: {
     fontSize: typography.fontSizes.sm,
-    color: colors.textSecondary,
+    color: c.textSecondary,
     lineHeight: typography.lineHeights.sm,
     marginBottom: spacing.lg,
   },
   emailHighlight: {
-    color: colors.text,
+    color: c.text,
     fontWeight: typography.fontWeights.semibold,
+  },
+  errorText: {
+    fontSize: typography.fontSizes.sm,
+    color: c.danger,
+    lineHeight: typography.lineHeights.sm,
+    marginBottom: spacing.md,
   },
   buttonRow: {
     flexDirection: 'row',
     gap: spacing.sm,
   },
-  cancelButton: {
+  button: {
     flex: 1,
-    backgroundColor: colors.surfaceElevated,
+    minHeight: 44,
     borderWidth: 1,
-    borderColor: colors.border,
     borderRadius: radii.full,
-    paddingVertical: spacing.md,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  cancelButton: {
+    backgroundColor: c.surface,
+    borderColor: c.border,
   },
   cancelText: {
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
+    color: c.text,
   },
   disconnectButton: {
-    flex: 1,
-    backgroundColor: colors.dangerSubtle,
-    borderWidth: 1,
-    borderColor: colors.danger,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md,
-    alignItems: 'center',
-    justifyContent: 'center',
+    backgroundColor: c.dangerSubtle,
+    borderColor: c.danger,
   },
   disconnectText: {
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.bold,
-    color: colors.danger,
+    color: c.danger,
   },
-  loadingCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.xl,
-    paddingHorizontal: spacing.xl,
-    paddingVertical: spacing.lg,
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  loadingText: {
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-    color: colors.text,
-  },
-});
+}));

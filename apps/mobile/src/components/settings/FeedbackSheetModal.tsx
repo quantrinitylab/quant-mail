@@ -1,24 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import {
-  ActivityIndicator,
-  Alert,
-  Modal,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  View,
-} from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { X } from 'lucide-react-native';
-import { colors } from '../../theme/colors';
+import { makeStyles, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { Account } from '../../types';
-import { apiClient, UserProfile } from '../../lib/api-client';
-import { errorMessage } from '../../lib/mail-utils';
+import { UserProfile } from '../../lib/api-client';
+import { errorText, FeedbackCategory, sendFeedback } from '../../lib/api-settings';
+import { InlineState, SheetHeader } from './SettingsPrimitives';
 
 export const FEEDBACK_RECIPIENT = 'feedback@quantmail.in';
 export const APP_VERSION_LABEL = '0.1.0';
@@ -31,6 +20,13 @@ export interface FeedbackSheetModalProps {
   onClose: () => void;
 }
 
+const CATEGORIES: { key: FeedbackCategory; label: string }[] = [
+  { key: 'bug', label: 'Bug' },
+  { key: 'idea', label: 'Idea' },
+  { key: 'question', label: 'Question' },
+  { key: 'other', label: 'Other' },
+];
+
 export function FeedbackSheetModal({
   visible,
   accounts,
@@ -39,317 +35,165 @@ export function FeedbackSheetModal({
   onClose,
 }: FeedbackSheetModalProps): React.ReactNode {
   const insets = useSafeAreaInsets();
-  const [subject, setSubject] = useState('QuantMail Mobile Feedback');
+  const styles = useStyles();
+  const { colors } = useTheme();
+  const [category, setCategory] = useState<FeedbackCategory>('idea');
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [sentSuccess, setSentSuccess] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sentId, setSentId] = useState<string | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const senderAccount = activeAccount || accounts[0] || null;
-  const senderEmail = senderAccount?.email || userProfile?.email || '';
-  const senderLabel = senderAccount?.displayName || userProfile?.displayName || senderEmail || 'QuantMail User';
+  const sender = activeAccount || accounts[0] || null;
+  const senderEmail = sender?.email || userProfile?.email || '';
 
   useEffect(() => {
     if (visible) {
-      setSubject('QuantMail Mobile Feedback');
+      setCategory('idea');
       setBody('');
-      setSendError(null);
-      setSentSuccess(false);
+      setError(null);
+      setSentId(null);
     }
+    return () => {
+      if (closeTimer.current) clearTimeout(closeTimer.current);
+    };
   }, [visible]);
+
+  const canSend = body.trim().length > 0 && !sending && !sentId;
 
   const handleSend = async () => {
     if (!body.trim()) {
-      setSendError('Please enter your feedback before sending.');
+      setError('Write a few words before sending.');
       return;
     }
-    if (!senderAccount || !senderEmail) {
-      setSendError('Connect an account first to send feedback email.');
-      return;
-    }
-
     setSending(true);
-    setSendError(null);
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-
-    const diagnosticsBlock = [
+    setError(null);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+    const diagnostics = [
       '',
       '---',
-      'System Information:',
-      `App Version: ${APP_VERSION_LABEL}`,
+      `App version: ${APP_VERSION_LABEL}`,
       `Platform: ${Platform.OS}`,
-      `Account: ${senderEmail}`,
-    ].join('\n');
-
+      senderEmail ? `Account: ${senderEmail}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
     try {
-      await apiClient.sendEmail({
-        accountId: senderAccount.accountId,
-        from: senderEmail,
-        to: [FEEDBACK_RECIPIENT],
-        subject: subject.trim() || 'QuantMail Mobile Feedback',
-        body: `${body.trim()}${diagnosticsBlock}`,
-      });
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setSentSuccess(true);
-      setTimeout(() => {
-        onClose();
-      }, 900);
+      const res = await sendFeedback({ message: `${body.trim()}\n${diagnostics}`, category });
+      setSentId(res?.id || 'sent');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+      closeTimer.current = setTimeout(onClose, 1200);
     } catch (err) {
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      const msg = errorMessage(err);
-      setSendError(msg);
-      Alert.alert('Unable to Send Feedback', msg);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
+      setError(errorText(err, 'Feedback could not be sent.'));
     } finally {
       setSending(false);
     }
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
-      <View style={[styles.container, { paddingTop: insets.top }]}>
-        {/* Top Sheet Bar matching Notion Mail Feedback composer */}
-        <View style={styles.header}>
-          <TouchableOpacity
-            style={styles.closeButton}
-            onPress={onClose}
-            disabled={sending}
-            accessibilityRole="button"
-            accessibilityLabel="Close feedback sheet"
-          >
-            <X size={20} color={colors.text} />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.sendPill,
-              (!body.trim() || sending || sentSuccess) && styles.sendPillDisabled,
-            ]}
-            onPress={handleSend}
-            disabled={!body.trim() || sending || sentSuccess}
-            activeOpacity={0.8}
-          >
-            {sending ? (
-              <ActivityIndicator size="small" color={colors.text} />
-            ) : (
-              <Text style={styles.sendPillText}>{sentSuccess ? 'Sent' : 'Send'}</Text>
-            )}
-          </TouchableOpacity>
-        </View>
-
+    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+      <View style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
+        <SheetHeader
+          title="Send feedback"
+          onClose={onClose}
+          actionLabel={sentId ? 'Sent' : 'Send'}
+          onAction={handleSend}
+          actionDisabled={!canSend}
+          actionBusy={sending}
+        />
         <ScrollView
-          style={styles.scroll}
-          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 32 }]}
+          contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.xxl }]}
           keyboardShouldPersistTaps="handled"
         >
-          {/* Mail-style Metadata Rows */}
-          <View style={styles.metaRow}>
-            <Text style={styles.metaLabel}>From</Text>
-            <Text style={styles.metaValue} numberOfLines={1}>
-              {senderEmail ? `${senderLabel} (${senderEmail})` : 'No connected sender'}
-            </Text>
+          <Text style={styles.label}>What kind of feedback?</Text>
+          <View style={styles.chipRow}>
+            {CATEGORIES.map((item) => {
+              const active = item.key === category;
+              return (
+                <TouchableOpacity
+                  key={item.key}
+                  style={[styles.chip, active && styles.chipActive]}
+                  onPress={() => setCategory(item.key)}
+                  disabled={sending || !!sentId}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: active }}
+                >
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{item.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
           </View>
 
-          <View style={styles.metaRow}>
-            <Text style={styles.metaLabel}>To</Text>
-            <Text style={styles.metaRecipient}>{FEEDBACK_RECIPIENT}</Text>
-          </View>
+          <TextInput
+            style={styles.bodyInput}
+            value={body}
+            onChangeText={(text: string) => {
+              setBody(text);
+              if (error) setError(null);
+            }}
+            placeholder="Tell us what works, what is broken, or what you would like to see."
+            placeholderTextColor={colors.muted}
+            multiline
+            textAlignVertical="top"
+            editable={!sending && !sentId}
+            autoFocus
+            accessibilityLabel="Feedback message"
+          />
 
-          <View style={styles.metaRow}>
-            <Text style={styles.metaLabel}>Subject</Text>
-            <TextInput
-              style={styles.subjectInput}
-              value={subject}
-              onChangeText={setSubject}
-              placeholder="QuantMail Mobile Feedback"
-              placeholderTextColor={colors.muted}
-              editable={!sending}
-            />
-          </View>
-
-          {sendError ? (
-            <View style={styles.errorBanner}>
-              <Text style={styles.errorBannerText}>{sendError}</Text>
+          {error ? <InlineState error={error} onRetry={canSend ? handleSend : undefined} /> : null}
+          {sentId ? (
+            <View style={styles.successBanner} accessibilityRole="alert">
+              <Text style={styles.successText}>Thanks. Your feedback reached the QuantMail team.</Text>
             </View>
           ) : null}
 
-          {sentSuccess ? (
-            <View style={styles.successBanner}>
-              <Text style={styles.successBannerText}>
-                Feedback sent to {FEEDBACK_RECIPIENT}.
-              </Text>
-            </View>
-          ) : null}
-
-          <View style={styles.bodyWrap}>
-            <Text style={styles.bodyPrompt}>Please describe your feedback below:</Text>
-            <TextInput
-              style={styles.bodyInput}
-              value={body}
-              onChangeText={(text: string) => {
-                setBody(text);
-                if (sendError) setSendError(null);
-              }}
-              placeholder="Tell us what works well, bugs, or feature requests..."
-              placeholderTextColor={colors.muted}
-              multiline
-              textAlignVertical="top"
-              editable={!sending && !sentSuccess}
-              autoFocus
-            />
-          </View>
-
-          {/* System Information Block matching reference */}
-          <View style={styles.sysInfoBox}>
-            <Text style={styles.sysInfoTitle}>System Information:</Text>
-            <Text style={styles.sysInfoLine}>App Version: {APP_VERSION_LABEL}</Text>
-            <Text style={styles.sysInfoLine}>Platform: {Platform.OS}</Text>
-            <Text style={styles.sysInfoLine}>
-              Active Address: {senderEmail || 'Not configured'}
-            </Text>
-          </View>
+          <Text style={styles.footnote}>
+            Sent to {FEEDBACK_RECIPIENT} with your app version ({APP_VERSION_LABEL}) and platform
+            {senderEmail ? `, from ${senderEmail}` : ''}.
+          </Text>
         </ScrollView>
       </View>
     </Modal>
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.background,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.base,
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  closeButton: {
-    width: 38,
-    height: 38,
-    borderRadius: radii.full,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sendPill: {
-    backgroundColor: colors.accent,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.full,
-    minWidth: 74,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sendPillDisabled: {
-    opacity: 0.45,
-  },
-  sendPillText: {
-    color: colors.text,
+const useStyles = makeStyles((c) => ({
+  container: { flex: 1, backgroundColor: c.modalBackground },
+  content: { padding: spacing.base, gap: spacing.md },
+  label: {
     fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.bold,
-  },
-  scroll: {
-    flex: 1,
-  },
-  scrollContent: {
-    paddingHorizontal: spacing.base,
-    paddingTop: spacing.sm,
-  },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-    gap: spacing.md,
-  },
-  metaLabel: {
-    width: 56,
-    fontSize: typography.fontSizes.sm,
-    color: colors.muted,
-    fontWeight: typography.fontWeights.medium,
-  },
-  metaValue: {
-    flex: 1,
-    fontSize: typography.fontSizes.sm,
-    color: colors.textSecondary,
-  },
-  metaRecipient: {
-    flex: 1,
-    fontSize: typography.fontSizes.sm,
-    color: colors.text,
-    fontWeight: typography.fontWeights.medium,
-  },
-  subjectInput: {
-    flex: 1,
-    fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
-    paddingVertical: 0,
+    color: c.textSecondary,
   },
-  errorBanner: {
-    marginTop: spacing.md,
-    backgroundColor: colors.dangerSubtle,
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  chip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+    borderRadius: radii.full,
     borderWidth: 1,
-    borderColor: colors.danger,
-    borderRadius: radii.md,
-    padding: spacing.md,
+    borderColor: c.border,
+    backgroundColor: c.surface,
   },
-  errorBannerText: {
-    color: colors.danger,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
+  chipActive: { borderColor: c.accent, backgroundColor: c.accentSubtle },
+  chipText: { fontSize: typography.fontSizes.sm, color: c.textSecondary, fontWeight: typography.fontWeights.medium },
+  chipTextActive: { color: c.accent, fontWeight: typography.fontWeights.semibold },
+  bodyInput: {
+    minHeight: 180,
+    borderWidth: 1,
+    borderColor: c.border,
+    borderRadius: radii.lg,
+    backgroundColor: c.surface,
+    padding: spacing.md,
+    fontSize: typography.fontSizes.base,
+    lineHeight: typography.lineHeights.base,
+    color: c.text,
   },
   successBanner: {
-    marginTop: spacing.md,
-    backgroundColor: colors.successSubtle,
-    borderWidth: 1,
-    borderColor: colors.success,
     borderRadius: radii.md,
+    backgroundColor: c.successSubtle,
     padding: spacing.md,
   },
-  successBannerText: {
-    color: colors.success,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  bodyWrap: {
-    marginTop: spacing.base,
-    minHeight: 170,
-  },
-  bodyPrompt: {
-    fontSize: typography.fontSizes.sm,
-    color: colors.textSecondary,
-    marginBottom: spacing.sm,
-  },
-  bodyInput: {
-    minHeight: 140,
-    fontSize: typography.fontSizes.base,
-    color: colors.text,
-    lineHeight: typography.lineHeights.base,
-    textAlignVertical: 'top',
-  },
-  sysInfoBox: {
-    marginTop: spacing.xl,
-    paddingTop: spacing.base,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-    gap: spacing.xs,
-  },
-  sysInfoTitle: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.textSecondary,
-    marginBottom: spacing.xxs,
-  },
-  sysInfoLine: {
-    fontSize: typography.fontSizes.xs,
-    color: colors.muted,
-  },
-});
+  successText: { fontSize: typography.fontSizes.sm, color: c.success, fontWeight: typography.fontWeights.medium },
+  footnote: { fontSize: typography.fontSizes.xs, color: c.muted, lineHeight: typography.lineHeights.xs },
+}));

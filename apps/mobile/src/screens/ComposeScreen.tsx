@@ -11,11 +11,26 @@ import {
   View,
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
-import { Calendar, ChevronDown, Paperclip, Sparkles, X, XCircle } from 'lucide-react-native';
-import { colors } from '../theme/colors';
+import * as ImagePicker from 'expo-image-picker';
+import { Calendar, ChevronDown, FileText, Paperclip, Sparkles, X, XCircle } from 'lucide-react-native';
+import { ThemeColors, makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, AiAssistRequest } from '../types';
+import { Account, AiAssistRequest, EmailTemplateSnippet } from '../types';
 import { apiClient } from '../lib/api-client';
+import {
+  ComposeAttachmentInput,
+  cancelScheduledSend,
+  createDraft,
+  deleteDraft,
+  describeComposeError,
+  getDraft,
+  isNotFoundError,
+  listTemplates,
+  readUndoSendSeconds,
+  searchContacts,
+  sendMail,
+  updateDraft,
+} from '../lib/api-compose';
 import { storage } from '../lib/storage';
 import {
   ccListOf,
@@ -61,6 +76,10 @@ export interface ComposeParams {
   body?: string;
   references?: string[];
   mode?: 'reply' | 'replyAll' | 'forward';
+  /** Reopen an existing server draft. */
+  draftId?: string;
+  /** Preselect the From account. */
+  accountId?: string;
 }
 
 export interface ComposeScreenProps {
@@ -93,6 +112,10 @@ interface ComposeSnapshot {
 interface ToastState {
   message: string;
   jobId?: string;
+  /** Pending send inside the undo window: compose stays open until this ends. */
+  pending?: boolean;
+  /** Epoch ms when the pending send goes out. */
+  sendAtMs?: number;
 }
 
 type DraftStatus = 'idle' | 'saving' | 'saved' | 'error';
@@ -102,9 +125,15 @@ const KeyboardAvoidingView: any = (rn as any).KeyboardAvoidingView;
 
 export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.ReactNode {
   const params = route?.params ?? {};
+  const styles = useStyles();
+  const { colors } = useTheme();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
-  const [accountId, setAccountId] = useState<string>('');
+  const [accountId, setAccountId] = useState<string>(params.accountId ?? '');
+  const [draftLoading, setDraftLoading] = useState<boolean>(Boolean(params.draftId));
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [templates, setTemplates] = useState<EmailTemplateSnippet[] | null>(null);
+  const [templatesError, setTemplatesError] = useState<string | null>(null);
   const [to, setTo] = useState<string[]>(params.to ?? []);
   const [cc, setCc] = useState<string[]>(params.cc ?? []);
   const [bcc, setBcc] = useState<string[]>([]);
@@ -133,7 +162,8 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const bodyInputRef = useRef<any>(null);
-  const draftIdRef = useRef<string | null>(null);
+  const draftIdRef = useRef<string | null>(params.draftId ?? null);
+  const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirty = useRef(false);
   const closed = useRef(false);
   const mounted = useRef(true);
@@ -142,6 +172,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedThread = useRef<string | null>(null);
+  const draftThreadId = useRef<string | undefined>(params.threadId);
   const replyMeta = useRef<{ inReplyTo?: string; references: string[] }>({
     inReplyTo: params.inReplyTo,
     references: params.references ?? [],
@@ -171,8 +202,51 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     return () => {
       mounted.current = false;
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+      if (undoTimer.current) clearTimeout(undoTimer.current);
     };
   }, []);
+
+  // Reopen a saved draft (GET /v1/mail/drafts/:id).
+  useEffect(() => {
+    const id = params.draftId;
+    if (!id) return;
+    let cancelled = false;
+    setDraftLoading(true);
+    getDraft(id)
+      .then((draft) => {
+        if (cancelled || !mounted.current) return;
+        draftIdRef.current = draft.draftId;
+        setTo(draft.to);
+        setCc(draft.cc);
+        setBcc(draft.bcc);
+        if (draft.cc.length > 0 || draft.bcc.length > 0) setShowCcBcc(true);
+        setSubject(draft.subject);
+        setBody(draft.body);
+        if (draft.accountId) setAccountId(draft.accountId);
+        replyMeta.current = {
+          inReplyTo: draft.inReplyTo ?? replyMeta.current.inReplyTo,
+          references: draft.references.length > 0 ? draft.references : replyMeta.current.references,
+        };
+        if (draft.threadId) draftThreadId.current = draft.threadId;
+        setDraftStatus('saved');
+      })
+      .catch((cause) => {
+        if (cancelled || !mounted.current) return;
+        if (isNotFoundError(cause)) {
+          // Keep editing as a new message; autosave creates a fresh draft.
+          draftIdRef.current = null;
+          setSendError('Draft not found. It may have been sent or deleted.');
+        } else {
+          setSendError(describeComposeError(cause, 'Could not open this draft.'));
+        }
+      })
+      .finally(() => {
+        if (!cancelled && mounted.current) setDraftLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [params.draftId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -196,7 +270,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
   useEffect(() => {
     const threadId = params.threadId;
-    if (!threadId || !accountsLoaded || hydratedThread.current === threadId) return;
+    if (!threadId || params.draftId || !accountsLoaded || hydratedThread.current === threadId) return;
     hydratedThread.current = threadId;
     apiClient
       .getThread(threadId)
@@ -261,23 +335,23 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         const account = snapshot.account;
         if (!account) return draftIdRef.current;
         const fields = {
-          from: account.email,
+          accountId: account.accountId,
           to: snapshot.to,
           cc: snapshot.cc,
           bcc: snapshot.bcc,
           subject: snapshot.subject,
-          body: markdownToPlain(snapshot.body),
+          // Keep markdown in `body` so a reopened draft keeps its formatting.
+          body: snapshot.body,
           htmlBody: markdownToHtml(snapshot.body),
           inReplyTo: replyMeta.current.inReplyTo,
           references: replyMeta.current.references,
-          threadId: params.threadId,
+          threadId: draftThreadId.current,
         };
         const versionAtStart = attachmentVersion.current;
         let needAttachments = versionAtStart !== savedAttachmentVersion.current;
-        const attachments = snapshot.staged.map((item) => ({
+        const attachments: ComposeAttachmentInput[] = snapshot.staged.map((item) => ({
           filename: item.filename,
           contentType: item.contentType,
-          sizeBytes: item.sizeBytes,
           contentBase64: item.contentBase64,
         }));
 
@@ -286,18 +360,17 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         for (let attempt = 0; attempt < 2; attempt += 1) {
           try {
             if (!id) {
-              const draft = await apiClient.createComposeDraft({ accountId: account.accountId, ...fields });
+              const draft = await createDraft(needAttachments ? { ...fields, attachments } : fields);
               id = draft.draftId;
               created = true;
               draftIdRef.current = id;
-            }
-            if (!created || needAttachments) {
-              await apiClient.updateComposeDraft(id, needAttachments ? { ...fields, attachments } : fields);
+            } else {
+              await updateDraft(id, needAttachments ? { ...fields, attachments } : fields);
             }
             if (needAttachments) savedAttachmentVersion.current = versionAtStart;
             return id;
           } catch (cause) {
-            if (id && !created && attempt === 0 && /not found/i.test(errorMessage(cause))) {
+            if (id && !created && attempt === 0 && isNotFoundError(cause)) {
               id = null;
               draftIdRef.current = null;
               needAttachments = attachments.length > 0;
@@ -308,7 +381,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         }
         return id;
       }),
-    [enqueue, params.threadId],
+    [enqueue],
   );
 
   const deleteServerDraft = useCallback(async (): Promise<void> => {
@@ -317,7 +390,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     if (!id) return;
     draftIdRef.current = null;
     try {
-      await apiClient.deleteDraft(id);
+      await deleteDraft(id);
     } catch {
       // The draft may already be gone; nothing else to clean up.
     }
@@ -332,7 +405,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     staged.length > 0;
 
   useEffect(() => {
-    if (!dirty.current || closed.current || sending || !activeAccount || !hasContent) return;
+    if (!dirty.current || closed.current || sending || draftLoading || !activeAccount || !hasContent) return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     autosaveTimer.current = setTimeout(() => {
       if (closed.current || !mounted.current) return;
@@ -348,7 +421,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     return () => {
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     };
-  }, [to, cc, bcc, subject, body, staged, activeAccount, hasContent, sending, persistDraft]);
+  }, [to, cc, bcc, subject, body, staged, activeAccount, hasContent, sending, draftLoading, persistDraft]);
 
   // ---------------------------------------------------------------------------
   // Editing helpers
@@ -387,6 +460,91 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     return true;
   };
 
+  interface PickedAsset {
+    uri: string;
+    name: string;
+    size?: number;
+    mimeType?: string;
+  }
+
+  const stageAssets = async (assets: PickedAsset[]): Promise<void> => {
+    let total = latest.current.staged.reduce((sum, item) => sum + item.sizeBytes, 0);
+    const next: StagedAttachment[] = [];
+    const rejected: string[] = [];
+    for (const asset of assets) {
+      const declared = typeof asset.size === 'number' ? asset.size : 0;
+      if (total + declared > MAX_ATTACHMENT_BYTES) {
+        rejected.push(asset.name);
+        continue;
+      }
+      const contentBase64 = await readUriAsBase64(asset.uri);
+      const actual = declared > 0 ? declared : Math.floor((contentBase64.length * 3) / 4);
+      if (total + actual > MAX_ATTACHMENT_BYTES) {
+        rejected.push(asset.name);
+        continue;
+      }
+      total += actual;
+      next.push({
+        id: `${Date.now()}-${next.length}-${asset.name}`,
+        filename: asset.name,
+        contentType: asset.mimeType ?? 'application/octet-stream',
+        sizeBytes: actual,
+        contentBase64,
+      });
+    }
+    if (next.length > 0) {
+      touch();
+      attachmentVersion.current += 1;
+      setStaged((current) => [...current, ...next]);
+    }
+    if (rejected.length > 0) {
+      Alert.alert(
+        'Attachment too large',
+        `Attachments are limited to 20 MB in total. Not added: ${rejected.join(', ')}`,
+      );
+    }
+  };
+
+  const pickMedia = async (source: 'library' | 'camera'): Promise<void> => {
+    setAttachMenuOpen(false);
+    if (attaching) return;
+    setAttaching(true);
+    try {
+      const permission =
+        source === 'camera'
+          ? await ImagePicker.requestCameraPermissionsAsync()
+          : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        Alert.alert(
+          source === 'camera' ? 'Camera access needed' : 'Photo access needed',
+          'Allow access in Settings to attach photos.',
+        );
+        return;
+      }
+      const options = { mediaTypes: ['images', 'videos'] as ImagePicker.MediaType[], quality: 0.8 };
+      const result =
+        source === 'camera'
+          ? await ImagePicker.launchCameraAsync(options)
+          : await ImagePicker.launchImageLibraryAsync({ ...options, allowsMultipleSelection: true });
+      if (result.canceled) return;
+      await stageAssets(
+        (result.assets ?? []).map((asset, index) => {
+          const fallbackExt = asset.type === 'video' ? 'mp4' : 'jpg';
+          return {
+            uri: asset.uri,
+            name: asset.fileName || `photo-${Date.now()}-${index}.${fallbackExt}`,
+            size: asset.fileSize,
+            mimeType: asset.mimeType ?? (asset.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+          };
+        }),
+      );
+    } catch (cause) {
+      Alert.alert('Attachment failed', errorMessage(cause));
+    } finally {
+      if (mounted.current) setAttaching(false);
+    }
+  };
+
   const pickFiles = async (): Promise<void> => {
     setAttachMenuOpen(false);
     if (attaching) return;
@@ -394,41 +552,14 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     try {
       const result = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
       if (result.canceled) return;
-      let total = latest.current.staged.reduce((sum, item) => sum + item.sizeBytes, 0);
-      const next: StagedAttachment[] = [];
-      const rejected: string[] = [];
-      for (const asset of result.assets ?? []) {
-        const declared = typeof asset.size === 'number' ? asset.size : 0;
-        if (total + declared > MAX_ATTACHMENT_BYTES) {
-          rejected.push(asset.name);
-          continue;
-        }
-        const contentBase64 = await readUriAsBase64(asset.uri);
-        const actual = declared > 0 ? declared : Math.floor((contentBase64.length * 3) / 4);
-        if (total + actual > MAX_ATTACHMENT_BYTES) {
-          rejected.push(asset.name);
-          continue;
-        }
-        total += actual;
-        next.push({
-          id: `${Date.now()}-${next.length}-${asset.name}`,
-          filename: asset.name,
-          contentType: asset.mimeType ?? 'application/octet-stream',
-          sizeBytes: actual,
-          contentBase64,
-        });
-      }
-      if (next.length > 0) {
-        touch();
-        attachmentVersion.current += 1;
-        setStaged((current) => [...current, ...next]);
-      }
-      if (rejected.length > 0) {
-        Alert.alert(
-          'Attachment too large',
-          `The server accepts requests up to 2 MiB, so attachments are limited to about 1.1 MB in total. Not added: ${rejected.join(', ')}`,
-        );
-      }
+      await stageAssets(
+        (result.assets ?? []).map((asset) => ({
+          uri: asset.uri,
+          name: asset.name,
+          size: asset.size,
+          mimeType: asset.mimeType,
+        })),
+      );
     } catch (cause) {
       Alert.alert('Attachment failed', errorMessage(cause));
     } finally {
@@ -495,17 +626,10 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     setSendError(null);
 
     try {
-      let draftId: string | undefined;
-      if (latest.current.staged.length > 0) {
-        draftId = (await persistDraft()) ?? undefined;
-      } else {
-        await saveChain.current;
-        draftId = draftIdRef.current ?? undefined;
-      }
-
-      const result = await apiClient.sendComposeEmail({
+      await saveChain.current;
+      const undoSeconds = scheduledAt ? 0 : await readUndoSendSeconds();
+      const result = await sendMail({
         accountId: activeAccount.accountId,
-        from: activeAccount.email,
         to: finalTo,
         cc: finalCc.length > 0 ? finalCc : undefined,
         bcc: finalBcc.length > 0 ? finalBcc : undefined,
@@ -514,53 +638,144 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         htmlBody: markdownToHtml(body),
         inReplyTo: replyMeta.current.inReplyTo,
         references: replyMeta.current.references.length > 0 ? replyMeta.current.references : undefined,
-        draftId,
+        threadId: draftThreadId.current,
+        attachments:
+          latest.current.staged.length > 0
+            ? latest.current.staged.map((item) => ({
+                filename: item.filename,
+                contentType: item.contentType,
+                contentBase64: item.contentBase64,
+              }))
+            : undefined,
         scheduledAt: scheduledAt ?? undefined,
+        undoSendSeconds: scheduledAt ? undefined : undoSeconds,
       });
 
-      draftIdRef.current = null;
       closed.current = true;
       if (!mounted.current) return;
       setSending(false);
-      if (result.status === 'SCHEDULED') {
+
+      const finalize = (delayMs: number): void => {
+        if (undoTimer.current) clearTimeout(undoTimer.current);
+        undoTimer.current = setTimeout(() => {
+          undoTimer.current = null;
+          if (!mounted.current || !closed.current) return;
+          // The send contract carries no draftId, so the draft is removed once the send is final.
+          void deleteServerDraft();
+          navigation.goBack();
+        }, Math.max(0, delayMs));
+      };
+
+      if (result.status === 'pending' && result.jobId) {
+        const parsed = result.sendAt ? Date.parse(result.sendAt) : NaN;
+        const sendAtMs = Number.isFinite(parsed) ? parsed : Date.now() + undoSeconds * 1000;
+        setToast({ message: 'Sending', jobId: result.jobId, pending: true, sendAtMs });
+        finalize(sendAtMs - Date.now() + 300);
+      } else if (result.status === 'scheduled' || scheduledAt) {
         setToast({
-          message: `Email scheduled for ${formatScheduledAt(result.job?.scheduledAt ?? scheduledAt ?? '')}`,
-          jobId: result.job?.jobId,
+          message: `Email scheduled for ${formatScheduledAt(result.sendAt ?? scheduledAt ?? '')}`,
+          jobId: result.jobId,
         });
-        setTimeout(() => {
-          if (mounted.current && closed.current) navigation.goBack();
-        }, 3500);
+        finalize(3500);
       } else {
         setToast({ message: 'Email sent' });
-        setTimeout(() => {
-          if (mounted.current && closed.current) navigation.goBack();
-        }, 900);
+        finalize(900);
       }
     } catch (cause) {
       if (!mounted.current) return;
       setSending(false);
-      setSendError(errorMessage(cause));
+      setSendError(describeComposeError(cause, 'Could not send this email.'));
     }
   };
 
   const undoScheduled = async (): Promise<void> => {
     const jobId = toast?.jobId;
     if (!jobId) return;
+    // Hold the screen open while the cancel is in flight.
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    undoTimer.current = null;
+    const wasPending = Boolean(toast?.pending);
+    setToast({ message: 'Undoing' });
     try {
-      await apiClient.cancelScheduledSend(jobId);
+      await cancelScheduledSend(jobId);
+      if (!mounted.current) return;
       closed.current = false;
       dirty.current = true;
       attachmentVersion.current += 1;
       setToast(null);
       setScheduledAt(null);
+      setSendError(null);
     } catch (cause) {
-      setToast({ message: `Could not undo: ${errorMessage(cause)}` });
+      if (!mounted.current) return;
+      const message = isNotFoundError(cause)
+        ? wasPending
+          ? 'Too late to undo. The email was already sent.'
+          : 'This scheduled send no longer exists.'
+        : `Could not undo: ${describeComposeError(cause, 'Please try again.')}`;
+      setToast({ message });
+      undoTimer.current = setTimeout(() => {
+        undoTimer.current = null;
+        if (mounted.current && closed.current) {
+          void deleteServerDraft();
+          navigation.goBack();
+        }
+      }, 2500);
     }
   };
+
+  // Countdown tick for the undo-send snackbar.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!toast?.pending) return;
+    const interval = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(interval);
+  }, [toast?.pending]);
+  const undoSecondsLeft = toast?.pending && toast.sendAtMs
+    ? Math.max(0, Math.ceil((toast.sendAtMs - nowMs) / 1000))
+    : 0;
+
+  // ---------------------------------------------------------------------------
+  // Templates (GET /v1/templates)
+  // ---------------------------------------------------------------------------
+
+  const openTemplates = (): void => {
+    setTemplatesOpen(true);
+    setTemplatesError(null);
+    listTemplates()
+      .then((rows) => {
+        if (mounted.current) setTemplates(rows);
+      })
+      .catch((cause) => {
+        if (!mounted.current) return;
+        setTemplates([]);
+        setTemplatesError(describeComposeError(cause, 'Templates are unavailable.'));
+      });
+  };
+
+  const insertTemplate = (template: EmailTemplateSnippet): void => {
+    touch();
+    if (!subject.trim() && template.subject) setSubject(template.subject);
+    const insertAt = Math.min(selection.start, body.length);
+    const next = `${body.slice(0, insertAt)}${template.body}${body.slice(Math.max(insertAt, selection.end))}`;
+    const caret = insertAt + template.body.length;
+    setBody(next);
+    setSelection({ start: caret, end: caret });
+    setTemplatesOpen(false);
+  };
+
+  const suggestContacts = useCallback((q: string) => searchContacts(q), []);
 
   const requestClose = (): void => {
     if (sending) return;
     Keyboard_dismiss();
+    if (closed.current) {
+      // A send is already accepted (pending or scheduled); leaving lets it go out.
+      if (undoTimer.current) clearTimeout(undoTimer.current);
+      undoTimer.current = null;
+      void deleteServerDraft();
+      finish();
+      return;
+    }
     if (!dirty.current) {
       finish();
       return;
@@ -748,8 +963,9 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
               }}
               input={toInput}
               onInputChange={setToInput}
-              autoFocus={to.length === 0 && !params.threadId}
+              autoFocus={to.length === 0 && !params.threadId && !params.draftId}
               disabled={sending}
+              suggest={suggestContacts}
             />
           </View>
           <TouchableOpacity
@@ -774,6 +990,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
               input={ccInput}
               onInputChange={setCcInput}
               disabled={sending}
+              suggest={suggestContacts}
             />
             <RecipientField
               label="Bcc"
@@ -785,6 +1002,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
               input={bccInput}
               onInputChange={setBccInput}
               disabled={sending}
+              suggest={suggestContacts}
             />
           </View>
         ) : null}
@@ -846,17 +1064,29 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
           </View>
         ) : null}
 
-        <TouchableOpacity
-          style={styles.aiButton}
-          onPress={() => {
-            setAiOpen(true);
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Open Quanty AI assistant"
-        >
-          <Sparkles size={14} color={colors.secondaryAccent} />
-          <Text style={styles.aiButtonText}>Quanty AI</Text>
-        </TouchableOpacity>
+        <View style={styles.assistRow}>
+          <TouchableOpacity
+            style={styles.aiButton}
+            onPress={() => {
+              setAiOpen(true);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Open Quanty AI assistant"
+          >
+            <Sparkles size={14} color={colors.secondaryAccent} />
+            <Text style={styles.aiButtonText}>Quanty AI</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.aiButton}
+            onPress={openTemplates}
+            disabled={sending}
+            accessibilityRole="button"
+            accessibilityLabel="Insert template"
+          >
+            <FileText size={14} color={colors.textSecondary} />
+            <Text style={styles.templateButtonText}>Templates</Text>
+          </TouchableOpacity>
+        </View>
       </ScrollView>
 
       {sendError ? (
@@ -889,15 +1119,24 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
       />
 
       {sending || toast ? (
-        <View style={styles.toast} pointerEvents="box-none">
-          <Text style={styles.toastText}>{toast ? toast.message : scheduledAt ? 'Scheduling email' : 'Email sending'}</Text>
+        <View style={styles.toast} pointerEvents="box-none" accessibilityLiveRegion="polite">
+          <Text style={styles.toastText}>
+            {toast
+              ? toast.pending
+                ? `Sending in ${undoSecondsLeft}s`
+                : toast.message
+              : scheduledAt
+                ? 'Scheduling email'
+                : 'Email sending'}
+          </Text>
           {toast?.jobId ? (
             <TouchableOpacity
               onPress={() => {
                 void undoScheduled();
               }}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
-              accessibilityLabel="Undo scheduled send"
+              accessibilityLabel={toast.pending ? 'Undo send' : 'Undo scheduled send'}
             >
               <Text style={styles.toastAction}>Undo</Text>
             </TouchableOpacity>
@@ -917,14 +1156,24 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
       <ComposeSheet visible={attachMenuOpen} onClose={() => setAttachMenuOpen(false)} dismissLabel="Dismiss attach menu">
         <TouchableOpacity
-          style={[styles.menuRow, styles.menuRowDisabled]}
-          disabled
+          style={styles.menuRow}
+          onPress={() => {
+            void pickMedia('library');
+          }}
           accessibilityRole="button"
-          accessibilityLabel="Choose photo or video, unavailable"
-          accessibilityState={{ disabled: true }}
+          accessibilityLabel="Choose photo or video"
         >
-          <Text style={styles.menuLabelDisabled}>Choose Photo or Video</Text>
-          <Text style={styles.menuSub}>Unavailable: needs expo-image-picker, which is not installed</Text>
+          <Text style={styles.menuLabel}>Choose Photo or Video</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.menuRow}
+          onPress={() => {
+            void pickMedia('camera');
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Take photo"
+        >
+          <Text style={styles.menuLabel}>Take Photo</Text>
         </TouchableOpacity>
         <TouchableOpacity
           style={styles.menuRow}
@@ -936,6 +1185,42 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         >
           <Text style={styles.menuLabel}>Attach file</Text>
         </TouchableOpacity>
+      </ComposeSheet>
+
+      <ComposeSheet visible={templatesOpen} onClose={() => setTemplatesOpen(false)} dismissLabel="Dismiss templates">
+        <Text style={styles.sheetTitle}>Insert template</Text>
+        <ScrollView keyboardShouldPersistTaps="handled">
+          {templates === null ? (
+            <View style={styles.aiStatusRow}>
+              <ActivityIndicator color={colors.textSecondary} />
+              <Text style={styles.aiStatusText}>Loading templates</Text>
+            </View>
+          ) : null}
+          {templatesError ? (
+            <View style={styles.aiStatusRow}>
+              <XCircle size={15} color={colors.danger} />
+              <Text style={styles.aiErrorText}>{templatesError}</Text>
+            </View>
+          ) : null}
+          {templates && templates.length === 0 && !templatesError ? (
+            <Text style={styles.aiStatusText}>No templates yet. Create one in Settings.</Text>
+          ) : null}
+          {(templates ?? []).map((template) => (
+            <TouchableOpacity
+              key={template.templateId}
+              style={styles.menuRow}
+              onPress={() => insertTemplate(template)}
+              accessibilityRole="button"
+              accessibilityLabel={`Insert template ${template.title}`}
+            >
+              <Text style={styles.menuLabel}>{template.title}</Text>
+              <Text style={styles.menuSub} numberOfLines={2}>
+                {template.subject ? `${template.subject}: ` : ''}
+                {template.body}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
       </ComposeSheet>
 
       <ComposeSheet visible={accountMenuOpen} onClose={() => setAccountMenuOpen(false)} dismissLabel="Dismiss account menu">
@@ -1055,7 +1340,9 @@ function Keyboard_dismiss(): void {
   }
 }
 
-const styles = StyleSheet.create({
+// Themed: `colors` here is the live palette from ThemeProvider. StyleSheet.create keeps
+// literal style types; makeStyles memoizes per scheme.
+const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: colors.background,
@@ -1193,6 +1480,15 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
   },
   aiButtonText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
+  },
+  assistRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  templateButtonText: {
     color: colors.textSecondary,
     fontSize: typography.fontSizes.sm,
   },
@@ -1336,4 +1632,4 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.heavy,
   },
-});
+}));

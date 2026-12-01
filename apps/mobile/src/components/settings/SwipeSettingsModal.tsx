@@ -1,46 +1,41 @@
 import React, { useEffect, useState } from 'react';
-import {
-  Modal,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
+import { Modal, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import {
-  Archive,
-  ArrowLeft,
-  Check,
-  Mail,
-  Star,
-  Trash2,
-  XCircle,
-} from 'lucide-react-native';
-import { colors } from '../../theme/colors';
+import { Archive, ChevronDown, Clock, Mail, Plus, Star, Trash2, X, XCircle } from 'lucide-react-native';
+import { makeStyles, ThemeColors, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { storage } from '../../lib/storage';
+import { errorText, Prefs, readCachedPrefs, savePrefs } from '../../lib/api-settings';
+import { SheetHeader } from './SettingsPrimitives';
 
+/** Local mirror read by ThreadCard (`{ left, right }`, one action string per side). */
 export const SWIPE_PREFS_STORAGE_KEY = 'quantmail.swipePrefs';
 
-export type SwipeActionValue = 'archive' | 'trash' | 'mark_read' | 'star' | 'none';
+export type SwipeActionValue = 'archive' | 'trash' | 'mark_read' | 'star' | 'snooze' | 'none';
+export type SwipeSide = 'left' | 'right';
 
+/** Ordered actions per side. The first entry is the short swipe, the second the long swipe. */
 export interface SwipePrefs {
-  left: SwipeActionValue;
-  right: SwipeActionValue;
+  left: SwipeActionValue[];
+  right: SwipeActionValue[];
 }
 
+export const MAX_ACTIONS_PER_SIDE = 2;
+
+/** Matches ThreadCard's built-in default (left: archive, right: toggle read). */
 export const DEFAULT_SWIPE_PREFS: SwipePrefs = {
-  left: 'trash',
-  right: 'archive',
+  left: ['archive'],
+  right: ['mark_read'],
 };
+
+type PaletteKey = 'success' | 'danger' | 'accent' | 'secondaryAccent' | 'warning' | 'muted';
 
 interface SwipeActionMeta {
   value: SwipeActionValue;
   label: string;
   description: string;
-  color: string;
+  colorKey: PaletteKey;
   renderIcon: (color: string, size?: number) => React.ReactNode;
 }
 
@@ -48,61 +43,115 @@ export const SWIPE_ACTION_OPTIONS: SwipeActionMeta[] = [
   {
     value: 'archive',
     label: 'Archive',
-    description: 'Move thread out of Inbox into Archive',
-    color: colors.success,
+    description: 'Move the thread out of Inbox',
+    colorKey: 'success',
     renderIcon: (c, s = 16) => <Archive size={s} color={c} />,
   },
   {
     value: 'trash',
     label: 'Trash',
-    description: 'Move thread to Trash',
-    color: colors.danger,
+    description: 'Move the thread to Trash',
+    colorKey: 'danger',
     renderIcon: (c, s = 16) => <Trash2 size={s} color={c} />,
   },
   {
     value: 'mark_read',
-    label: 'Mark read/unread',
-    description: 'Toggle read and unread state',
-    color: colors.accent,
+    label: 'Mark read or unread',
+    description: 'Toggle the read state',
+    colorKey: 'accent',
     renderIcon: (c, s = 16) => <Mail size={s} color={c} />,
   },
   {
     value: 'star',
     label: 'Star',
-    description: 'Toggle star flag on thread',
-    color: colors.secondaryAccent,
+    description: 'Toggle the star',
+    colorKey: 'secondaryAccent',
     renderIcon: (c, s = 16) => <Star size={s} color={c} />,
   },
   {
-    value: 'none',
-    label: 'None',
-    description: 'Disable swipe action for this direction',
-    color: colors.muted,
-    renderIcon: (c, s = 16) => <XCircle size={s} color={c} />,
+    value: 'snooze',
+    label: 'Snooze',
+    description: 'Hide until later',
+    colorKey: 'warning',
+    renderIcon: (c, s = 16) => <Clock size={s} color={c} />,
   },
 ];
 
-export function getSwipeActionLabel(value: string): string {
-  const found = SWIPE_ACTION_OPTIONS.find((opt) => opt.value === value);
-  return found ? found.label : 'None';
+const NONE_META: SwipeActionMeta = {
+  value: 'none',
+  label: 'None',
+  description: 'No action',
+  colorKey: 'muted',
+  renderIcon: (c, s = 16) => <XCircle size={s} color={c} />,
+};
+
+export function swipeActionColor(c: ThemeColors, value: SwipeActionValue): string {
+  return c[metaFor(value).colorKey];
 }
 
-function getSwipeActionMeta(value: SwipeActionValue): SwipeActionMeta {
-  return SWIPE_ACTION_OPTIONS.find((opt) => opt.value === value) || SWIPE_ACTION_OPTIONS[4];
+function metaFor(value: SwipeActionValue): SwipeActionMeta {
+  return SWIPE_ACTION_OPTIONS.find((opt) => opt.value === value) || NONE_META;
 }
 
-export async function loadSwipePrefs(): Promise<SwipePrefs> {
+export function getSwipeActionLabel(value: string | SwipeActionValue[]): string {
+  if (Array.isArray(value)) {
+    return value.length ? value.map((v) => metaFor(v).label).join(', ') : NONE_META.label;
+  }
+  return metaFor(value as SwipeActionValue).label;
+}
+
+/** Accepts the aliases ThreadCard understands so both writers stay interchangeable. */
+function normalizeAction(raw: unknown): SwipeActionValue | null {
+  if (typeof raw !== 'string') return null;
+  const key = raw.toLowerCase().replace(/[^a-z]/g, '');
+  if (key === 'archive') return 'archive';
+  if (key === 'trash' || key === 'delete') return 'trash';
+  if (['read', 'unread', 'markread', 'markunread', 'toggleread', 'readtoggle'].includes(key)) return 'mark_read';
+  if (['star', 'starred', 'flag', 'toggleflag', 'togglestar'].includes(key)) return 'star';
+  if (key === 'snooze') return 'snooze';
+  return null;
+}
+
+function normalizeSide(raw: unknown, fallback: SwipeActionValue[]): SwipeActionValue[] {
+  if (raw === undefined || raw === null) return fallback;
+  const list = Array.isArray(raw) ? raw : [raw];
+  const out: SwipeActionValue[] = [];
+  for (const item of list) {
+    const v = normalizeAction(item);
+    if (v && !out.includes(v)) out.push(v);
+  }
+  // An explicit "none"/empty list is a real choice, not a reason to fall back.
+  return out.slice(0, MAX_ACTIONS_PER_SIDE);
+}
+
+export function normalizeSwipePrefs(raw: unknown): SwipePrefs {
+  if (!raw || typeof raw !== 'object') return DEFAULT_SWIPE_PREFS;
+  const r = raw as { left?: unknown; right?: unknown };
+  return {
+    left: normalizeSide(r.left, DEFAULT_SWIPE_PREFS.left),
+    right: normalizeSide(r.right, DEFAULT_SWIPE_PREFS.right),
+  };
+}
+
+/** Server prefs (`swipeActions`) win; otherwise the cached prefs, then the local ThreadCard mirror. */
+export async function loadSwipePrefs(remote?: Prefs | null): Promise<SwipePrefs> {
   try {
+    const source = remote ?? (await readCachedPrefs());
+    if (source?.swipeActions) return normalizeSwipePrefs(source.swipeActions);
     const raw = await storage.getItem(SWIPE_PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SWIPE_PREFS;
-    const parsed = JSON.parse(raw) as Partial<SwipePrefs>;
-    const validValues = new Set<SwipeActionValue>(['archive', 'trash', 'mark_read', 'star', 'none']);
-    const left = parsed.left && validValues.has(parsed.left) ? parsed.left : DEFAULT_SWIPE_PREFS.left;
-    const right = parsed.right && validValues.has(parsed.right) ? parsed.right : DEFAULT_SWIPE_PREFS.right;
-    return { left, right };
+    return raw ? normalizeSwipePrefs(JSON.parse(raw)) : DEFAULT_SWIPE_PREFS;
   } catch {
     return DEFAULT_SWIPE_PREFS;
   }
+}
+
+/** Writes the local mirror ThreadCard reads, then PUTs `swipeActions` to /v1/prefs. */
+export async function persistSwipePrefs(next: SwipePrefs): Promise<void> {
+  await storage.setItem(
+    SWIPE_PREFS_STORAGE_KEY,
+    JSON.stringify({ left: next.left[0] ?? 'none', right: next.right[0] ?? 'none' })
+  );
+  await savePrefs({ swipeActions: { left: [...next.left], right: [...next.right] } });
 }
 
 export interface SwipeSettingsModalProps {
@@ -112,416 +161,300 @@ export interface SwipeSettingsModalProps {
   onSave: (prefs: SwipePrefs) => void;
 }
 
-export function SwipeSettingsModal({
-  visible,
-  initialPrefs,
-  onClose,
-  onSave,
-}: SwipeSettingsModalProps): React.ReactNode {
+export function SwipeSettingsModal({ visible, initialPrefs, onClose, onSave }: SwipeSettingsModalProps): React.ReactNode {
   const insets = useSafeAreaInsets();
+  const styles = useStyles();
+  const { colors } = useTheme();
   const [prefs, setPrefs] = useState<SwipePrefs>(initialPrefs);
-  const [editingSide, setEditingSide] = useState<'right' | 'left' | null>(null);
+  const [pickerSide, setPickerSide] = useState<SwipeSide | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (visible) {
       setPrefs(initialPrefs);
-      setEditingSide(null);
+      setPickerSide(null);
+      setSaveError(null);
     }
   }, [visible, initialPrefs]);
 
-  const persist = async (next: SwipePrefs) => {
+  const commit = async (next: SwipePrefs) => {
     setPrefs(next);
-    await storage.setItem(SWIPE_PREFS_STORAGE_KEY, JSON.stringify(next));
     onSave(next);
+    setSaveError(null);
+    try {
+      await persistSwipePrefs(next);
+    } catch (err) {
+      setSaveError(`Saved on this device only. ${errorText(err, 'Could not sync to your account.')}`);
+    }
   };
 
-  const handleSelect = async (side: 'left' | 'right', value: SwipeActionValue) => {
-    await Haptics.selectionAsync();
-    const next: SwipePrefs = {
-      ...prefs,
-      [side]: value,
-    };
-    await persist(next);
-    setEditingSide(null);
+  const addAction = (side: SwipeSide, value: SwipeActionValue) => {
+    Haptics.selectionAsync();
+    setPickerSide(null);
+    if (prefs[side].includes(value) || prefs[side].length >= MAX_ACTIONS_PER_SIDE) return;
+    commit({ ...prefs, [side]: [...prefs[side], value] });
   };
 
-  const rightMeta = getSwipeActionMeta(prefs.right);
-  const leftMeta = getSwipeActionMeta(prefs.left);
+  const removeAction = (side: SwipeSide, value: SwipeActionValue) => {
+    Haptics.selectionAsync();
+    commit({ ...prefs, [side]: prefs[side].filter((v) => v !== value) });
+  };
 
-  return (
-    <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
-      <View style={[styles.container, { paddingTop: insets.top }]}>
-        {/* Header matching Notion Mail iOS Swipe Settings */}
-        <View style={styles.header}>
-          <TouchableOpacity
-            style={styles.backButton}
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Back to Settings"
-          >
-            <ArrowLeft size={20} color={colors.text} />
-          </TouchableOpacity>
-          <Text style={styles.headerTitle}>Swipe Settings</Text>
-          <View style={styles.headerSpacer} />
+  const swapOrder = (side: SwipeSide) => {
+    if (prefs[side].length < 2) return;
+    Haptics.selectionAsync();
+    commit({ ...prefs, [side]: [prefs[side][1], prefs[side][0]] });
+  };
+
+  const renderSide = (side: SwipeSide, title: string, hint: string) => {
+    const list = prefs[side];
+    const available = SWIPE_ACTION_OPTIONS.filter((opt) => !list.includes(opt.value));
+    const canAdd = list.length < MAX_ACTIONS_PER_SIDE && available.length > 0;
+    return (
+      <View style={styles.group}>
+        <Text style={styles.groupTitle} accessibilityRole="header">
+          {title}
+        </Text>
+        <Text style={styles.groupHint}>{hint}</Text>
+
+        <View style={styles.card}>
+          {list.length === 0 ? (
+            <View style={styles.actionRow}>
+              <Text style={styles.emptyText}>No action. Swiping does nothing.</Text>
+            </View>
+          ) : (
+            list.map((value, idx) => {
+              const meta = metaFor(value);
+              const tint = colors[meta.colorKey];
+              return (
+                <View key={`${side}-${value}`} style={[styles.actionRow, styles.rowDivider]}>
+                  <View style={[styles.actionTile, { backgroundColor: tint }]}>
+                    {meta.renderIcon('#FFFFFF', 15)}
+                  </View>
+                  <View style={styles.actionTextWrap}>
+                    <Text style={styles.actionTitle}>{meta.label}</Text>
+                    <Text style={styles.actionSubtitle}>{idx === 0 ? 'Short swipe' : 'Long swipe'}</Text>
+                  </View>
+                  {list.length > 1 && idx === 1 ? (
+                    <TouchableOpacity
+                      onPress={() => swapOrder(side)}
+                      style={styles.iconButton}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Make ${meta.label} the short swipe`}
+                    >
+                      <ChevronDown size={16} color={colors.muted} style={{ transform: [{ rotate: '180deg' }] }} />
+                    </TouchableOpacity>
+                  ) : null}
+                  <TouchableOpacity
+                    onPress={() => removeAction(side, value)}
+                    style={styles.iconButton}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${meta.label}`}
+                  >
+                    <X size={16} color={colors.muted} />
+                  </TouchableOpacity>
+                </View>
+              );
+            })
+          )}
+
+          {canAdd ? (
+            <TouchableOpacity
+              style={styles.actionRow}
+              onPress={() => {
+                Haptics.selectionAsync();
+                setPickerSide(pickerSide === side ? null : side);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Add ${title.toLowerCase()} action`}
+            >
+              <View style={styles.addTile}>
+                <Plus size={15} color={colors.accent} />
+              </View>
+              <Text style={styles.addText}>Add action</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
 
+        {pickerSide === side ? (
+          <View style={[styles.card, styles.pickerCard]}>
+            {available.map((opt, idx) => (
+              <TouchableOpacity
+                key={`${side}-pick-${opt.value}`}
+                style={[styles.actionRow, idx < available.length - 1 && styles.rowDivider]}
+                onPress={() => addAction(side, opt.value)}
+                accessibilityRole="button"
+              >
+                <View style={styles.optionIcon}>{opt.renderIcon(colors[opt.colorKey], 16)}</View>
+                <View style={styles.actionTextWrap}>
+                  <Text style={styles.actionTitle}>{opt.label}</Text>
+                  <Text style={styles.actionSubtitle}>{opt.description}</Text>
+                </View>
+              </TouchableOpacity>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
+  const leftFirst = prefs.left[0] ?? 'none';
+  const rightFirst = prefs.right[0] ?? 'none';
+
+  return (
+    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+      <View style={[styles.container, { paddingTop: insets.top > 20 ? 0 : insets.top }]}>
+        <SheetHeader title="Swipe actions" onClose={onClose} actionLabel="Done" onAction={onClose} />
         <ScrollView
-          style={styles.scroll}
           contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 32 }]}
           showsVerticalScrollIndicator={false}
         >
-          {/* Visual Inbox Preview Card */}
-          <View style={styles.previewBox}>
-            <View style={styles.previewHeader}>
-              <Mail size={14} color={colors.accent} />
-              <Text style={styles.previewHeaderText}>Inbox Gesture Preview</Text>
+          <View style={styles.previewRow} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+            <View style={[styles.previewTile, { backgroundColor: swipeActionColor(colors, rightFirst) }]}>
+              {metaFor(rightFirst).renderIcon('#FFFFFF', 16)}
             </View>
-
-            {/* Right swipe preview row */}
-            <View style={styles.previewRowContainer}>
-              <View style={[styles.previewActionTile, { backgroundColor: rightMeta.color }]}>
-                {rightMeta.renderIcon(colors.text, 16)}
-              </View>
-              <View style={styles.previewSkeletonRow}>
-                <View style={styles.previewAvatar} />
-                <View style={styles.previewLines}>
-                  <View style={styles.previewLineShort} />
-                  <View style={styles.previewLineLong} />
-                </View>
-              </View>
+            <View style={styles.previewBody}>
+              <View style={styles.previewLineShort} />
+              <View style={styles.previewLineLong} />
             </View>
-
-            {/* Left swipe preview row */}
-            <View style={styles.previewRowContainer}>
-              <View style={styles.previewSkeletonRow}>
-                <View style={styles.previewAvatar} />
-                <View style={styles.previewLines}>
-                  <View style={styles.previewLineShort} />
-                  <View style={styles.previewLineLong} />
-                </View>
-              </View>
-              <View style={[styles.previewActionTile, { backgroundColor: leftMeta.color }]}>
-                {leftMeta.renderIcon(colors.text, 16)}
-              </View>
+            <View style={[styles.previewTile, { backgroundColor: swipeActionColor(colors, leftFirst) }]}>
+              {metaFor(leftFirst).renderIcon('#FFFFFF', 16)}
             </View>
           </View>
 
-          {/* Right Swipe Group */}
-          <View style={styles.group}>
-            <View style={styles.groupHeaderRow}>
-              <Text style={styles.groupTitle}>Right swipe</Text>
-              <Text style={styles.groupHint}>Swipe left to right</Text>
-            </View>
+          {saveError ? <Text style={styles.errorText}>{saveError}</Text> : null}
 
-            <TouchableOpacity
-              style={[styles.activeActionPill, editingSide === 'right' && styles.activeActionPillExpanded]}
-              onPress={() => {
-                Haptics.selectionAsync();
-                setEditingSide(editingSide === 'right' ? null : 'right');
-              }}
-              activeOpacity={0.75}
-            >
-              <View style={[styles.actionColorDot, { backgroundColor: rightMeta.color }]} />
-              <View style={styles.actionIconWrap}>{rightMeta.renderIcon(rightMeta.color, 17)}</View>
-              <View style={styles.actionTextWrap}>
-                <Text style={styles.actionTitle}>{rightMeta.label}</Text>
-                <Text style={styles.actionSubtitle}>{rightMeta.description}</Text>
-              </View>
-              <Text style={styles.changeText}>{editingSide === 'right' ? 'Done' : 'Change'}</Text>
-            </TouchableOpacity>
-
-            {(editingSide === 'right' || editingSide === null) && (
-              <View style={styles.optionsCard}>
-                {SWIPE_ACTION_OPTIONS.map((opt, idx) => {
-                  const selected = prefs.right === opt.value;
-                  return (
-                    <TouchableOpacity
-                      key={`right-${opt.value}`}
-                      style={[
-                        styles.optionRow,
-                        idx < SWIPE_ACTION_OPTIONS.length - 1 && styles.optionRowDivider,
-                        selected && styles.optionRowSelected,
-                      ]}
-                      onPress={() => handleSelect('right', opt.value)}
-                      activeOpacity={0.7}
-                    >
-                      <View style={[styles.optionIconCircle, { borderColor: opt.color + '44' }]}>
-                        {opt.renderIcon(opt.color, 15)}
-                      </View>
-                      <View style={styles.optionTextWrap}>
-                        <Text style={styles.optionLabel}>{opt.label}</Text>
-                        <Text style={styles.optionDescription}>{opt.description}</Text>
-                      </View>
-                      {selected ? <Check size={18} color={colors.accent} /> : null}
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-            )}
-          </View>
-
-          {/* Left Swipe Group */}
-          <View style={styles.group}>
-            <View style={styles.groupHeaderRow}>
-              <Text style={styles.groupTitle}>Left swipe</Text>
-              <Text style={styles.groupHint}>Swipe right to left</Text>
-            </View>
-
-            <TouchableOpacity
-              style={[styles.activeActionPill, editingSide === 'left' && styles.activeActionPillExpanded]}
-              onPress={() => {
-                Haptics.selectionAsync();
-                setEditingSide(editingSide === 'left' ? null : 'left');
-              }}
-              activeOpacity={0.75}
-            >
-              <View style={[styles.actionColorDot, { backgroundColor: leftMeta.color }]} />
-              <View style={styles.actionIconWrap}>{leftMeta.renderIcon(leftMeta.color, 17)}</View>
-              <View style={styles.actionTextWrap}>
-                <Text style={styles.actionTitle}>{leftMeta.label}</Text>
-                <Text style={styles.actionSubtitle}>{leftMeta.description}</Text>
-              </View>
-              <Text style={styles.changeText}>{editingSide === 'left' ? 'Done' : 'Change'}</Text>
-            </TouchableOpacity>
-
-            {(editingSide === 'left' || editingSide === null) && (
-              <View style={styles.optionsCard}>
-                {SWIPE_ACTION_OPTIONS.map((opt, idx) => {
-                  const selected = prefs.left === opt.value;
-                  return (
-                    <TouchableOpacity
-                      key={`left-${opt.value}`}
-                      style={[
-                        styles.optionRow,
-                        idx < SWIPE_ACTION_OPTIONS.length - 1 && styles.optionRowDivider,
-                        selected && styles.optionRowSelected,
-                      ]}
-                      onPress={() => handleSelect('left', opt.value)}
-                      activeOpacity={0.7}
-                    >
-                      <View style={[styles.optionIconCircle, { borderColor: opt.color + '44' }]}>
-                        {opt.renderIcon(opt.color, 15)}
-                      </View>
-                      <View style={styles.optionTextWrap}>
-                        <Text style={styles.optionLabel}>{opt.label}</Text>
-                        <Text style={styles.optionDescription}>{opt.description}</Text>
-                      </View>
-                      {selected ? <Check size={18} color={colors.accent} /> : null}
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-            )}
-          </View>
+          {renderSide('right', 'Swipe right', 'Drag a message from left to right.')}
+          {renderSide('left', 'Swipe left', 'Drag a message from right to left.')}
         </ScrollView>
       </View>
     </Modal>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((c) => ({
   container: {
     flex: 1,
-    backgroundColor: colors.background,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.base,
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  backButton: {
-    width: 38,
-    height: 38,
-    borderRadius: radii.full,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  headerTitle: {
-    fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.text,
-  },
-  headerSpacer: {
-    width: 38,
-  },
-  scroll: {
-    flex: 1,
+    backgroundColor: c.background,
   },
   scrollContent: {
     padding: spacing.base,
     gap: spacing.xl,
   },
-  previewBox: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.xl,
-    padding: spacing.base,
-    gap: spacing.sm,
-  },
-  previewHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginBottom: spacing.xs,
-  },
-  previewHeaderText: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.textSecondary,
-  },
-  previewRowContainer: {
+  previewRow: {
     flexDirection: 'row',
     alignItems: 'stretch',
-    backgroundColor: colors.background,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.md,
+    backgroundColor: c.surface,
+    borderRadius: radii.lg,
     overflow: 'hidden',
+    minHeight: 64,
   },
-  previewActionTile: {
-    width: 52,
+  previewTile: {
+    width: 56,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  previewSkeletonRow: {
+  previewBody: {
     flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
+    justifyContent: 'center',
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md,
-    gap: spacing.sm,
-  },
-  previewAvatar: {
-    width: 24,
-    height: 24,
-    borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
-  },
-  previewLines: {
-    flex: 1,
     gap: spacing.xs,
   },
   previewLineShort: {
-    width: '42%',
+    width: '40%',
     height: 8,
     borderRadius: radii.xs,
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: c.surfaceActive,
   },
   previewLineLong: {
-    width: '86%',
+    width: '85%',
     height: 8,
     borderRadius: radii.xs,
-    backgroundColor: colors.surface,
+    backgroundColor: c.surfaceHover,
   },
   group: {
-    gap: spacing.sm,
-  },
-  groupHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.xs,
+    gap: spacing.xs,
   },
   groupTitle: {
-    fontSize: typography.fontSizes.sm,
+    fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.semibold,
-    color: colors.textSecondary,
+    color: c.text,
+    paddingHorizontal: spacing.xs,
   },
   groupHint: {
     fontSize: typography.fontSizes.xs,
-    color: colors.muted,
+    color: c.muted,
+    paddingHorizontal: spacing.xs,
+    marginBottom: spacing.xs,
   },
-  activeActionPill: {
+  card: {
+    backgroundColor: c.surface,
+    borderRadius: radii.lg,
+    overflow: 'hidden',
+  },
+  pickerCard: {
+    marginTop: spacing.sm,
+    borderWidth: 1,
+    borderColor: c.border,
+  },
+  actionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
     paddingHorizontal: spacing.base,
     paddingVertical: spacing.md,
-    gap: spacing.sm,
+    gap: spacing.md,
+    minHeight: 52,
   },
-  activeActionPillExpanded: {
-    borderColor: colors.accent,
+  rowDivider: {
+    borderBottomWidth: 1,
+    borderBottomColor: c.borderSubtle,
   },
-  actionColorDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  actionIconWrap: {
+  actionTile: {
     width: 28,
+    height: 28,
+    borderRadius: radii.md,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  addTile: {
+    width: 28,
+    height: 28,
+    borderRadius: radii.md,
+    backgroundColor: c.accentSubtle,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  optionIcon: {
+    width: 28,
+    alignItems: 'center',
   },
   actionTextWrap: {
     flex: 1,
   },
   actionTitle: {
     fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
+    color: c.text,
   },
   actionSubtitle: {
     fontSize: typography.fontSizes.xs,
-    color: colors.muted,
+    color: c.muted,
     marginTop: 1,
   },
-  changeText: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.accent,
+  addText: {
+    fontSize: typography.fontSizes.base,
+    color: c.accent,
+    fontWeight: typography.fontWeights.medium,
   },
-  optionsCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    overflow: 'hidden',
-  },
-  optionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: spacing.base,
-    paddingVertical: spacing.md,
-    gap: spacing.md,
-  },
-  optionRowDivider: {
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  optionRowSelected: {
-    backgroundColor: colors.accentSubtle,
-  },
-  optionIconCircle: {
-    width: 32,
-    height: 32,
-    borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  optionTextWrap: {
-    flex: 1,
-  },
-  optionLabel: {
+  emptyText: {
     fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
+    color: c.muted,
   },
-  optionDescription: {
+  iconButton: {
+    padding: spacing.xs,
+  },
+  errorText: {
     fontSize: typography.fontSizes.xs,
-    color: colors.muted,
-    marginTop: 1,
+    color: c.danger,
+    paddingHorizontal: spacing.xs,
   },
-});
+}));

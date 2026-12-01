@@ -1,8 +1,13 @@
-import React from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
-import { colors } from '../../theme/colors';
+import React, { useEffect, useRef, useState } from 'react';
+import { Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { makeStyles, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { isValidEmail } from '../../lib/mail-utils';
+
+export interface RecipientSuggestion {
+  email: string;
+  name?: string;
+}
 
 export interface RecipientFieldProps {
   label: string;
@@ -12,7 +17,11 @@ export interface RecipientFieldProps {
   onInputChange: (text: string) => void;
   autoFocus?: boolean;
   disabled?: boolean;
+  /** Optional contact lookup. Called (debounced) with the current input text. */
+  suggest?: (query: string) => Promise<RecipientSuggestion[]>;
 }
+
+const SUGGEST_DEBOUNCE_MS = 200;
 
 export function uniqueAddresses(values: string[]): string[] {
   const seen = new Set<string>();
@@ -39,116 +48,226 @@ export function RecipientField({
   onInputChange,
   autoFocus,
   disabled,
+  suggest,
 }: RecipientFieldProps): React.ReactNode {
+  const styles = useStyles();
+  const { colors } = useTheme();
+  const [suggestions, setSuggestions] = useState<RecipientSuggestion[]>([]);
+  const requestSeq = useRef(0);
+  // Suppress commit-on-blur while a suggestion tap is in flight.
+  const pickingRef = useRef(false);
+
+  useEffect(() => {
+    const query = input.trim();
+    if (!suggest || query.length < 1) {
+      setSuggestions([]);
+      return;
+    }
+    const seq = ++requestSeq.current;
+    const timer = setTimeout(() => {
+      suggest(query)
+        .then((list) => {
+          if (seq !== requestSeq.current) return;
+          const taken = new Set(values.map((v) => v.toLowerCase()));
+          setSuggestions(list.filter((s) => !taken.has(s.email.toLowerCase())).slice(0, 6));
+        })
+        .catch(() => {
+          // Autocomplete is best-effort; manual entry still works.
+          if (seq === requestSeq.current) setSuggestions([]);
+        });
+    }, SUGGEST_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [input, suggest, values]);
+
   const commit = (raw: string): void => {
     const parts = splitAddresses(raw);
     if (parts.length > 0) onChange(uniqueAddresses([...values, ...parts]));
     onInputChange('');
+    setSuggestions([]);
+  };
+
+  const pick = (s: RecipientSuggestion): void => {
+    pickingRef.current = false;
+    requestSeq.current += 1;
+    onChange(uniqueAddresses([...values, s.email]));
+    onInputChange('');
+    setSuggestions([]);
   };
 
   return (
-    <View style={styles.row}>
-      <Text style={styles.label}>{label}</Text>
-      <View style={styles.body}>
-        {values.map((value) => {
-          const valid = isValidEmail(value);
-          return (
-            <TouchableOpacity
-              key={value}
-              style={[styles.chip, !valid && styles.chipInvalid]}
-              onPress={() => onChange(values.filter((candidate) => candidate !== value))}
-              disabled={disabled}
-              accessibilityRole="button"
-              accessibilityLabel={`${valid ? 'Remove' : 'Remove invalid address'} ${value}`}
-            >
-              <Text style={[styles.chipText, !valid && styles.chipTextInvalid]} numberOfLines={1}>
-                {value}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-        <TextInput
-          value={input}
-          onChangeText={(text: string) => {
-            if (/[,;\s]$/.test(text) && text.trim().length > 0) {
-              commit(text);
-            } else {
-              onInputChange(text);
-            }
-          }}
-          onBlur={() => {
-            if (input.trim().length > 0) commit(input);
-          }}
-          onSubmitEditing={() => {
-            if (input.trim().length > 0) commit(input);
-          }}
-          onKeyPress={(event: any) => {
-            if (event?.nativeEvent?.key === 'Backspace' && input.length === 0 && values.length > 0) {
-              onChange(values.slice(0, -1));
-            }
-          }}
-          placeholder={values.length === 0 ? 'Add an email' : ''}
-          placeholderTextColor={colors.muted}
-          style={styles.input}
-          keyboardType="email-address"
-          autoCapitalize="none"
-          autoCorrect={false}
-          autoFocus={autoFocus}
-          editable={!disabled}
-          blurOnSubmit={false}
-          returnKeyType="next"
-          accessibilityLabel={label}
-        />
+    <View>
+      <View style={styles.row}>
+        <Text style={styles.label}>{label}</Text>
+        <View style={styles.body}>
+          {values.map((value) => {
+            const valid = isValidEmail(value);
+            return (
+              <TouchableOpacity
+                key={value}
+                style={[styles.chip, !valid && styles.chipInvalid]}
+                onPress={() => onChange(values.filter((candidate) => candidate !== value))}
+                disabled={disabled}
+                accessibilityRole="button"
+                accessibilityLabel={`${valid ? 'Remove' : 'Remove invalid address'} ${value}`}
+              >
+                <Text style={[styles.chipText, !valid && styles.chipTextInvalid]} numberOfLines={1}>
+                  {value}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+          <TextInput
+            value={input}
+            onChangeText={(text: string) => {
+              if (/[,;\s]$/.test(text) && text.trim().length > 0) {
+                commit(text);
+              } else {
+                onInputChange(text);
+              }
+            }}
+            onBlur={() => {
+              if (pickingRef.current) return;
+              if (input.trim().length > 0) commit(input);
+            }}
+            onSubmitEditing={() => {
+              if (input.trim().length > 0) commit(input);
+            }}
+            onKeyPress={(event: any) => {
+              if (event?.nativeEvent?.key === 'Backspace' && input.length === 0 && values.length > 0) {
+                onChange(values.slice(0, -1));
+              }
+            }}
+            placeholder={values.length === 0 ? 'Add an email' : ''}
+            placeholderTextColor={colors.muted}
+            style={styles.input}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoCorrect={false}
+            autoFocus={autoFocus}
+            editable={!disabled}
+            blurOnSubmit={false}
+            returnKeyType="next"
+            accessibilityLabel={label}
+          />
+        </View>
       </View>
+      {suggestions.length > 0 ? (
+        <View style={styles.suggestList} accessibilityRole="menu">
+          {suggestions.map((s) => (
+            <TouchableOpacity
+              key={s.email}
+              style={styles.suggestRow}
+              onPressIn={() => {
+                pickingRef.current = true;
+              }}
+              onPress={() => pick(s)}
+              accessibilityRole="menuitem"
+              accessibilityLabel={`Add ${s.name ? `${s.name}, ` : ''}${s.email}`}
+            >
+              <View style={styles.avatar}>
+                <Text style={styles.avatarText}>{(s.name || s.email).charAt(0).toUpperCase()}</Text>
+              </View>
+              <View style={styles.suggestTextCol}>
+                {s.name ? (
+                  <Text style={styles.suggestName} numberOfLines={1}>
+                    {s.name}
+                  </Text>
+                ) : null}
+                <Text style={styles.suggestEmail} numberOfLines={1}>
+                  {s.email}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          ))}
+        </View>
+      ) : null}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((c) => ({
   row: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
+    flexDirection: 'row' as const,
+    alignItems: 'flex-start' as const,
     paddingVertical: spacing.xs,
     minHeight: 40,
   },
   label: {
     width: 40,
-    color: colors.muted,
+    color: c.muted,
     fontSize: typography.fontSizes.base,
     paddingTop: spacing.sm,
   },
   body: {
     flex: 1,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
+    flexDirection: 'row' as const,
+    flexWrap: 'wrap' as const,
+    alignItems: 'center' as const,
     gap: spacing.xs,
   },
   chip: {
     paddingHorizontal: spacing.sm,
     paddingVertical: 3,
     borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: c.surfaceElevated,
     borderWidth: 1,
-    borderColor: colors.surfaceElevated,
+    borderColor: c.surfaceElevated,
     maxWidth: 260,
   },
   chipInvalid: {
-    borderColor: colors.danger,
-    backgroundColor: colors.dangerSubtle,
+    borderColor: c.danger,
+    backgroundColor: c.dangerSubtle,
   },
   chipText: {
-    color: colors.text,
+    color: c.text,
     fontSize: typography.fontSizes.base,
   },
   chipTextInvalid: {
-    color: colors.danger,
+    color: c.danger,
   },
   input: {
     flexGrow: 1,
     minWidth: 120,
-    color: colors.text,
+    color: c.text,
     fontSize: typography.fontSizes.base,
     paddingVertical: spacing.sm,
   },
-});
+  suggestList: {
+    marginLeft: 40,
+    marginBottom: spacing.xs,
+    borderRadius: radii.md,
+    backgroundColor: c.surfaceElevated,
+    overflow: 'hidden' as const,
+  },
+  suggestRow: {
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.sm,
+  },
+  avatar: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: c.surface,
+    alignItems: 'center' as const,
+    justifyContent: 'center' as const,
+  },
+  avatarText: {
+    color: c.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: '600' as const,
+  },
+  suggestTextCol: {
+    flex: 1,
+  },
+  suggestName: {
+    color: c.text,
+    fontSize: typography.fontSizes.base,
+  },
+  suggestEmail: {
+    color: c.muted,
+    fontSize: typography.fontSizes.sm,
+  },
+}));

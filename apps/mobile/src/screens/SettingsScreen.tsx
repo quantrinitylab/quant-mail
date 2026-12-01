@@ -1,8 +1,8 @@
 /**
- * QuantMail Sovereign Mobile Client - SettingsScreen
- * Notion Mail iOS parity settings grouped by:
- *   Account, Mail, Swipe actions, Notifications, Feedback, About/version, Log out.
- * Real API & storage only. Strict Obsidian palette and zero emojis.
+ * QuantMail Mobile - Settings
+ * Account switcher, mail preferences synced to /v1/prefs, appearance, notifications, support,
+ * data export, server endpoint and sign out. Every action calls the real API and reports
+ * failures inline; nothing is faked locally.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -13,7 +13,6 @@ import {
   Platform,
   RefreshControl,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
@@ -21,34 +20,48 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
-import * as Haptics from 'expo-haptics';
 import {
   Bell,
   Check,
+  Clock,
   FileText,
+  Globe,
   HelpCircle,
   Info,
   Mail,
   Moon,
-  Plus,
   Server,
-  ShieldCheck,
+  Shield,
   Sliders,
-  Trash2,
-  User,
+  Tag,
+  UserPlus,
   Users,
-  X,
 } from 'lucide-react-native';
-import { colors } from '../theme/colors';
+import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account } from '../types';
-import { apiClient, UserProfile } from '../lib/api-client';
+import { Account, AccountProvider } from '../types';
+import { apiClient, DEFAULT_API_BASE_URL, UserProfile } from '../lib/api-client';
 import { storage } from '../lib/storage';
-import { avatarColor, errorMessage, initialsFor } from '../lib/mail-utils';
+import { avatarColor, initialsFor, rn } from '../lib/mail-utils';
 import {
+  errorText,
+  exportData,
+  fetchMe,
+  fetchPrefs,
+  listAccounts,
+  logout,
+  NotificationMode,
+  Prefs,
+  readCachedPrefs,
+  resumeAccount,
+  savePrefs,
+} from '../lib/api-settings';
+import {
+  InlineState,
   ObsidianSwitch,
   SettingsRow,
   SettingsSection,
+  SheetHeader,
 } from '../components/settings/SettingsPrimitives';
 import {
   DEFAULT_SWIPE_PREFS,
@@ -57,825 +70,660 @@ import {
   SwipePrefs,
   SwipeSettingsModal,
 } from '../components/settings/SwipeSettingsModal';
-import {
-  APP_VERSION_LABEL,
-  FeedbackSheetModal,
-} from '../components/settings/FeedbackSheetModal';
-import { DisconnectModal } from '../components/settings/DisconnectModal';
+import { THEME_LABELS, ThemeModal } from '../components/settings/ThemeModal';
+import { normalizeNotificationPrefs, NotificationsModal } from '../components/settings/NotificationsModal';
+import { LabelsModal } from '../components/settings/LabelsModal';
+import { BlockedSendersModal } from '../components/settings/BlockedSendersModal';
+import { APP_VERSION_LABEL, FeedbackSheetModal } from '../components/settings/FeedbackSheetModal';
+import { AddAccountModal } from '../components/settings/AddAccountModal';
 import { AccountScreen } from './AccountScreen';
 
-const NOTIFICATION_PREFS_KEY = 'quantmail.notificationPrefs';
-const SIGNATURE_PREFS_KEY = 'quantmail.signaturePrefs';
-const THEME_PREF_KEY = 'quantmail.themePref';
+type SheetName =
+  | 'swipe'
+  | 'theme'
+  | 'notifications'
+  | 'labels'
+  | 'blocked'
+  | 'feedback'
+  | 'addAccount'
+  | 'accounts'
+  | 'server'
+  | null;
 
-type ObsidianThemeChoice = 'OBSIDIAN_PURE' | 'INDUSTRIAL_DIM';
+type HealthState =
+  | { state: 'idle' }
+  | { state: 'checking' }
+  | { state: 'ok'; message: string }
+  | { state: 'error'; message: string };
 
-interface NotificationPrefs {
-  pushEnabled: boolean;
-  primaryOnly: boolean;
-  securityAlerts: boolean;
-}
-
-interface SignaturePrefs {
-  defaultSignatureEnabled: boolean;
-  perAccount: Record<string, string>;
-}
-
-const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
-  pushEnabled: true,
-  primaryOnly: true,
-  securityAlerts: true,
+const NOTIFICATION_MODE_LABELS: Record<NotificationMode, string> = {
+  all: 'All new mail',
+  primary: 'Primary only',
+  senders: 'Selected senders',
+  none: 'None',
 };
 
-const DEFAULT_SIGNATURE_PREFS: SignaturePrefs = {
-  defaultSignatureEnabled: true,
-  perAccount: {},
-};
+const UNDO_SEND_OPTIONS = [0, 5, 10, 20, 30];
+const DEFAULT_UNDO_SECONDS = 5;
+const SERVER_URL_PATTERN = /^https?:\/\/[^\s/]+/i;
+
+export function providerLabel(provider: AccountProvider): string {
+  if (provider === 'GMAIL') return 'Gmail';
+  if (provider === 'OUTLOOK') return 'Outlook';
+  if (provider === 'IMAP' || provider === 'CUSTOM') return 'IMAP';
+  return 'QuantMail';
+}
+
+function accountSubtitle(account: Account): string {
+  const provider = providerLabel(account.provider);
+  if (account.status === 'ERROR') return `${provider} · Needs attention`;
+  if (account.status === 'PAUSED') return `${provider} · Paused`;
+  if (account.status === 'SYNCING') return `${provider} · Syncing`;
+  return provider;
+}
+
+function undoLabel(seconds: number): string {
+  return seconds === 0 ? 'Off' : `${seconds} seconds`;
+}
+
+function hostOf(url: string): string {
+  return url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+}
 
 export const SettingsScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
+  const styles = useStyles();
+  const { colors, prefs: themePrefs } = useTheme();
 
-  // Real data state
+  const [profile, setProfile] = useState<UserProfile | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  // Persisted preferences
+  const [activeAccountId, setActiveAccountIdState] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<Prefs>({});
   const [swipePrefs, setSwipePrefs] = useState<SwipePrefs>(DEFAULT_SWIPE_PREFS);
-  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPrefs>(
-    DEFAULT_NOTIFICATION_PREFS
-  );
-  const [signaturePrefs, setSignaturePrefs] = useState<SignaturePrefs>(DEFAULT_SIGNATURE_PREFS);
-  const [themeChoice, setThemeChoice] = useState<ObsidianThemeChoice>('OBSIDIAN_PURE');
-  const [customServerUrl, setCustomServerUrl] = useState<string>('');
-  const [healthStatus, setHealthStatus] = useState<string | null>(null);
-  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [customServerUrl, setCustomServerUrlState] = useState<string | null>(null);
 
-  // Modals (in-file modals where navigation routes do not exist)
-  const [swipeModalOpen, setSwipeModalOpen] = useState(false);
-  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
-  const [accountModalOpen, setAccountModalOpen] = useState(false);
-  const [accountModalStartConnect, setAccountModalStartConnect] = useState(false);
-  const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
-  const [signatureModalOpen, setSignatureModalOpen] = useState(false);
-  const [serverModalOpen, setServerModalOpen] = useState(false);
-  const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Disconnect confirmation state
-  const [disconnectOpen, setDisconnectOpen] = useState(false);
-  const [isDisconnecting, setIsDisconnecting] = useState(false);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [accountNotice, setAccountNotice] = useState<string | null>(null);
+  const [savingPref, setSavingPref] = useState<string | null>(null);
+  const [prefError, setPrefError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
 
-  // Signature draft
-  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
-  const [signatureDraft, setSignatureDraft] = useState<string>('');
+  const [sheet, setSheet] = useState<SheetName>(null);
+  const [serverDraft, setServerDraft] = useState('');
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [serverSaving, setServerSaving] = useState(false);
+  const [health, setHealth] = useState<HealthState>({ state: 'idle' });
 
-  const loadSettingsState = useCallback(async (isInitial = false) => {
-    if (isInitial) setLoading(true);
+  const load = useCallback(async (mode: 'initial' | 'refresh' | 'silent') => {
+    if (mode === 'refresh') setRefreshing(true);
     try {
-      const [storedActiveId, storedSwipe, rawNotif, rawSig, rawTheme, savedUrl] =
-        await Promise.all([
-          storage.getActiveAccountId(),
-          loadSwipePrefs(),
-          storage.getItem(NOTIFICATION_PREFS_KEY),
-          storage.getItem(SIGNATURE_PREFS_KEY),
-          storage.getItem(THEME_PREF_KEY),
-          storage.getCustomServerUrl(),
-        ]);
-
-      setSwipePrefs(storedSwipe);
-      if (savedUrl) setCustomServerUrl(savedUrl);
-      if (rawTheme === 'OBSIDIAN_PURE' || rawTheme === 'INDUSTRIAL_DIM') {
-        setThemeChoice(rawTheme);
-      }
-
-      if (rawNotif) {
-        try {
-          setNotificationPrefs({ ...DEFAULT_NOTIFICATION_PREFS, ...JSON.parse(rawNotif) });
-        } catch {
-          // Keep defaults
-        }
-      }
-      if (rawSig) {
-        try {
-          setSignaturePrefs({ ...DEFAULT_SIGNATURE_PREFS, ...JSON.parse(rawSig) });
-        } catch {
-          // Keep defaults
-        }
-      }
-
-      const [remoteAccounts, me] = await Promise.all([
-        apiClient.getAccounts().catch(async () => storage.getAccounts()),
-        apiClient.getMe().catch(() => null),
+      // Paint from the local mirror first, then replace with server data.
+      const [cachedProfile, cachedAccounts, activeId, cachedPrefs, savedUrl] = await Promise.all([
+        storage.getUserProfile<UserProfile>(),
+        storage.getAccounts(),
+        storage.getActiveAccountId(),
+        readCachedPrefs(),
+        storage.getCustomServerUrl(),
       ]);
-
-      setAccounts(remoteAccounts);
-      if (remoteAccounts.length > 0) {
-        await storage.saveAccounts(remoteAccounts);
+      if (cachedProfile) setProfile(cachedProfile);
+      setAccounts(cachedAccounts);
+      setActiveAccountIdState(activeId);
+      setCustomServerUrlState(savedUrl && savedUrl.trim() ? savedUrl.trim() : null);
+      if (mode === 'initial') {
+        setPrefs(cachedPrefs);
+        setSwipePrefs(await loadSwipePrefs(cachedPrefs));
       }
-      setUserProfile(me);
 
-      const resolvedActive =
-        (storedActiveId && remoteAccounts.some((a) => a.accountId === storedActiveId)
-          ? storedActiveId
-          : remoteAccounts[0]?.accountId) || null;
-      setActiveAccountId(resolvedActive);
+      const [meRes, accountsRes, prefsRes] = await Promise.allSettled([fetchMe(), listAccounts(), fetchPrefs()]);
+      const failures: unknown[] = [];
+
+      if (meRes.status === 'fulfilled') setProfile(meRes.value);
+      else failures.push(meRes.reason);
+
+      if (accountsRes.status === 'fulfilled') {
+        const list = accountsRes.value;
+        setAccounts(list);
+        await storage.saveAccounts(list);
+        if (!list.some((a) => a.accountId === activeId)) {
+          const nextId = list[0]?.accountId ?? null;
+          await storage.setActiveAccountId(nextId);
+          setActiveAccountIdState(nextId);
+        }
+      } else {
+        failures.push(accountsRes.reason);
+      }
+
+      if (prefsRes.status === 'fulfilled') {
+        setPrefs(prefsRes.value);
+        setSwipePrefs(await loadSwipePrefs(prefsRes.value));
+      } else {
+        failures.push(prefsRes.reason);
+      }
+
+      setLoadError(
+        failures.length > 0
+          ? `${errorText(failures[0], 'Could not reach QuantMail.')} Showing settings saved on this device.`
+          : null
+      );
+    } catch (err) {
+      setLoadError(errorText(err, 'Could not load settings.'));
     } finally {
-      if (isInitial) setLoading(false);
+      setInitialLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    loadSettingsState(true);
-  }, [loadSettingsState]);
+    load('initial');
+  }, [load]);
 
-  const onRefresh = async () => {
-    setRefreshing(true);
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    await loadSettingsState(false);
-    setRefreshing(false);
-  };
+  const closeSheet = () => setSheet(null);
 
-  const activeAccount =
-    accounts.find((a) => a.accountId === activeAccountId) || accounts[0] || null;
+  const activeAccount = accounts.find((a) => a.accountId === activeAccountId) ?? accounts[0] ?? null;
+  const notificationPrefs = normalizeNotificationPrefs(prefs.notifications);
+  const undoSeconds = typeof prefs.undoSendSeconds === 'number' ? prefs.undoSendSeconds : DEFAULT_UNDO_SECONDS;
+  const displayName = profile?.displayName || activeAccount?.displayName || 'QuantMail';
+  const primaryEmail = profile?.email || activeAccount?.email || '';
 
-  const profileName =
-    activeAccount?.displayName || userProfile?.displayName || 'QuantMail Account';
-  const profileEmail =
-    activeAccount?.email || userProfile?.email || 'No connected address';
-  const profileInitials = initialsFor(
-    activeAccount?.displayName || activeAccount?.email || userProfile?.email || 'QM'
-  );
-  const profileBadgeColor = avatarColor(profileEmail);
+  // --------------------------------------------------------------------------
+  // Accounts
+  // --------------------------------------------------------------------------
 
-  const persistNotificationPrefs = async (next: NotificationPrefs) => {
-    setNotificationPrefs(next);
-    await storage.setItem(NOTIFICATION_PREFS_KEY, JSON.stringify(next));
-  };
-
-  const persistSignaturePrefs = async (next: SignaturePrefs) => {
-    setSignaturePrefs(next);
-    await storage.setItem(SIGNATURE_PREFS_KEY, JSON.stringify(next));
-  };
-
-  const handleToggleDefaultSignature = async (enabled: boolean) => {
-    await Haptics.selectionAsync();
-    await persistSignaturePrefs({
-      ...signaturePrefs,
-      defaultSignatureEnabled: enabled,
-    });
-  };
-
-  const openSignatureEditor = () => {
-    const targetAccId = activeAccount?.accountId || accounts[0]?.accountId || null;
-    setEditingAccountId(targetAccId);
-    setSignatureDraft(
-      (targetAccId && signaturePrefs.perAccount[targetAccId]) ||
-        'Sent from QuantMail'
-    );
-    setSignatureModalOpen(true);
-  };
-
-  const handleSaveSignatureDraft = async () => {
-    if (!editingAccountId) return;
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    await persistSignaturePrefs({
-      ...signaturePrefs,
-      perAccount: {
-        ...signaturePrefs.perAccount,
-        [editingAccountId]: signatureDraft,
-      },
-    });
-    setSignatureModalOpen(false);
-  };
-
-  const handleSelectTheme = async (choice: ObsidianThemeChoice) => {
-    await Haptics.selectionAsync();
-    setThemeChoice(choice);
-    await storage.setItem(THEME_PREF_KEY, choice);
-    setThemeModalOpen(false);
-  };
-
-  const handleSaveServerUrl = async () => {
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+  const switchAccount = async (account: Account) => {
+    if (switchingId || account.accountId === activeAccount?.accountId) return;
+    setSwitchingId(account.accountId);
+    setAccountNotice(null);
     try {
-      const cleaned = customServerUrl.trim();
-      await storage.setCustomServerUrl(cleaned || null);
-      apiClient.setBaseUrl(cleaned || null);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert(
-        'Server Endpoint Saved',
-        cleaned
-          ? `Requests will route to ${cleaned}`
-          : 'Reverted to default loopback routing.'
-      );
-    } catch {
-      Alert.alert('Storage Error', 'Could not persist server endpoint.');
+      await storage.setActiveAccountId(account.accountId);
+      setActiveAccountIdState(account.accountId);
+      try {
+        const resumed = await resumeAccount(account.accountId);
+        if (resumed) {
+          setAccounts((prev) => prev.map((a) => (a.accountId === resumed.accountId ? { ...a, ...resumed } : a)));
+        }
+      } catch (err) {
+        setAccountNotice(`Switched to ${account.email}, but sync could not resume: ${errorText(err)}`);
+      }
+    } catch (err) {
+      setAccountNotice(errorText(err, 'Could not switch accounts.'));
+    } finally {
+      setSwitchingId(null);
     }
   };
 
-  const handlePingHealth = async () => {
-    setCheckingHealth(true);
-    setHealthStatus(null);
+  const handleAccountConnected = (account: Account) => {
+    setSheet(null);
+    setAccounts((prev) => [account, ...prev.filter((a) => a.accountId !== account.accountId)]);
+    setActiveAccountIdState(account.accountId);
+    setAccountNotice(null);
+    load('silent');
+  };
+
+  const closeAccountManager = () => {
+    setSheet(null);
+    load('silent');
+  };
+
+  // --------------------------------------------------------------------------
+  // Preferences
+  // --------------------------------------------------------------------------
+
+  const updatePref = async (key: string, patch: Prefs) => {
+    const previous = prefs;
+    setPrefs((p) => ({ ...p, ...patch }));
+    setSavingPref(key);
+    setPrefError(null);
+    try {
+      const merged = await savePrefs(patch);
+      setPrefs(merged);
+    } catch (err) {
+      setPrefs(previous);
+      setPrefError(errorText(err, 'Could not save this setting.'));
+    } finally {
+      setSavingPref(null);
+    }
+  };
+
+  const pickUndoSend = () => {
+    Alert.alert('Undo send', 'How long QuantMail holds a message before sending it.', [
+      ...UNDO_SEND_OPTIONS.map((seconds) => ({
+        text: seconds === undoSeconds ? `${undoLabel(seconds)} (current)` : undoLabel(seconds),
+        onPress: () => {
+          if (seconds !== undoSeconds) updatePref('undoSend', { undoSendSeconds: seconds });
+        },
+      })),
+      { text: 'Cancel', style: 'cancel' as const },
+    ]);
+  };
+
+  // --------------------------------------------------------------------------
+  // Support, export, sign out
+  // --------------------------------------------------------------------------
+
+  const handleExport = async () => {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    try {
+      const data = await exportData();
+      const share = (rn as any).Share;
+      if (!share?.share) throw new Error('Sharing is not available on this device.');
+      await share.share({ title: 'QuantMail data export', message: JSON.stringify(data, null, 2) });
+    } catch (err) {
+      setExportError(errorText(err, 'Could not export your data.'));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const runLogout = async () => {
+    setLoggingOut(true);
+    try {
+      const res = await logout();
+      if (!res.revoked) {
+        Alert.alert(
+          'Signed out on this device',
+          `The server could not revoke this session: ${res.error ?? 'unknown error'}.`
+        );
+      }
+    } catch (err) {
+      Alert.alert('Could not sign out', errorText(err));
+    } finally {
+      setLoggingOut(false);
+    }
+  };
+
+  const confirmLogout = () => {
+    Alert.alert('Log out', `Sign out of ${primaryEmail || 'QuantMail'} on this device?`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Log out', style: 'destructive', onPress: runLogout },
+    ]);
+  };
+
+  // --------------------------------------------------------------------------
+  // Server endpoint
+  // --------------------------------------------------------------------------
+
+  const normalizedDraft = serverDraft.trim().replace(/\/+$/, '');
+
+  const openServerSheet = () => {
+    setServerDraft(customServerUrl ?? '');
+    setServerError(null);
+    setHealth({ state: 'idle' });
+    setSheet('server');
+  };
+
+  const validateDraft = (): boolean => {
+    if (normalizedDraft && !SERVER_URL_PATTERN.test(normalizedDraft)) {
+      setServerError('Enter a full URL that starts with https://');
+      return false;
+    }
+    setServerError(null);
+    return true;
+  };
+
+  const testServer = async () => {
+    if (!validateDraft()) return;
+    setHealth({ state: 'checking' });
+    apiClient.setBaseUrl(normalizedDraft || DEFAULT_API_BASE_URL);
     try {
       const res = await apiClient.checkHealth();
-      setHealthStatus(`Healthy: ${res.status} (v${res.version})`);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setHealth({ state: 'ok', message: `Reachable · ${res.status}${res.version ? ` · v${res.version}` : ''}` });
     } catch (err) {
-      setHealthStatus(`Error: ${errorMessage(err)}`);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      setHealth({ state: 'error', message: errorText(err, 'Server did not respond.') });
     } finally {
-      setCheckingHealth(false);
+      // Restore the saved endpoint until the user saves the draft.
+      apiClient.setBaseUrl(customServerUrl);
     }
   };
 
-  const handleConfirmDisconnectActive = async () => {
-    if (!activeAccount) return;
-    setIsDisconnecting(true);
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-
+  const saveServer = async () => {
+    if (!validateDraft()) return;
+    setServerSaving(true);
     try {
-      await apiClient.deleteAccount(activeAccount.accountId);
-      const remaining = accounts.filter((a) => a.accountId !== activeAccount.accountId);
-      setAccounts(remaining);
-      await storage.saveAccounts(remaining);
-      const nextActive = remaining[0] || null;
-      setActiveAccountId(nextActive?.accountId || null);
-      await storage.setActiveAccountId(nextActive?.accountId || null);
-      setDisconnectOpen(false);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      const next = normalizedDraft || null;
+      await storage.setCustomServerUrl(next);
+      apiClient.setBaseUrl(next);
+      setCustomServerUrlState(next);
+      setSheet(null);
+      load('silent');
     } catch (err) {
-      setDisconnectOpen(false);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      Alert.alert('Disconnect Failed', errorMessage(err));
+      setServerError(errorText(err, 'Could not save the server address.'));
     } finally {
-      setIsDisconnecting(false);
+      setServerSaving(false);
     }
   };
 
-  const handleLogOut = () => {
-    Alert.alert(
-      'Log out of QuantMail?',
-      'Your local session token and profile will be cleared from this device.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Log out',
-          style: 'destructive',
-          onPress: async () => {
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-            apiClient.setAuthToken(null);
-            await storage.removeUserProfile();
-            await storage.setActiveAccountId(null);
-            await storage.removeAuthToken();
-          },
-        },
-      ]
-    );
-  };
+  // --------------------------------------------------------------------------
+  // Render
+  // --------------------------------------------------------------------------
+
+  const iconColor = colors.textSecondary;
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      {/* Top Bar */}
-      <View style={styles.navBar}>
-        <Text style={styles.navTitle}>Settings</Text>
-        <TouchableOpacity
-          style={styles.switchAddressPill}
-          onPress={() => {
-            Haptics.selectionAsync();
-            setAccountModalStartConnect(false);
-            setAccountModalOpen(true);
-          }}
-          activeOpacity={0.75}
-        >
-          <User size={13} color={colors.accent} />
-          <Text style={styles.switchAddressPillText}>Switch address</Text>
-        </TouchableOpacity>
-      </View>
-
       <ScrollView
-        style={styles.scrollArea}
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 96 }]}
-        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.huge }]}
         refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor={colors.accent}
-            colors={[colors.accent]}
-          />
+          <RefreshControl refreshing={refreshing} onRefresh={() => load('refresh')} tintColor={colors.muted} />
         }
       >
-        {/* Profile Header matching Notion Mail iOS settings-02 */}
-        <View style={styles.profileHero}>
-          <View style={[styles.heroAvatar, { backgroundColor: profileBadgeColor }]}>
-            <Text style={styles.heroAvatarText}>{profileInitials}</Text>
+        <Text style={styles.title} accessibilityRole="header">
+          Settings
+        </Text>
+
+        <View style={styles.profileCard}>
+          <View style={[styles.avatar, { backgroundColor: avatarColor(primaryEmail || displayName) }]}>
+            <Text style={styles.avatarText}>{initialsFor(displayName)}</Text>
           </View>
-          <Text style={styles.heroName} numberOfLines={1}>
-            {profileName}
-          </Text>
-          <Text style={styles.heroEmail} numberOfLines={1}>
-            {profileEmail}
-          </Text>
-          {loading ? (
-            <ActivityIndicator size="small" color={colors.accent} style={{ marginTop: spacing.xs }} />
-          ) : null}
+          <View style={styles.profileText}>
+            <Text style={styles.profileName} numberOfLines={1}>
+              {displayName}
+            </Text>
+            {primaryEmail ? (
+              <Text style={styles.profileEmail} numberOfLines={1}>
+                {primaryEmail}
+              </Text>
+            ) : null}
+          </View>
+          {initialLoading ? <ActivityIndicator size="small" color={colors.muted} /> : null}
         </View>
 
-        {/* 1. Account */}
-        <SettingsSection title="Account">
+        {loadError ? (
+          <View style={styles.stateBlock}>
+            <InlineState error={loadError} onRetry={() => load('refresh')} />
+          </View>
+        ) : null}
+
+        <SettingsSection title="Accounts" footer="Tap an address to make it your active mailbox.">
+          {accounts.map((account) => {
+            const isActive = account.accountId === activeAccount?.accountId;
+            return (
+              <SettingsRow
+                key={account.accountId}
+                icon={
+                  <View style={[styles.avatarSmall, { backgroundColor: avatarColor(account.email) }]}>
+                    <Text style={styles.avatarSmallText}>{initialsFor(account.displayName || account.email)}</Text>
+                  </View>
+                }
+                label={account.email}
+                subtitle={accountSubtitle(account)}
+                onPress={() => switchAccount(account)}
+                disabled={switchingId !== null}
+                accessibilityHint={isActive ? 'Active mailbox' : 'Makes this the active mailbox'}
+                rightElement={
+                  switchingId === account.accountId ? (
+                    <ActivityIndicator size="small" color={colors.muted} />
+                  ) : isActive ? (
+                    <Check size={18} color={colors.accent} />
+                  ) : undefined
+                }
+              />
+            );
+          })}
           <SettingsRow
-            icon={<User size={16} color={colors.accent} />}
-            label="Connected addresses"
-            subtitle={activeAccount ? activeAccount.email : 'Manage and switch accounts'}
-            value={`${accounts.length}`}
+            icon={<UserPlus size={18} color={iconColor} />}
+            label="Add account"
+            subtitle="Gmail, Outlook or any IMAP mailbox"
+            onPress={() => setSheet('addAccount')}
             showChevron
-            onPress={() => {
-              Haptics.selectionAsync();
-              setAccountModalStartConnect(false);
-              setAccountModalOpen(true);
-            }}
           />
           <SettingsRow
-            icon={<Plus size={16} color={colors.success} />}
-            label="Connect another address"
-            subtitle="Sovereign, Gmail, Outlook, or IMAP"
+            icon={<Users size={18} color={iconColor} />}
+            label="Manage accounts"
+            subtitle="Sync or disconnect addresses"
+            onPress={() => setSheet('accounts')}
             showChevron
-            onPress={() => {
-              Haptics.selectionAsync();
-              setAccountModalStartConnect(true);
-              setAccountModalOpen(true);
-            }}
-          />
-          <SettingsRow
-            icon={<Trash2 size={16} color={colors.danger} />}
-            label="Disconnect address"
-            subtitle={activeAccount ? activeAccount.email : 'No active address selected'}
-            destructive
-            disabled={!activeAccount}
             isLast
-            onPress={() => {
-              if (!activeAccount) return;
-              Haptics.selectionAsync();
-              setDisconnectOpen(true);
-            }}
           />
         </SettingsSection>
 
-        {/* 2. Mail */}
+        {!initialLoading && accounts.length === 0 && !loadError ? (
+          <View style={styles.stateBlock}>
+            <InlineState empty="No mailboxes connected yet." />
+          </View>
+        ) : null}
+        {accountNotice ? (
+          <View style={styles.stateBlock}>
+            <InlineState error={accountNotice} />
+          </View>
+        ) : null}
+
         <SettingsSection title="Mail">
           <SettingsRow
-            icon={<Mail size={16} color={colors.secondaryAccent} />}
-            label="Default signature"
-            subtitle='Include "Sent from QuantMail" in emails'
+            icon={<Sliders size={18} color={iconColor} />}
+            label="Swipe actions"
+            subtitle={`Left: ${getSwipeActionLabel(swipePrefs.left)} · Right: ${getSwipeActionLabel(swipePrefs.right)}`}
+            onPress={() => setSheet('swipe')}
+            showChevron
+          />
+          <SettingsRow
+            icon={<Clock size={18} color={iconColor} />}
+            label="Undo send"
+            value={undoLabel(undoSeconds)}
+            onPress={pickUndoSend}
+            disabled={savingPref === 'undoSend'}
+            showChevron
+          />
+          <SettingsRow
+            icon={<FileText size={18} color={iconColor} />}
+            label="Hide signatures in threads"
             rightElement={
               <ObsidianSwitch
-                value={signaturePrefs.defaultSignatureEnabled}
-                onValueChange={handleToggleDefaultSignature}
+                value={prefs.hideSignatures === true}
+                onValueChange={(next) => updatePref('hideSignatures', { hideSignatures: next })}
+                disabled={savingPref === 'hideSignatures'}
+                accessibilityLabel="Hide signatures in threads"
               />
             }
           />
           <SettingsRow
-            icon={<FileText size={16} color={colors.textSecondary} />}
-            label="Custom account signature"
-            subtitle={
-              activeAccount && signaturePrefs.perAccount[activeAccount.accountId]
-                ? signaturePrefs.perAccount[activeAccount.accountId]
-                : 'Edit signature per connected address'
-            }
+            icon={<Tag size={18} color={iconColor} />}
+            label="Labels"
+            onPress={() => setSheet('labels')}
             showChevron
-            onPress={openSignatureEditor}
           />
           <SettingsRow
-            icon={<Moon size={16} color={colors.accent} />}
-            label="Theme"
-            value={themeChoice === 'OBSIDIAN_PURE' ? 'Obsidian' : 'Dim'}
+            icon={<Shield size={18} color={iconColor} />}
+            label="Blocked senders"
+            onPress={() => setSheet('blocked')}
             showChevron
-            onPress={() => {
-              Haptics.selectionAsync();
-              setThemeModalOpen(true);
-            }}
           />
           <SettingsRow
-            icon={<Users size={16} color={colors.accent} />}
-            label="Contacts & VIP directory"
-            showChevron
+            icon={<Users size={18} color={iconColor} />}
+            label="Contacts"
             onPress={() => navigation.navigate('Contacts')}
+            showChevron
           />
           <SettingsRow
-            icon={<FileText size={16} color={colors.secondaryAccent} />}
-            label="Templates & snippets"
-            showChevron
+            icon={<Mail size={18} color={iconColor} />}
+            label="Templates"
             onPress={() => navigation.navigate('Templates')}
-          />
-          <SettingsRow
-            icon={<Server size={16} color={colors.muted} />}
-            label="Server endpoint"
-            value={customServerUrl ? 'Custom' : 'Default'}
             showChevron
             isLast
-            onPress={() => {
-              Haptics.selectionAsync();
-              setServerModalOpen(true);
-            }}
           />
         </SettingsSection>
 
-        {/* 3. Swipe actions */}
-        <SettingsSection title="Swipe actions">
-          <SettingsRow
-            icon={<Sliders size={16} color={colors.accent} />}
-            label="Swipe settings"
-            subtitle={`Left: ${getSwipeActionLabel(swipePrefs.left)}  •  Right: ${getSwipeActionLabel(swipePrefs.right)}`}
-            showChevron
-            isLast
-            onPress={() => {
-              Haptics.selectionAsync();
-              setSwipeModalOpen(true);
-            }}
-          />
-        </SettingsSection>
+        {prefError ? (
+          <View style={styles.stateBlock}>
+            <InlineState error={prefError} />
+          </View>
+        ) : null}
 
-        {/* 4. Notifications */}
-        <SettingsSection title="Notifications">
+        <SettingsSection title="Preferences">
           <SettingsRow
-            icon={<Bell size={16} color={colors.secondaryAccent} />}
+            icon={<Moon size={18} color={iconColor} />}
+            label="Appearance"
+            value={`${THEME_LABELS[themePrefs.theme]}${themePrefs.highContrast ? ' · High contrast' : ''}`}
+            onPress={() => setSheet('theme')}
+            showChevron
+          />
+          <SettingsRow
+            icon={<Bell size={18} color={iconColor} />}
             label="Notifications"
-            subtitle={
-              notificationPrefs.pushEnabled
-                ? notificationPrefs.primaryOnly
-                  ? 'Primary inbox & security alerts'
-                  : 'All incoming messages'
-                : 'Muted'
-            }
-            value={notificationPrefs.pushEnabled ? 'On' : 'Off'}
+            value={notificationPrefs.enabled ? NOTIFICATION_MODE_LABELS[notificationPrefs.mode] : 'Off'}
+            onPress={() => setSheet('notifications')}
             showChevron
             isLast
-            onPress={() => {
-              Haptics.selectionAsync();
-              setNotificationsModalOpen(true);
-            }}
           />
         </SettingsSection>
 
-        {/* 5. Feedback */}
-        <SettingsSection title="Feedback">
+        <SettingsSection title="Support">
           <SettingsRow
-            icon={<HelpCircle size={16} color={colors.accent} />}
-            label="Support & feedback"
-            subtitle="Send feedback email to feedback@quantmail.in"
+            icon={<HelpCircle size={18} color={iconColor} />}
+            label="Send feedback"
+            onPress={() => setSheet('feedback')}
             showChevron
-            isLast
-            onPress={() => {
-              Haptics.selectionAsync();
-              setFeedbackModalOpen(true);
-            }}
-          />
-        </SettingsSection>
-
-        {/* 6. About / Version */}
-        <SettingsSection title="About">
-          <SettingsRow
-            icon={<Info size={16} color={colors.muted} />}
-            label="QuantMail Mobile"
-            subtitle="Sovereign Mail Engine • RFC 5322 • Zero Trackers"
-            value={`v${APP_VERSION_LABEL}`}
           />
           <SettingsRow
-            icon={<ShieldCheck size={16} color={colors.success} />}
-            label="Security vault"
-            subtitle="AES-256-GCM credentials • Local FTS5 index"
-            value="Active"
+            icon={<FileText size={18} color={iconColor} />}
+            label="Export my data"
+            subtitle="Threads, drafts and labels as JSON"
+            onPress={handleExport}
+            disabled={exporting}
+            rightElement={exporting ? <ActivityIndicator size="small" color={colors.muted} /> : undefined}
             isLast
           />
         </SettingsSection>
 
-        {/* 7. Log out */}
-        <TouchableOpacity
-          style={styles.logoutButton}
-          onPress={handleLogOut}
-          activeOpacity={0.75}
-        >
-          <Text style={styles.logoutButtonText}>Log out</Text>
-        </TouchableOpacity>
+        {exportError ? (
+          <View style={styles.stateBlock}>
+            <InlineState error={exportError} onRetry={handleExport} />
+          </View>
+        ) : null}
+
+        <SettingsSection title="Advanced">
+          <SettingsRow
+            icon={<Server size={18} color={iconColor} />}
+            label="Server"
+            value={customServerUrl ? hostOf(customServerUrl) : `${hostOf(DEFAULT_API_BASE_URL)} (default)`}
+            onPress={openServerSheet}
+            showChevron
+          />
+          <SettingsRow icon={<Info size={18} color={iconColor} />} label="Version" value={APP_VERSION_LABEL} isLast />
+        </SettingsSection>
+
+        <SettingsSection>
+          <SettingsRow
+            label={loggingOut ? 'Logging out…' : 'Log out'}
+            destructive
+            onPress={confirmLogout}
+            disabled={loggingOut}
+            isLast
+          />
+        </SettingsSection>
       </ScrollView>
 
-      {/* In-file Swipe Settings Sub-screen Modal (no SwipeSettings route in navigation) */}
       <SwipeSettingsModal
-        visible={swipeModalOpen}
+        visible={sheet === 'swipe'}
         initialPrefs={swipePrefs}
-        onClose={() => setSwipeModalOpen(false)}
-        onSave={(next) => setSwipePrefs(next)}
+        onClose={closeSheet}
+        onSave={setSwipePrefs}
       />
-
-      {/* In-file Feedback Sheet Modal */}
+      <ThemeModal visible={sheet === 'theme'} onClose={closeSheet} />
+      <NotificationsModal
+        visible={sheet === 'notifications'}
+        onClose={closeSheet}
+        onChanged={(next) => setPrefs((p) => ({ ...p, notifications: next }))}
+      />
+      <LabelsModal visible={sheet === 'labels'} onClose={closeSheet} />
+      <BlockedSendersModal visible={sheet === 'blocked'} onClose={closeSheet} />
       <FeedbackSheetModal
-        visible={feedbackModalOpen}
+        visible={sheet === 'feedback'}
         accounts={accounts}
         activeAccount={activeAccount}
-        userProfile={userProfile}
-        onClose={() => setFeedbackModalOpen(false)}
+        userProfile={profile}
+        onClose={closeSheet}
       />
+      <AddAccountModal visible={sheet === 'addAccount'} onClose={closeSheet} onConnected={handleAccountConnected} />
 
-      {/* In-file Account Switcher & Manager Modal (no Accounts route in navigation) */}
       <Modal
-        visible={accountModalOpen}
+        visible={sheet === 'accounts'}
         animationType="slide"
-        transparent={false}
-        onRequestClose={() => {
-          setAccountModalOpen(false);
-          loadSettingsState(false);
-        }}
+        presentationStyle="pageSheet"
+        onRequestClose={closeAccountManager}
       >
         <AccountScreen
-          initialOpenConnect={accountModalStartConnect}
-          onClose={() => {
-            setAccountModalOpen(false);
-            loadSettingsState(false);
-          }}
-          onAccountChanged={(acc) => {
-            setActiveAccountId(acc?.accountId || null);
-            loadSettingsState(false);
-          }}
+          onClose={closeAccountManager}
+          onAccountChanged={(account) => setActiveAccountIdState(account?.accountId ?? null)}
         />
       </Modal>
 
-      {/* Disconnect Active Address Modal */}
-      <DisconnectModal
-        visible={disconnectOpen}
-        email={activeAccount?.email || ''}
-        isDisconnecting={isDisconnecting}
-        onCancel={() => setDisconnectOpen(false)}
-        onConfirm={handleConfirmDisconnectActive}
-      />
-
-      {/* Notifications Preferences Modal */}
-      <Modal
-        visible={notificationsModalOpen}
-        animationType="slide"
-        transparent={false}
-        onRequestClose={() => setNotificationsModalOpen(false)}
-      >
-        <View style={[styles.subModalContainer, { paddingTop: insets.top }]}>
-          <View style={styles.subModalHeader}>
-            <TouchableOpacity
-              style={styles.subModalCloseBtn}
-              onPress={() => setNotificationsModalOpen(false)}
-            >
-              <X size={18} color={colors.text} />
-            </TouchableOpacity>
-            <Text style={styles.subModalTitle}>Notifications</Text>
-            <View style={styles.subModalSpacer} />
-          </View>
-
-          <ScrollView contentContainerStyle={styles.subModalBody}>
-            <SettingsSection
-              title="Alert Preferences"
-              footer="Notification preferences are stored locally on this device."
-            >
-              <SettingsRow
-                icon={<Bell size={16} color={colors.accent} />}
-                label="Push notifications"
-                subtitle="Enable alerts for incoming mail"
-                rightElement={
-                  <ObsidianSwitch
-                    value={notificationPrefs.pushEnabled}
-                    onValueChange={(val) => {
-                      Haptics.selectionAsync();
-                      persistNotificationPrefs({ ...notificationPrefs, pushEnabled: val });
-                    }}
-                  />
-                }
-              />
-              <SettingsRow
-                icon={<Mail size={16} color={colors.success} />}
-                label="Primary inbox only"
-                subtitle="Mute promotional and forum updates"
-                disabled={!notificationPrefs.pushEnabled}
-                rightElement={
-                  <ObsidianSwitch
-                    value={notificationPrefs.primaryOnly}
-                    disabled={!notificationPrefs.pushEnabled}
-                    onValueChange={(val) => {
-                      Haptics.selectionAsync();
-                      persistNotificationPrefs({ ...notificationPrefs, primaryOnly: val });
-                    }}
-                  />
-                }
-              />
-              <SettingsRow
-                icon={<ShieldCheck size={16} color={colors.danger} />}
-                label="Security & phishing alerts"
-                subtitle="Immediate warning on high-risk mail"
-                isLast
-                disabled={!notificationPrefs.pushEnabled}
-                rightElement={
-                  <ObsidianSwitch
-                    value={notificationPrefs.securityAlerts}
-                    disabled={!notificationPrefs.pushEnabled}
-                    onValueChange={(val) => {
-                      Haptics.selectionAsync();
-                      persistNotificationPrefs({ ...notificationPrefs, securityAlerts: val });
-                    }}
-                  />
-                }
-              />
-            </SettingsSection>
-          </ScrollView>
-        </View>
-      </Modal>
-
-      {/* Custom Signature Editor Modal */}
-      <Modal
-        visible={signatureModalOpen}
-        animationType="slide"
-        transparent={false}
-        onRequestClose={() => setSignatureModalOpen(false)}
-      >
-        <View style={[styles.subModalContainer, { paddingTop: insets.top }]}>
-          <View style={styles.subModalHeader}>
-            <TouchableOpacity
-              style={styles.subModalCloseBtn}
-              onPress={() => setSignatureModalOpen(false)}
-            >
-              <X size={18} color={colors.text} />
-            </TouchableOpacity>
-            <Text style={styles.subModalTitle}>Account Signature</Text>
-            <TouchableOpacity
-              style={styles.saveTextBtn}
-              onPress={handleSaveSignatureDraft}
-              disabled={!editingAccountId}
-            >
-              <Text style={styles.saveTextBtnLabel}>Save</Text>
-            </TouchableOpacity>
-          </View>
-
-          <ScrollView contentContainerStyle={styles.subModalBody}>
-            {accounts.length === 0 ? (
-              <Text style={styles.emptyHelper}>
-                Connect an account first to configure per-address signatures.
-              </Text>
-            ) : (
-              <>
-                <View style={styles.chipsRow}>
-                  {accounts.map((acc) => {
-                    const selected = acc.accountId === editingAccountId;
-                    return (
-                      <TouchableOpacity
-                        key={acc.accountId}
-                        style={[styles.accountChip, selected && styles.accountChipSelected]}
-                        onPress={() => {
-                          Haptics.selectionAsync();
-                          setEditingAccountId(acc.accountId);
-                          setSignatureDraft(
-                            signaturePrefs.perAccount[acc.accountId] || 'Sent from QuantMail'
-                          );
-                        }}
-                      >
-                        <Text
-                          style={[
-                            styles.accountChipText,
-                            selected && styles.accountChipTextSelected,
-                          ]}
-                        >
-                          {acc.email}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-
-                <TextInput
-                  style={styles.signatureInput}
-                  value={signatureDraft}
-                  onChangeText={setSignatureDraft}
-                  multiline
-                  numberOfLines={5}
-                  placeholder="Enter email signature..."
-                  placeholderTextColor={colors.muted}
-                  textAlignVertical="top"
-                />
-              </>
-            )}
-          </ScrollView>
-        </View>
-      </Modal>
-
-      {/* Theme Selector Modal */}
-      <Modal
-        visible={themeModalOpen}
-        animationType="fade"
-        transparent={true}
-        onRequestClose={() => setThemeModalOpen(false)}
-      >
-        <View style={styles.sheetOverlay}>
-          <View style={[styles.sheetCard, { paddingBottom: insets.bottom + 20 }]}>
-            <View style={styles.sheetHeader}>
-              <Text style={styles.sheetTitle}>Theme</Text>
-              <TouchableOpacity onPress={() => setThemeModalOpen(false)}>
-                <X size={18} color={colors.muted} />
-              </TouchableOpacity>
-            </View>
-
-            {(
-              [
-                {
-                  id: 'OBSIDIAN_PURE',
-                  label: 'Obsidian Pure',
-                  desc: 'True #000000 OLED dark surface',
-                  swatch: '#000000',
-                },
-                {
-                  id: 'INDUSTRIAL_DIM',
-                  label: 'Industrial Dim',
-                  desc: 'High-contrast #16181C slate surface',
-                  swatch: '#16181C',
-                },
-              ] as Array<{ id: ObsidianThemeChoice; label: string; desc: string; swatch: string }>
-            ).map((opt) => {
-              const selected = themeChoice === opt.id;
-              return (
-                <TouchableOpacity
-                  key={opt.id}
-                  style={[styles.themeOptionRow, selected && styles.themeOptionRowActive]}
-                  onPress={() => handleSelectTheme(opt.id)}
-                >
-                  <View style={[styles.themeSwatch, { backgroundColor: opt.swatch }]} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.themeOptionTitle}>{opt.label}</Text>
-                    <Text style={styles.themeOptionDesc}>{opt.desc}</Text>
-                  </View>
-                  {selected ? <Check size={18} color={colors.accent} /> : null}
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        </View>
-      </Modal>
-
-      {/* Server Endpoint Configuration Modal */}
-      <Modal
-        visible={serverModalOpen}
-        animationType="slide"
-        transparent={false}
-        onRequestClose={() => setServerModalOpen(false)}
-      >
-        <View style={[styles.subModalContainer, { paddingTop: insets.top }]}>
-          <View style={styles.subModalHeader}>
-            <TouchableOpacity
-              style={styles.subModalCloseBtn}
-              onPress={() => setServerModalOpen(false)}
-            >
-              <X size={18} color={colors.text} />
-            </TouchableOpacity>
-            <Text style={styles.subModalTitle}>Server Endpoint</Text>
-            <View style={styles.subModalSpacer} />
-          </View>
-
-          <ScrollView contentContainerStyle={styles.subModalBody}>
-            <Text style={styles.fieldLabel}>Custom QuantMail Backend URL</Text>
+      <Modal visible={sheet === 'server'} animationType="slide" presentationStyle="pageSheet" onRequestClose={closeSheet}>
+        <View style={[styles.sheet, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
+          <SheetHeader
+            title="Server"
+            onClose={closeSheet}
+            actionLabel="Save"
+            onAction={saveServer}
+            actionBusy={serverSaving}
+            actionDisabled={serverSaving}
+          />
+          <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+            <Text style={styles.fieldLabel}>Server address</Text>
             <TextInput
-              style={styles.urlInput}
-              value={customServerUrl}
-              onChangeText={setCustomServerUrl}
-              placeholder={
-                Platform.OS === 'android'
-                  ? 'http://10.0.2.2:4200 (Default)'
-                  : 'http://localhost:4200 (Default)'
-              }
+              style={styles.input}
+              value={serverDraft}
+              onChangeText={(text: string) => {
+                setServerDraft(text);
+                setServerError(null);
+                setHealth({ state: 'idle' });
+              }}
+              placeholder={DEFAULT_API_BASE_URL}
               placeholderTextColor={colors.muted}
               autoCapitalize="none"
               autoCorrect={false}
+              keyboardType="url"
+              accessibilityLabel="Server address"
             />
+            <Text style={styles.helpText}>
+              Leave empty to use the QuantMail server. Only change this if you run your own QuantMail backend.
+            </Text>
+            {serverError ? <InlineState error={serverError} /> : null}
 
-            <View style={styles.serverButtonsRow}>
+            <View style={styles.serverActions}>
               <TouchableOpacity
-                style={styles.secondaryActionBtn}
-                onPress={handlePingHealth}
-                disabled={checkingHealth}
+                style={styles.secondaryButton}
+                onPress={testServer}
+                disabled={health.state === 'checking'}
+                accessibilityRole="button"
               >
-                {checkingHealth ? (
+                {health.state === 'checking' ? (
                   <ActivityIndicator size="small" color={colors.text} />
                 ) : (
-                  <Text style={styles.secondaryActionText}>Ping Health</Text>
+                  <Globe size={16} color={colors.text} />
                 )}
+                <Text style={styles.secondaryButtonText}>Test connection</Text>
               </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.primaryActionBtn}
-                onPress={handleSaveServerUrl}
-              >
-                <Text style={styles.primaryActionText}>Save URL</Text>
-              </TouchableOpacity>
+              {customServerUrl || serverDraft ? (
+                <TouchableOpacity
+                  style={styles.secondaryButton}
+                  onPress={() => {
+                    setServerDraft('');
+                    setServerError(null);
+                    setHealth({ state: 'idle' });
+                  }}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.secondaryButtonText}>Use default</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
 
-            {healthStatus ? (
-              <View style={styles.healthBox}>
-                <Text style={styles.healthText}>{healthStatus}</Text>
+            {health.state === 'ok' ? (
+              <View style={styles.healthOk}>
+                <Check size={16} color={colors.success} />
+                <Text style={styles.healthOkText}>{health.message}</Text>
               </View>
             ) : null}
+            {health.state === 'error' ? <InlineState error={health.message} onRetry={testServer} /> : null}
           </ScrollView>
         </View>
       </Modal>
@@ -883,294 +731,135 @@ export const SettingsScreen: React.FC = () => {
   );
 };
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((c) => ({
   container: {
     flex: 1,
-    backgroundColor: colors.background,
+    backgroundColor: c.background,
   },
-  navBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  content: {
     paddingHorizontal: spacing.base,
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
   },
-  navTitle: {
-    fontSize: typography.fontSizes.lg,
+  title: {
+    fontSize: typography.fontSizes.display,
+    lineHeight: typography.lineHeights.display,
     fontWeight: typography.fontWeights.bold,
-    color: colors.text,
-    letterSpacing: typography.letterSpacing.tight,
+    color: c.text,
+    marginTop: spacing.md,
+    marginBottom: spacing.lg,
   },
-  switchAddressPill: {
+  profileCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.surface,
+    backgroundColor: c.surface,
+    borderRadius: radii.xl,
     borderWidth: 1,
-    borderColor: colors.border,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.full,
-  },
-  switchAddressPillText: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
-  },
-  scrollArea: {
-    flex: 1,
-  },
-  scrollContent: {
-    paddingHorizontal: spacing.base,
-    paddingTop: spacing.lg,
-  },
-  profileHero: {
-    alignItems: 'center',
+    borderColor: c.borderSubtle,
+    padding: spacing.base,
     marginBottom: spacing.xl,
   },
-  heroAvatar: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
+  avatar: {
+    width: 48,
+    height: 48,
+    borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: spacing.sm,
+    marginRight: spacing.md,
   },
-  heroAvatarText: {
-    fontSize: typography.fontSizes.xl,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.text,
-  },
-  heroName: {
-    fontSize: typography.fontSizes.lg,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.text,
-  },
-  heroEmail: {
-    fontSize: typography.fontSizes.sm,
-    color: colors.muted,
-    marginTop: 2,
-  },
-  logoutButton: {
-    marginTop: spacing.xs,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    paddingVertical: spacing.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  logoutButtonText: {
-    fontSize: typography.fontSizes.base,
+  avatarText: {
+    color: '#FFFFFF',
+    fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.semibold,
-    color: colors.danger,
   },
-  subModalContainer: {
+  profileText: {
     flex: 1,
-    backgroundColor: colors.background,
+    minWidth: 0,
   },
-  subModalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.base,
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  subModalCloseBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: radii.full,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  subModalTitle: {
+  profileName: {
+    color: c.text,
     fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.text,
+    fontWeight: typography.fontWeights.semibold,
   },
-  subModalSpacer: {
-    width: 38,
-  },
-  subModalBody: {
-    padding: spacing.base,
-  },
-  saveTextBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    backgroundColor: colors.accent,
-    borderRadius: radii.full,
-  },
-  saveTextBtnLabel: {
-    color: colors.textInverse,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.bold,
-  },
-  emptyHelper: {
+  profileEmail: {
+    color: c.textSecondary,
     fontSize: typography.fontSizes.sm,
-    color: colors.muted,
-    textAlign: 'center',
-    marginTop: spacing.xl,
+    marginTop: spacing.xxs,
   },
-  chipsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-    marginBottom: spacing.md,
-  },
-  accountChip: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.full,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-  },
-  accountChipSelected: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSubtle,
-  },
-  accountChipText: {
-    fontSize: typography.fontSizes.xs,
-    color: colors.muted,
-  },
-  accountChipTextSelected: {
-    color: colors.accent,
-    fontWeight: typography.fontWeights.bold,
-  },
-  signatureInput: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    padding: spacing.md,
-    minHeight: 120,
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-  },
-  sheetOverlay: {
-    flex: 1,
-    backgroundColor: colors.overlay,
-    justifyContent: 'flex-end',
-  },
-  sheetCard: {
-    backgroundColor: colors.surface,
-    borderTopLeftRadius: radii.xl,
-    borderTopRightRadius: radii.xl,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.base,
-    gap: spacing.sm,
-  },
-  sheetHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.xs,
-  },
-  sheetTitle: {
-    fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.text,
-  },
-  themeOptionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    padding: spacing.md,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.background,
-  },
-  themeOptionRowActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSubtle,
-  },
-  themeSwatch: {
+  avatarSmall: {
     width: 28,
     height: 28,
-    borderRadius: radii.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  themeOptionTitle: {
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
-  },
-  themeOptionDesc: {
+  avatarSmallText: {
+    color: '#FFFFFF',
     fontSize: typography.fontSizes.xs,
-    color: colors.muted,
-    marginTop: 1,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  stateBlock: {
+    marginTop: -spacing.md,
+    marginBottom: spacing.xl,
+  },
+  sheet: {
+    flex: 1,
+    backgroundColor: c.modalBackground,
+  },
+  sheetContent: {
+    padding: spacing.base,
+    gap: spacing.md,
   },
   fieldLabel: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.textSecondary,
-    marginBottom: spacing.xs,
+    color: c.textSecondary,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.medium,
   },
-  urlInput: {
-    backgroundColor: colors.surface,
+  input: {
+    backgroundColor: c.surface,
     borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.md,
+    borderColor: c.border,
+    borderRadius: radii.lg,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
-    fontSize: typography.fontSizes.sm,
-    color: colors.text,
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+    color: c.text,
+    fontSize: typography.fontSizes.base,
   },
-  serverButtonsRow: {
+  helpText: {
+    color: c.muted,
+    fontSize: typography.fontSizes.sm,
+    lineHeight: typography.lineHeights.sm,
+  },
+  serverActions: {
     flexDirection: 'row',
     gap: spacing.sm,
-    marginTop: spacing.md,
+    flexWrap: 'wrap',
   },
-  secondaryActionBtn: {
-    flex: 1,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md,
+  secondaryButton: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  secondaryActionText: {
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-    color: colors.text,
-  },
-  primaryActionBtn: {
-    flex: 1,
-    backgroundColor: colors.accent,
-    borderRadius: radii.full,
-    paddingVertical: spacing.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  primaryActionText: {
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.bold,
-    color: colors.textInverse,
-  },
-  healthBox: {
-    marginTop: spacing.md,
-    backgroundColor: colors.surface,
+    gap: spacing.sm,
+    backgroundColor: c.surface,
     borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.md,
+    borderColor: c.border,
+    borderRadius: radii.lg,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+  },
+  secondaryButtonText: {
+    color: c.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.medium,
+  },
+  healthOk: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: c.successSubtle,
+    borderRadius: radii.lg,
     padding: spacing.md,
   },
-  healthText: {
-    fontSize: typography.fontSizes.xs,
-    color: colors.textSecondary,
+  healthOkText: {
+    color: c.success,
+    fontSize: typography.fontSizes.sm,
+    flex: 1,
   },
-});
+}));

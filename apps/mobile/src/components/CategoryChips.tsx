@@ -1,8 +1,9 @@
 import React from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { colors } from '../theme/colors';
+import { ScrollView, Text, TouchableOpacity, View } from 'react-native';
+import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Category, Focus } from '../types';
+import type { MailView } from '../lib/api-mail';
 
 export type CategoryFilter = Category | 'ALL';
 export type FocusTab = Focus | 'ALL';
@@ -15,6 +16,10 @@ export interface CategoryChipsProps {
   focusedUnreadCount?: number;
   otherUnreadCount?: number;
   disabled?: boolean;
+  /** Saved views from GET /v1/views, rendered as extra chips after the categories. */
+  views?: MailView[];
+  activeViewId?: string | null;
+  onViewChange?: (view: MailView | null) => void;
 }
 
 const CATEGORY_ORDER: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
@@ -34,7 +39,12 @@ export function CategoryChips({
   focusedUnreadCount = 0,
   otherUnreadCount = 0,
   disabled = false,
+  views = [],
+  activeViewId = null,
+  onViewChange,
 }: CategoryChipsProps): React.ReactNode {
+  const { colors } = useTheme();
+  const styles = useStyles();
   return (
     <View style={styles.container}>
       <View style={styles.focusTrack}>
@@ -107,7 +117,7 @@ export function CategoryChips({
         contentContainerStyle={styles.categoryRow}
       >
         {CATEGORY_ORDER.map((item) => {
-          const active = item.id === category;
+          const active = item.id === category && !activeViewId;
           const tint = item.id === 'ALL' ? colors.accent : colors.categories[item.id];
           return (
             <TouchableOpacity
@@ -117,7 +127,10 @@ export function CategoryChips({
               accessibilityRole="button"
               accessibilityState={{ selected: active, disabled }}
               accessibilityLabel={`${item.label} category`}
-              onPress={() => onCategoryChange(item.id)}
+              onPress={() => {
+                if (activeViewId) onViewChange?.(null);
+                onCategoryChange(item.id);
+              }}
               style={[
                 styles.categoryPill,
                 active
@@ -132,12 +145,45 @@ export function CategoryChips({
             </TouchableOpacity>
           );
         })}
+        {onViewChange
+          ? views.map((view) => {
+              const active = view.id === activeViewId;
+              return (
+                <TouchableOpacity
+                  key={`view-${view.id}`}
+                  activeOpacity={0.8}
+                  disabled={disabled}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active, disabled }}
+                  accessibilityLabel={`${view.name} view`}
+                  onPress={() => onViewChange(active ? null : view)}
+                  style={[
+                    styles.categoryPill,
+                    active
+                      ? { backgroundColor: colors.accentSubtle, borderColor: colors.accent }
+                      : { backgroundColor: colors.surface, borderColor: colors.borderSubtle },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.categoryLabel,
+                      active && { color: colors.accent, fontWeight: typography.fontWeights.bold },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {view.icon ? `${view.icon} ` : ''}
+                    {view.name}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })
+          : null}
       </ScrollView>
     </View>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   container: {
     gap: spacing.sm,
     paddingTop: spacing.xs,
@@ -226,5 +272,5 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.medium,
   },
-});
+}));
 

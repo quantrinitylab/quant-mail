@@ -9,6 +9,7 @@ import {
   Clock3,
   Code2,
   Contact2,
+  Eye,
   FileCode,
   FileEdit,
   Flag,
@@ -16,6 +17,7 @@ import {
   Lock,
   Mail,
   MessagesSquare,
+  PanelLeft,
   Plus,
   RefreshCw,
   Reply,
@@ -40,12 +42,10 @@ import {
   listAccounts,
   listDrafts,
   listThreads,
-  patchThread,
   reassignCategory,
   sendMail,
   setActiveAccountId,
   setOwnerId,
-  snoozeThread,
   type AccountCredentials,
   type AuthSession,
   type MailAccount,
@@ -55,12 +55,41 @@ import {
   type MailProviderType,
   type MailThreadSummary,
 } from '@/lib/api';
+import {
+  LABEL_COLORS,
+  apiErrorMessage,
+  createLabel,
+  createView,
+  getPrefs,
+  labelColorVar,
+  listLabels,
+  listViews,
+  moveThread,
+  patchThreadState,
+  putPrefs,
+  resolveHoverActions,
+  searchThreadsPage,
+  shortcutsEnabled,
+  snoozeThreadUntil,
+  type Label,
+  type LabelColor,
+  type MailPrefs,
+  type MailThread,
+  type MailView,
+  type MoveFolder,
+  type ThreadFilters,
+  type ViewSort,
+} from '@/lib/api-mail';
 import CalendarView from './CalendarView';
 import ComposeModal, { type ComposePrefill } from './ComposeModal';
 import CommandPalette from './CommandPalette';
 import ContactsModal from './ContactsModal';
 import DeveloperConsole from './DeveloperConsole';
-import MailList, { type FocusFilter } from './MailList';
+import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
+
+const PAGE_SIZE = 50;
+
+type MailDialog = { kind: 'label' } | { kind: 'view' } | null;
 import OnboardingModal from './OnboardingModal';
 import SettingsModal from './SettingsModal';
 import TemplatesModal from './TemplatesModal';
@@ -163,8 +192,21 @@ export default function MailApp() {
   const [focus, setFocus] = useState<FocusFilter>('');
   const [query, setQuery] = useState('');
   const [reloadToken, setReloadToken] = useState(0);
+  const [listFilters, setListFilters] = useState<ListFilters>(EMPTY_LIST_FILTERS);
+  const [pageOffset, setPageOffset] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
 
-  const [threads, setThreads] = useState<MailThreadSummary[]>([]);
+  const [labels, setLabels] = useState<Label[]>([]);
+  const [views, setViews] = useState<MailView[]>([]);
+  const [prefs, setPrefs] = useState<MailPrefs | null>(null);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [labelsOpen, setLabelsOpen] = useState(true);
+  const [viewsOpen, setViewsOpen] = useState(true);
+  const [dialog, setDialog] = useState<MailDialog>(null);
+
+  const [threads, setThreads] = useState<MailThread[]>([]);
   const [drafts, setDrafts] = useState<MailDraft[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -253,6 +295,53 @@ export default function MailApp() {
     void refreshCounts();
   }, [identityReady, refreshAccounts, refreshCounts, owner]);
 
+  const refreshLabels = useCallback(async () => {
+    try {
+      setLabels(await listLabels());
+    } catch {
+      setLabels([]);
+    }
+  }, []);
+
+  const refreshViews = useCallback(async () => {
+    try {
+      setViews(await listViews());
+    } catch {
+      setViews([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!identityReady) return;
+    void refreshLabels();
+    void refreshViews();
+    getPrefs()
+      .then((loaded) => {
+        setPrefs(loaded);
+        setSidebarHidden(Boolean(loaded.sidebarHidden));
+      })
+      .catch(() => setPrefs(null));
+  }, [identityReady, owner, refreshLabels, refreshViews]);
+
+  const toggleSidebar = useCallback(() => {
+    const next = !sidebarHidden;
+    setSidebarHidden(next);
+    // Server merges partial prefs, so send only the changed key.
+    putPrefs({ sidebarHidden: next })
+      .then((saved) => setPrefs(saved))
+      .catch((cause: unknown) => notify(apiErrorMessage(cause, 'Save sidebar preference'), 'error'));
+  }, [notify, sidebarHidden]);
+
+  const hoverActions = useMemo(() => resolveHoverActions(prefs), [prefs]);
+  const shortcutsOn = useMemo(() => shortcutsEnabled(prefs), [prefs]);
+  const activeView = useMemo(() => views.find((entry) => entry.id === activeViewId) ?? null, [activeViewId, views]);
+  const activeLabel = useMemo(() => labels.find((entry) => entry.id === activeLabelId) ?? null, [activeLabelId, labels]);
+
+  // Reset to the first page whenever the query shape changes.
+  useEffect(() => {
+    setPageOffset(0);
+  }, [activeAccountId, activeLabelId, activeViewId, category, focus, folderKey, listFilters, query]);
+
   const folder = useMemo(() => FOLDERS.find((item) => item.key === folderKey) ?? FOLDERS[0], [folderKey]);
   const flaggedOnly = folderKey === 'FLAGGED';
 
@@ -280,28 +369,54 @@ export default function MailApp() {
       return;
     }
 
-    listThreads({
-      folder: folderToFolder(folderKey),
-      focus: focus || undefined,
-      category: category || undefined,
-      q: query,
-      flaggedOnly,
+    const viewFilters: ThreadFilters = activeView?.filters ?? {};
+    const labelFilter = activeLabelId ?? (listFilters.label || viewFilters.label || undefined);
+    const scoped = Boolean(activeLabelId || activeView);
+    searchThreadsPage({
+      ...viewFilters,
+      folder: scoped ? viewFilters.folder : folderToFolder(folderKey),
+      focus: (focus || viewFilters.focus) || undefined,
+      category: (category || viewFilters.category) || undefined,
+      q: query || viewFilters.q,
+      flaggedOnly: scoped ? viewFilters.flaggedOnly : flaggedOnly,
+      label: labelFilter,
+      from: listFilters.from || viewFilters.from,
+      unread: listFilters.unread || viewFilters.unread,
+      hasAttachment: listFilters.hasAttachment || viewFilters.hasAttachment,
       accountId: activeAccountId,
+      limit: PAGE_SIZE,
+      offset: pageOffset,
     })
-      .then((items) => {
+      .then((page) => {
         if (seq !== listSeq.current) return;
-        setThreads(items);
+        setThreads(page.threads);
+        setHasMore(page.hasMore);
         setDrafts([]);
       })
       .catch((cause: unknown) => {
         if (seq !== listSeq.current) return;
-        setListError(cause instanceof Error ? cause.message : 'Could not load threads');
+        setListError(apiErrorMessage(cause, 'Load threads'));
         setThreads([]);
+        setHasMore(false);
       })
       .finally(() => {
         if (seq === listSeq.current) setListLoading(false);
       });
-  }, [activeAccountId, category, flaggedOnly, focus, folderKey, identityReady, owner, query, reloadToken]);
+  }, [
+    activeAccountId,
+    activeLabelId,
+    activeView,
+    category,
+    flaggedOnly,
+    focus,
+    folderKey,
+    identityReady,
+    listFilters,
+    owner,
+    pageOffset,
+    query,
+    reloadToken,
+  ]);
 
   const displayThreads = useMemo(
     () => (folderKey === 'DRAFTS' ? drafts.map(draftToThread) : threads),
@@ -367,7 +482,7 @@ export default function MailApp() {
         const loaded = await getThread(item.threadId);
         setThread(loaded);
         if (item.unread) {
-          await patchThread(item.threadId, { unread: false });
+          await patchThreadState(item.threadId, { unread: false });
           setThreads((current) =>
             current.map((entry) =>
               entry.threadId === item.threadId ? { ...entry, unread: false } : entry,
@@ -423,9 +538,17 @@ export default function MailApp() {
     async (patch: { unread?: boolean; flagged?: boolean; folder?: MailFolder }, message: string) => {
       if (!thread) return;
       try {
-        await patchThread(thread.threadId, patch);
+        const { folder: nextFolder, ...state } = patch;
+        if (nextFolder) {
+          const target: MoveFolder =
+            nextFolder === 'ARCHIVE' || nextFolder === 'TRASH' || nextFolder === 'SPAM' ? nextFolder : 'INBOX';
+          await moveThread(thread.threadId, target);
+        }
+        if (state.unread !== undefined || state.flagged !== undefined) {
+          await patchThreadState(thread.threadId, state);
+        }
         notify(message, 'ok');
-        if (patch.folder) {
+        if (nextFolder) {
           setSelectedId(null);
           setThread(null);
           setReaderOpen(false);
@@ -434,7 +557,7 @@ export default function MailApp() {
         }
         reloadAll();
       } catch (cause) {
-        notify(cause instanceof Error ? cause.message : 'Update failed', 'error');
+        notify(apiErrorMessage(cause, message), 'error');
       }
     },
     [notify, reloadAll, refreshThread, thread],
@@ -461,14 +584,14 @@ export default function MailApp() {
             })()
           : new Date(Date.now() + minutes * 60_000);
       try {
-        await snoozeThread(thread.threadId, until.toISOString());
+        await snoozeThreadUntil(thread.threadId, until.toISOString());
         notify(`Snoozed until ${until.toLocaleString()}`, 'ok');
         setSelectedId(null);
         setThread(null);
         setReaderOpen(false);
         reloadAll();
       } catch (cause) {
-        notify(cause instanceof Error ? cause.message : 'Snooze failed', 'error');
+        notify(apiErrorMessage(cause, 'Snooze'), 'error');
       }
     },
     [notify, reloadAll, thread],
@@ -600,12 +723,12 @@ export default function MailApp() {
       const inbox = await listThreads({ folder: 'INBOX' });
       const unread = inbox.filter((t) => t.unread);
       for (const thread of unread) {
-        await patchThread(thread.threadId, { unread: false });
+        await patchThreadState(thread.threadId, { unread: false });
       }
       notify(`Marked ${unread.length} threads as read`, 'ok');
       reloadAll();
-    } catch {
-      notify('Failed to mark all read', 'error');
+    } catch (cause) {
+      notify(apiErrorMessage(cause, 'Mark all read'), 'error');
     }
   }, [notify, reloadAll]);
 
@@ -618,6 +741,30 @@ export default function MailApp() {
     setFolderKey(key);
     setCategory('');
     setFocus('');
+    setActiveLabelId(null);
+    setActiveViewId(null);
+    setSelectedId(null);
+    setThread(null);
+    setReaderOpen(false);
+  }, []);
+
+  const selectLabel = useCallback((labelId: string) => {
+    setActiveLabelId(labelId);
+    setActiveViewId(null);
+    setCategory('');
+    setFocus('');
+    setListFilters(EMPTY_LIST_FILTERS);
+    setSelectedId(null);
+    setThread(null);
+    setReaderOpen(false);
+  }, []);
+
+  const selectView = useCallback((viewId: string) => {
+    setActiveViewId(viewId);
+    setActiveLabelId(null);
+    setCategory('');
+    setFocus('');
+    setListFilters(EMPTY_LIST_FILTERS);
     setSelectedId(null);
     setThread(null);
     setReaderOpen(false);
@@ -634,6 +781,8 @@ export default function MailApp() {
     setCategory(next);
     setFolderKey('INBOX');
     setFocus('');
+    setActiveLabelId(null);
+    setActiveViewId(null);
     setSelectedId(null);
     setThread(null);
     setReaderOpen(false);
@@ -708,8 +857,51 @@ export default function MailApp() {
           notify('Inbox synced.', 'ok');
         },
       },
+      { id: 'new-label', label: 'Create label', hint: '', icon: Tag, run: () => setDialog({ kind: 'label' }) },
+      { id: 'new-view', label: 'Create view', hint: '', icon: Sparkles, run: () => setDialog({ kind: 'view' }) },
+      {
+        id: 'toggle-sidebar',
+        label: sidebarHidden ? 'Show sidebar' : 'Hide sidebar',
+        hint: '',
+        icon: MessagesSquare,
+        run: toggleSidebar,
+      },
+      ...labels.map((entry) => ({
+        id: `label:${entry.id}`,
+        label: `Go to label: ${entry.name}`,
+        hint: '',
+        icon: Tag,
+        run: () => {
+          setView('mail');
+          selectLabel(entry.id);
+        },
+      })),
+      ...views.map((entry) => ({
+        id: `view:${entry.id}`,
+        label: `Go to view: ${entry.name}`,
+        hint: '',
+        icon: Sparkles,
+        run: () => {
+          setView('mail');
+          selectView(entry.id);
+        },
+      })),
     ],
-    [archiveCurrent, deleteCurrent, focusSearch, notify, openCompose, reloadAll, selectFolder],
+    [
+      archiveCurrent,
+      deleteCurrent,
+      focusSearch,
+      labels,
+      notify,
+      openCompose,
+      reloadAll,
+      selectFolder,
+      selectLabel,
+      selectView,
+      sidebarHidden,
+      toggleSidebar,
+      views,
+    ],
   );
 
   const filteredCommands = useMemo(() => {
@@ -760,11 +952,13 @@ export default function MailApp() {
       if (event.key === 'Escape') {
         setPaletteOpen(false);
         setAccountMenuOpen(false);
+        setDialog(null);
         return;
       }
 
       if (isEditable(event.target) || mod || event.altKey) return;
-      if (composeOpen || connectOpen) return;
+      if (composeOpen || connectOpen || dialog) return;
+      if (!shortcutsOn) return;
 
       if (event.key === '/') {
         event.preventDefault();
@@ -807,11 +1001,13 @@ export default function MailApp() {
     composeOpen,
     connectOpen,
     deleteCurrent,
+    dialog,
     displayThreads,
     focusSearch,
     openCompose,
     openThread,
     selectedId,
+    shortcutsOn,
     view,
   ]);
 
@@ -833,10 +1029,20 @@ export default function MailApp() {
   );
 
   const avatarLabel = (activeAccount?.displayName || owner).slice(0, 2).toUpperCase();
-  const listTitle = category ? CATEGORY_META.find((item) => item.value === category)?.label ?? 'Inbox' : folder.label;
+  const listTitle = activeLabel
+    ? activeLabel.name
+    : activeView
+      ? activeView.name
+      : category
+        ? CATEGORY_META.find((item) => item.value === category)?.label ?? 'Inbox'
+        : folder.label;
+  const listSubtitle = activeLabel ? 'label' : activeView ? 'view' : category ? 'category' : folder.short;
 
   return (
-    <div className={`app${readerOpen ? ' reader-open' : ''}`} data-view={view}>
+    <div
+      className={`app${readerOpen ? ' reader-open' : ''}${sidebarHidden ? ' nav-hidden' : ''}`}
+      data-view={view}
+    >
       <nav className="rail" aria-label="Primary">
         <div className="rail-top">
           <span className="rail-mark" title="QuantMail">
@@ -916,6 +1122,16 @@ export default function MailApp() {
               <RefreshCw size={17} aria-hidden />
             </button>
             <span className="rail-divider" aria-hidden />
+            <button
+              type="button"
+              className="rail-btn"
+              onClick={toggleSidebar}
+              aria-label={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
+              aria-pressed={!sidebarHidden}
+              title={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
+            >
+              <PanelLeft size={17} aria-hidden />
+            </button>
             <button
               type="button"
               className="rail-btn"
@@ -1055,7 +1271,7 @@ export default function MailApp() {
                   key={item.key}
                   type="button"
                   className="nav-item"
-                  aria-current={active}
+                  aria-current={active && !activeLabelId && !activeViewId && !category}
                   onClick={() => selectFolder(item.key)}
                 >
                   <Icon size={15} aria-hidden />
@@ -1083,6 +1299,88 @@ export default function MailApp() {
                 </button>
               );
             })}
+          </div>
+
+          <div className="nav-section">
+            <div className="nav-section-head">
+              <button
+                type="button"
+                className="nav-label nav-section-toggle"
+                aria-expanded={labelsOpen}
+                onClick={() => setLabelsOpen((open) => !open)}
+              >
+                <ChevronDown size={11} aria-hidden />
+                Labels
+              </button>
+              <button
+                type="button"
+                className="nav-section-add"
+                onClick={() => setDialog({ kind: 'label' })}
+                aria-label="Create label"
+                title="Create label"
+              >
+                <Plus size={13} aria-hidden />
+              </button>
+            </div>
+            {labelsOpen ? (
+              labels.length === 0 ? (
+                <div className="nav-empty">No labels yet</div>
+              ) : (
+                labels.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="nav-item"
+                    aria-current={activeLabelId === entry.id}
+                    onClick={() => selectLabel(entry.id)}
+                  >
+                    <span className="label-dot" style={{ background: labelColorVar(entry.color) }} aria-hidden />
+                    <span>{entry.name}</span>
+                  </button>
+                ))
+              )
+            ) : null}
+          </div>
+
+          <div className="nav-section">
+            <div className="nav-section-head">
+              <button
+                type="button"
+                className="nav-label nav-section-toggle"
+                aria-expanded={viewsOpen}
+                onClick={() => setViewsOpen((open) => !open)}
+              >
+                <ChevronDown size={11} aria-hidden />
+                Views
+              </button>
+              <button
+                type="button"
+                className="nav-section-add"
+                onClick={() => setDialog({ kind: 'view' })}
+                aria-label="Create view"
+                title="Create view"
+              >
+                <Plus size={13} aria-hidden />
+              </button>
+            </div>
+            {viewsOpen ? (
+              views.length === 0 ? (
+                <div className="nav-empty">Save a search as a view</div>
+              ) : (
+                views.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="nav-item"
+                    aria-current={activeViewId === entry.id}
+                    onClick={() => selectView(entry.id)}
+                  >
+                    <Eye size={15} aria-hidden />
+                    <span>{entry.name}</span>
+                  </button>
+                ))
+              )
+            ) : null}
           </div>
 
           <div className="nav-section">
@@ -1164,7 +1462,7 @@ export default function MailApp() {
         <>
           <MailList
             title={listTitle}
-            subtitle={category ? 'category' : folder.short}
+            subtitle={listSubtitle}
             threads={displayThreads}
             loading={listLoading}
             error={listError}
@@ -1176,9 +1474,25 @@ export default function MailApp() {
             onSelect={(item) => void openThread(item)}
             onRefresh={reloadAll}
             keyboardEnabled={
-              view === 'mail' && !composeOpen && !connectOpen && !paletteOpen && !showOnboarding && !settingsOpen
+              shortcutsOn &&
+              view === 'mail' &&
+              !composeOpen &&
+              !connectOpen &&
+              !paletteOpen &&
+              !showOnboarding &&
+              !settingsOpen &&
+              !dialog
             }
             onNotify={notify}
+            labels={labels}
+            hoverActions={hoverActions}
+            filters={listFilters}
+            onFiltersChange={setListFilters}
+            page={folderKey === 'DRAFTS' ? undefined : { offset: pageOffset, limit: PAGE_SIZE, hasMore }}
+            onPageChange={setPageOffset}
+            onLabelsChanged={() => void refreshLabels()}
+            onCreateLabel={() => setDialog({ kind: 'label' })}
+            emptyHint={folderKey === 'SNOOZED' && !activeLabel && !activeView ? 'Snoozed threads come back here when they wake up.' : undefined}
           />
 
           <ThreadView
@@ -1269,7 +1583,52 @@ export default function MailApp() {
         onOpenDevConsole={handlePaletteOpenDevConsole}
         onToggleDensity={handlePaletteToggleDensity}
         onMarkAllRead={handlePaletteMarkAllRead}
+        labels={labels}
+        views={views}
+        onOpenLabel={(labelId) => {
+          setView('mail');
+          selectLabel(labelId);
+        }}
+        onOpenView={(viewId) => {
+          setView('mail');
+          selectView(viewId);
+        }}
+        onCreateLabel={() => setDialog({ kind: 'label' })}
+        onCreateView={() => setDialog({ kind: 'view' })}
+        onToggleSidebar={toggleSidebar}
       />
+
+      {dialog ? (
+        <CreateDialog
+          kind={dialog.kind}
+          searchFilters={{
+            q: query || undefined,
+            folder: activeLabelId || activeView ? undefined : folderToFolder(folderKey),
+            label: activeLabelId ?? (listFilters.label || undefined),
+            from: listFilters.from || undefined,
+            unread: listFilters.unread || undefined,
+            hasAttachment: listFilters.hasAttachment || undefined,
+            category: category || undefined,
+            focus: focus || undefined,
+          }}
+          nextPosition={views.length}
+          onClose={() => setDialog(null)}
+          onCreated={(created) => {
+            setDialog(null);
+            if (created.kind === 'label') {
+              notify(`Label "${created.label.name}" created`, 'ok');
+              setLabels((current) => [...current.filter((entry) => entry.id !== created.label.id), created.label]);
+              void refreshLabels();
+            } else {
+              notify(`View "${created.view.name}" saved`, 'ok');
+              setViews((current) => [...current.filter((entry) => entry.id !== created.view.id), created.view]);
+              void refreshViews();
+              setView('mail');
+              selectView(created.view.id);
+            }
+          }}
+        />
+      ) : null}
 
       <SettingsModal
         isOpen={settingsOpen}
@@ -1529,6 +1888,177 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
             Cancel
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+type CreatedEntity = { kind: 'label'; label: Label } | { kind: 'view'; view: MailView };
+
+interface CreateDialogProps {
+  kind: 'label' | 'view';
+  searchFilters: ThreadFilters;
+  nextPosition: number;
+  onClose: () => void;
+  onCreated: (created: CreatedEntity) => void;
+}
+
+function compactFilters(filters: ThreadFilters): ThreadFilters {
+  const out: ThreadFilters = {};
+  for (const [key, value] of Object.entries(filters) as Array<[keyof ThreadFilters, unknown]>) {
+    if (value === undefined || value === '' || value === false) continue;
+    (out as Record<string, unknown>)[key] = value;
+  }
+  return out;
+}
+
+function describeFilters(filters: ThreadFilters): string[] {
+  const parts: string[] = [];
+  if (filters.folder) parts.push(`in:${filters.folder.toLowerCase()}`);
+  if (filters.q) parts.push(`"${filters.q}"`);
+  if (filters.from) parts.push(`from:${filters.from}`);
+  if (filters.label) parts.push('has label');
+  if (filters.unread) parts.push('unread');
+  if (filters.hasAttachment) parts.push('has:attachment');
+  if (filters.category) parts.push(`category:${filters.category.toLowerCase()}`);
+  if (filters.focus) parts.push(filters.focus.toLowerCase());
+  return parts;
+}
+
+function CreateDialog({ kind, searchFilters, nextPosition, onClose, onCreated }: CreateDialogProps) {
+  const [name, setName] = useState('');
+  const [color, setColor] = useState<LabelColor>('accent');
+  const [fromRule, setFromRule] = useState('');
+  const [sort, setSort] = useState<ViewSort>('newest');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const filters = useMemo(() => compactFilters(searchFilters), [searchFilters]);
+  const filterParts = useMemo(() => describeFilters(filters), [filters]);
+  const isLabel = kind === 'label';
+  const title = isLabel ? 'Create label' : 'Save view';
+
+  const submit = async () => {
+    if (busy) return;
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError('Name is required');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      if (isLabel) {
+        const rule = fromRule.trim();
+        const label = await createLabel({
+          name: trimmed,
+          color,
+          rules: rule ? [{ field: 'from', op: 'contains', value: rule }] : undefined,
+        });
+        onCreated({ kind: 'label', label });
+      } else {
+        const view = await createView({ name: trimmed, filters, sort, position: nextPosition });
+        onCreated({ kind: 'view', view });
+      }
+    } catch (cause) {
+      setError(apiErrorMessage(cause, title));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="overlay" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <div className="modal narrow" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="modal-head">
+          <h2 className="modal-title">{title}</h2>
+          <button type="button" className="btn ghost" onClick={onClose} aria-label="Close" disabled={busy}>
+            <X size={14} aria-hidden />
+          </button>
+        </div>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <div className="modal-body">
+            {error ? (
+              <p className="mail-dialog-error" role="alert">
+                {error}
+              </p>
+            ) : null}
+            <label className="mail-dialog-field">
+              <span>Name</span>
+              <input
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                maxLength={64}
+                placeholder={isLabel ? 'e.g. Receipts' : 'e.g. Unread from team'}
+                autoFocus
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+
+            {isLabel ? (
+              <>
+                <div className="mail-dialog-field">
+                  <span id="label-color-heading">Color</span>
+                  <div className="color-swatches" role="radiogroup" aria-labelledby="label-color-heading">
+                    {LABEL_COLORS.map((swatch) => (
+                      <button
+                        key={swatch}
+                        type="button"
+                        role="radio"
+                        aria-checked={color === swatch}
+                        aria-label={swatch}
+                        className="color-swatch"
+                        style={{ background: labelColorVar(swatch) }}
+                        onClick={() => setColor(swatch)}
+                      />
+                    ))}
+                  </div>
+                </div>
+                <label className="mail-dialog-field">
+                  <span>Auto-apply to mail from (optional)</span>
+                  <input
+                    value={fromRule}
+                    onChange={(event) => setFromRule(event.target.value)}
+                    placeholder="name@company.com or company.com"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <div className="mail-dialog-field">
+                  <span>Filters from current search</span>
+                  <div className="nav-empty" style={{ padding: 0 }}>
+                    {filterParts.length > 0 ? filterParts.join(' · ') : 'No filters: this view shows the inbox'}
+                  </div>
+                </div>
+                <label className="mail-dialog-field">
+                  <span>Sort</span>
+                  <select value={sort} onChange={(event) => setSort(event.target.value as ViewSort)}>
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                  </select>
+                </label>
+              </>
+            )}
+          </div>
+          <div className="modal-foot">
+            <button type="submit" className="btn primary" disabled={busy}>
+              {busy ? <span className="spinner" aria-hidden /> : null}
+              {isLabel ? 'Create' : 'Save view'}
+            </button>
+            <span className="act-spacer" />
+            <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
+              Cancel
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

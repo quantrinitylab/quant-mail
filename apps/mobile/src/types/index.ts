@@ -357,6 +357,10 @@ export type RootStackParamList = {
         body?: string;
         references?: string[];
         mode?: 'reply' | 'replyAll' | 'forward';
+        /** Resume an existing draft (GET /v1/mail/drafts/:id). */
+        draftId?: string;
+        /** Preselect the sending account. */
+        accountId?: string;
       }
     | undefined;
   AccountConnect: undefined;

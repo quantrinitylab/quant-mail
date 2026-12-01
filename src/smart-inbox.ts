@@ -688,6 +688,8 @@ export interface MailThreadSummary {
   snoozedUntil?: string | null;
   highestPhishingRiskScore: number;
   phishingVerdict: PhishingScanReport['verdict'];
+  /** User labels (trimmed, case-insensitively unique, max 64 chars each). Always populated by the engine. */
+  labels?: string[];
   messages: StoredMailMessage[];
 }
 
@@ -725,6 +727,8 @@ export interface IngestEmailResult {
   thread: MailThreadSummary;
   classification: ClassificationResult;
   phishing: PhishingScanReport;
+  /** True when the ingest policy blocked the sender and the mail was routed to SPAM. */
+  blockedBySender?: boolean;
 }
 
 export interface ThreadQueryFilters {
@@ -736,6 +740,75 @@ export interface ThreadQueryFilters {
   q?: string;
   unreadOnly?: boolean;
   flaggedOnly?: boolean;
+  /** Case-insensitive exact label match. */
+  label?: string;
+  unread?: boolean;
+  flagged?: boolean;
+  hasAttachments?: boolean;
+  /** Case-insensitive substring of any message sender address or name. */
+  from?: string;
+  /** ISO date; thread lastMessageAt >= since. */
+  since?: string;
+  /** ISO date; thread lastMessageAt < before. */
+  before?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** Decides whether an inbound sender is blocked. UserDataStore satisfies this shape. */
+export interface IngestPolicy {
+  isBlocked(ownerId: string, fromEmail: string): boolean;
+}
+
+/** Resolves a per-account sender (e.g. MultiAccountSyncEngine.resolveAccountSender); null = default sender. */
+export type AccountSenderResolver = (accountId: string, ownerId: string) => MoxClientPort | null;
+
+export type ThreadReportReason = 'SPAM' | 'PHISHING' | 'ABUSE' | 'OTHER';
+
+export interface ThreadReport {
+  reportId: string;
+  ownerId: string;
+  threadId: string;
+  reason: ThreadReportReason;
+  note?: string;
+  senderEmail?: string;
+  previousFolder?: MailFolder;
+  createdAt: string;
+}
+
+export interface ReportThreadResult {
+  ok: true;
+  threadId: string;
+  folder: MailFolder;
+  reportId: string;
+  thread: MailThreadSummary;
+}
+
+export interface MailContact {
+  email: string;
+  name?: string;
+  count: number;
+  lastContactedAt: string;
+  score: number;
+}
+
+export interface PendingSendResult {
+  status: 'pending';
+  jobId: string;
+  sendAt: string;
+  job: ScheduledSendJob;
+}
+
+export interface UserDataExport {
+  exportedAt: string;
+  ownerId: string;
+  threads: Omit<MailThreadSummary, 'messages'>[];
+  messages: StoredMailMessage[];
+  drafts: MailDraft[];
+  labels: string[];
+  scheduledSends: Omit<ScheduledSendJob, 'approvalGrantId'>[];
+  senderOverrides: SenderCategoryOverride[];
+  reports: ThreadReport[];
 }
 
 export interface MailDraft {
@@ -886,6 +959,39 @@ function buildSnippet(body: string, maxLength = 160): string {
   return `${collapsed.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
+const MAX_LABEL_LENGTH = 64;
+const MAX_LABELS_PER_THREAD = 50;
+const MAX_REPORT_NOTE_LENGTH = 1000;
+const THREAD_REPORT_REASONS: readonly ThreadReportReason[] = ['SPAM', 'PHISHING', 'ABUSE', 'OTHER'];
+
+/** Returns epoch ms, null when absent; throws INVALID_DATE_FILTER on an unparseable value. */
+function parseFilterDate(value: string | undefined, field: string): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) {
+    throw new SmartInboxError('INVALID_DATE_FILTER', `"${field}" must be an ISO-8601 date`, 400);
+  }
+  return ms;
+}
+
+/** Trims, drops empties and over-long labels, dedupes case-insensitively, caps the count. */
+function normalizeThreadLabels(labels: unknown): string[] {
+  if (!Array.isArray(labels)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of labels) {
+    if (typeof raw !== 'string') continue;
+    const label = raw.trim();
+    if (!label || label.length > MAX_LABEL_LENGTH) continue;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+    if (out.length >= MAX_LABELS_PER_THREAD) break;
+  }
+  return out;
+}
+
 function normalizeAddressListInput(value: string | string[] | undefined): ParsedEmailAddress[] {
   if (!value) return [];
   if (Array.isArray(value)) {
@@ -905,6 +1011,10 @@ export interface SmartInboxEngineOptions {
   onOverridesChanged?: (overrides: SenderCategoryOverride[]) => void;
   /** Optional clock provider for deterministic tests */
   now?: () => Date;
+  /** Optional blocked-sender policy applied in ingestEmail */
+  ingestPolicy?: IngestPolicy | null;
+  /** Optional per-account sender resolver used by immediate and scheduled sends */
+  accountSenderResolver?: AccountSenderResolver | null;
 }
 
 /**
@@ -922,10 +1032,15 @@ export class SmartInboxEngine {
   private readonly scheduledSends = new Map<string, ScheduledSendJob>();
   private readonly onOverridesChanged?: (overrides: SenderCategoryOverride[]) => void;
   private readonly now: () => Date;
+  private readonly threadReports: ThreadReport[] = [];
+  private ingestPolicy: IngestPolicy | null = null;
+  private accountSenderResolver: AccountSenderResolver | null = null;
 
   constructor(options: SmartInboxEngineOptions = {}) {
     this.onOverridesChanged = options.onOverridesChanged;
     this.now = options.now ?? (() => new Date());
+    this.ingestPolicy = options.ingestPolicy ?? null;
+    this.accountSenderResolver = options.accountSenderResolver ?? null;
     if (options.initialOverrides) {
       this.importSenderOverrides(options.initialOverrides);
     }
@@ -1243,7 +1358,20 @@ export class SmartInboxEngine {
       input.disablePhishingAutoSpam !== true &&
       phishing.verdict === 'PHISHING' &&
       phishing.riskScore >= phishingSpamThreshold;
-    const folder: MailFolder = explicitFolder ?? (autoQuarantined ? 'SPAM' : 'INBOX');
+    // Blocked-sender policy: route to SPAM unless this is the owner's own SENT/DRAFTS copy.
+    // Policy failures fail open (mail is delivered normally).
+    let blockedBySender = false;
+    if (this.ingestPolicy && explicitFolder !== 'SENT' && explicitFolder !== 'DRAFTS') {
+      try {
+        blockedBySender = this.ingestPolicy.isBlocked(ownerId, from.address) === true;
+      } catch {
+        blockedBySender = false;
+      }
+    }
+    const quarantined = autoQuarantined || blockedBySender;
+    const folder: MailFolder = blockedBySender
+      ? 'SPAM'
+      : (explicitFolder ?? (autoQuarantined ? 'SPAM' : 'INBOX'));
 
     const threadId = this.resolveOrCreateThreadId({
       ownerId,
@@ -1298,7 +1426,7 @@ export class SmartInboxEngine {
         participants: [...participants],
         primarySender: from.address,
         folder,
-        previousFolder: autoQuarantined ? 'INBOX' : undefined,
+        previousFolder: quarantined ? (explicitFolder && explicitFolder !== 'SPAM' ? explicitFolder : 'INBOX') : undefined,
         category: storedMessage.category,
         focus: storedMessage.focus,
         unread: storedMessage.unread,
@@ -1308,6 +1436,7 @@ export class SmartInboxEngine {
         snoozedUntil: null,
         highestPhishingRiskScore: phishing.riskScore,
         phishingVerdict: phishing.verdict,
+        labels: [],
         messages: [storedMessage],
       };
       this.threads.set(threadId, newThread);
@@ -1337,7 +1466,7 @@ export class SmartInboxEngine {
           existingThread.folder = 'INBOX';
           existingThread.snoozedUntil = null;
         }
-        if (autoQuarantined && existingThread.folder === 'INBOX') {
+        if (quarantined && existingThread.folder === 'INBOX') {
           existingThread.previousFolder = 'INBOX';
           existingThread.folder = 'SPAM';
           existingThread.snoozedUntil = null;
@@ -1358,6 +1487,7 @@ export class SmartInboxEngine {
       thread: this.cloneThread(thread),
       classification,
       phishing,
+      ...(blockedBySender ? { blockedBySender: true } : {}),
     };
   }
 
@@ -1368,8 +1498,31 @@ export class SmartInboxEngine {
     return this.cloneThread(thread);
   }
 
-  listThreads(filters: ThreadQueryFilters = {}): MailThreadSummary[] {
+  /**
+   * Lists threads newest first. Accepts `(filters)` or `(ownerId, filters)`; the
+   * positional ownerId wins over `filters.ownerId`. `limit`/`offset` are optional.
+   */
+  listThreads(filters?: ThreadQueryFilters): MailThreadSummary[];
+  listThreads(ownerId: string, filters?: ThreadQueryFilters): MailThreadSummary[];
+  listThreads(a: string | ThreadQueryFilters = {}, b: ThreadQueryFilters = {}): MailThreadSummary[] {
+    const filters = typeof a === 'string' ? { ...b, ownerId: a } : a;
+    const matched = this.matchThreads(filters);
+    const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+    const end = filters.limit === undefined ? undefined : offset + Math.max(0, Math.floor(filters.limit));
+    return matched.slice(offset, end).map((thread) => this.cloneThread(thread));
+  }
+
+  /** Counts threads matching the same filters as listThreads (limit/offset ignored). */
+  countThreads(ownerId: string, filters: ThreadQueryFilters = {}): number {
+    return this.matchThreads({ ...filters, ownerId }).length;
+  }
+
+  private matchThreads(filters: ThreadQueryFilters): MailThreadSummary[] {
     const query = filters.q?.trim().toLowerCase() ?? '';
+    const label = filters.label?.trim().toLowerCase() ?? '';
+    const from = filters.from?.trim().toLowerCase() ?? '';
+    const since = parseFilterDate(filters.since, 'since');
+    const before = parseFilterDate(filters.before, 'before');
     const results: MailThreadSummary[] = [];
 
     for (const thread of this.threads.values()) {
@@ -1380,6 +1533,23 @@ export class SmartInboxEngine {
       if (filters.folder && thread.folder !== filters.folder) continue;
       if (filters.unreadOnly && !thread.unread) continue;
       if (filters.flaggedOnly && !thread.flagged) continue;
+      if (typeof filters.unread === 'boolean' && thread.unread !== filters.unread) continue;
+      if (typeof filters.flagged === 'boolean' && thread.flagged !== filters.flagged) continue;
+      if (label && !(thread.labels ?? []).some((l) => l.toLowerCase() === label)) continue;
+      if (typeof filters.hasAttachments === 'boolean') {
+        const has = thread.messages.some((m) => (m.attachments?.length ?? 0) > 0);
+        if (has !== filters.hasAttachments) continue;
+      }
+      if (from) {
+        const matchesFrom = thread.messages.some(
+          (m) =>
+            m.from.address.toLowerCase().includes(from) || (m.from.name?.toLowerCase().includes(from) ?? false),
+        );
+        if (!matchesFrom) continue;
+      }
+      const lastAt = Date.parse(thread.lastMessageAt);
+      if (since !== null && !(lastAt >= since)) continue;
+      if (before !== null && !(lastAt < before)) continue;
 
       if (query) {
         const matchesThread =
@@ -1397,10 +1567,10 @@ export class SmartInboxEngine {
         if (!matchesThread) continue;
       }
 
-      results.push(this.cloneThread(thread));
+      results.push(thread);
     }
 
-    results.sort((a, b) => Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt));
+    results.sort((x, y) => Date.parse(y.lastMessageAt) - Date.parse(x.lastMessageAt));
     return results;
   }
 
@@ -1777,6 +1947,241 @@ export class SmartInboxEngine {
     return processed;
   }
 
+  // ---- Owner-scoped gap features (labels, report, contacts, policy, pending send, export) ----
+
+  /** Installs (or clears with null) the blocked-sender policy used by ingestEmail. */
+  setIngestPolicy(policy: IngestPolicy | null): void {
+    this.ingestPolicy = policy;
+  }
+
+  /** Installs (or clears with null) the per-account sender resolver used by all send paths. */
+  setAccountSenderResolver(resolver: AccountSenderResolver | null): void {
+    this.accountSenderResolver = resolver;
+  }
+
+  /** Owner-first alias of getDraft(draftId, ownerId). Returns null when missing or not owned. */
+  getOwnedDraft(ownerId: string, draftId: string): MailDraft | null {
+    if (!ownerId?.trim()) return null;
+    return this.getDraft(draftId, ownerId.trim());
+  }
+
+  /** Adds/removes labels on an owned thread. Remove wins over add for the same label. */
+  setThreadLabels(
+    ownerId: string,
+    threadId: string,
+    change: { add?: string[]; remove?: string[] },
+  ): MailThreadSummary {
+    const thread = this.requireOwnedThread(ownerId, threadId);
+    const removeKeys = new Set(normalizeThreadLabels(change.remove ?? []).map((l) => l.toLowerCase()));
+    const kept = (thread.labels ?? []).filter((l) => !removeKeys.has(l.toLowerCase()));
+    const added = normalizeThreadLabels(change.add ?? []).filter((l) => !removeKeys.has(l.toLowerCase()));
+    thread.labels = normalizeThreadLabels([...kept, ...added]);
+    return this.cloneThread(thread);
+  }
+
+  /** Distinct labels across an owner's threads, sorted case-insensitively. */
+  listLabels(ownerId: string): string[] {
+    const byKey = new Map<string, string>();
+    for (const thread of this.threads.values()) {
+      if (thread.ownerId !== ownerId) continue;
+      for (const label of thread.labels ?? []) {
+        const key = label.toLowerCase();
+        if (!byKey.has(key)) byKey.set(key, label);
+      }
+    }
+    return [...byKey.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  }
+
+  /** Reports an owned thread and moves it (and its messages) to SPAM. */
+  reportThread(
+    ownerId: string,
+    threadId: string,
+    input: { reason: ThreadReportReason | Lowercase<ThreadReportReason>; note?: string },
+  ): ReportThreadResult {
+    const reason = String(input?.reason ?? '').toUpperCase() as ThreadReportReason;
+    if (!THREAD_REPORT_REASONS.includes(reason)) {
+      throw new SmartInboxError('INVALID_REPORT_REASON', `reason must be one of ${THREAD_REPORT_REASONS.join(', ')}`, 400);
+    }
+    const note = input.note?.trim();
+    if (note && note.length > MAX_REPORT_NOTE_LENGTH) {
+      throw new SmartInboxError('INVALID_REPORT_NOTE', `note must be at most ${MAX_REPORT_NOTE_LENGTH} characters`, 400);
+    }
+    const thread = this.requireOwnedThread(ownerId, threadId);
+    const previousFolder = thread.folder;
+    if (thread.folder !== 'SPAM') {
+      thread.previousFolder = thread.folder;
+      thread.folder = 'SPAM';
+    }
+    thread.snoozedUntil = null;
+    for (const message of thread.messages) {
+      if (message.folder !== 'SENT') message.folder = 'SPAM';
+    }
+    const report: ThreadReport = {
+      reportId: `rpt_${randomUUID()}`,
+      ownerId: thread.ownerId,
+      threadId,
+      reason,
+      ...(note ? { note } : {}),
+      senderEmail: thread.primarySender || undefined,
+      previousFolder,
+      createdAt: this.now().toISOString(),
+    };
+    this.threadReports.push(report);
+    return { ok: true, threadId, folder: thread.folder, reportId: report.reportId, thread: this.cloneThread(thread) };
+  }
+
+  /** Reports filed by an owner, newest first. */
+  listThreadReports(ownerId: string): ThreadReport[] {
+    return this.threadReports
+      .filter((r) => r.ownerId === ownerId)
+      .map((r) => ({ ...r }))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  }
+
+  /**
+   * Contacts ranked by frequency + recency (score = count + exp(-ageDays/30) * 5).
+   * Counts recipients of SENT mail and senders of received mail; excludes the owner's own addresses.
+   */
+  listContacts(
+    ownerId: string,
+    options: { q?: string; limit?: number; selfAddresses?: string[] } = {},
+  ): MailContact[] {
+    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 20)));
+    const q = options.q?.trim().toLowerCase() ?? '';
+    const self = new Set((options.selfAddresses ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean));
+    const owned = [...this.threads.values()].filter((t) => t.ownerId === ownerId);
+    for (const thread of owned) {
+      for (const m of thread.messages) {
+        if (m.folder === 'SENT' && m.from.address) self.add(m.from.address.toLowerCase());
+      }
+    }
+
+    const stats = new Map<string, { email: string; name?: string; nameAt: number; count: number; lastMs: number }>();
+    const record = (addr: ParsedEmailAddress, atMs: number) => {
+      const email = addr.address?.trim().toLowerCase();
+      if (!email || self.has(email)) return;
+      const entry = stats.get(email) ?? { email, nameAt: -Infinity, count: 0, lastMs: -Infinity };
+      entry.count += 1;
+      entry.lastMs = Math.max(entry.lastMs, atMs);
+      const name = addr.name?.trim();
+      if (name && atMs >= entry.nameAt) {
+        entry.name = name;
+        entry.nameAt = atMs;
+      }
+      stats.set(email, entry);
+    };
+    for (const thread of owned) {
+      for (const m of thread.messages) {
+        const atMs = Number.isNaN(Date.parse(m.date)) ? 0 : Date.parse(m.date);
+        if (m.folder === 'SENT') {
+          for (const r of [...m.to, ...m.cc]) record(r, atMs);
+        } else {
+          record(m.from, atMs);
+        }
+      }
+    }
+
+    const nowMs = this.now().getTime();
+    const contacts: MailContact[] = [];
+    for (const s of stats.values()) {
+      if (q && !s.email.includes(q) && !(s.name?.toLowerCase().includes(q) ?? false)) continue;
+      const ageDays = Math.max(0, (nowMs - s.lastMs) / 86_400_000);
+      const score = Math.round((s.count + Math.exp(-ageDays / 30) * 5) * 1000) / 1000;
+      contacts.push({
+        email: s.email,
+        ...(s.name ? { name: s.name } : {}),
+        count: s.count,
+        lastContactedAt: new Date(s.lastMs).toISOString(),
+        score,
+      });
+    }
+    contacts.sort((a, b) => b.score - a.score || Date.parse(b.lastContactedAt) - Date.parse(a.lastContactedAt));
+    return contacts.slice(0, limit);
+  }
+
+  /**
+   * Schedules an undo-able send. Exactly one of delaySeconds / sendAt is required and
+   * it must resolve to at least 1s in the future. Cancel with cancelPendingSend.
+   */
+  async createPendingSend(
+    ownerId: string,
+    input: Omit<SendMailInput, 'ownerId' | 'scheduledAt'> & { ownerId?: string },
+    timing: { delaySeconds?: number; sendAt?: string | Date },
+  ): Promise<PendingSendResult> {
+    const owner = ownerId?.trim();
+    if (!owner) throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    if (input.ownerId && input.ownerId.trim() !== owner) {
+      throw new SmartInboxError('OWNER_MISMATCH', 'input.ownerId does not match ownerId', 403);
+    }
+    const hasDelay = timing?.delaySeconds !== undefined && timing?.delaySeconds !== null;
+    const hasAt = timing?.sendAt !== undefined && timing?.sendAt !== null && timing?.sendAt !== '';
+    if (hasDelay === hasAt) {
+      throw new SmartInboxError('INVALID_SEND_DELAY', 'Provide exactly one of delaySeconds or sendAt', 400);
+    }
+    const nowMs = this.now().getTime();
+    let sendMs: number;
+    if (hasDelay) {
+      const delay = Number(timing.delaySeconds);
+      if (!Number.isFinite(delay) || delay < 1) {
+        throw new SmartInboxError('INVALID_SEND_DELAY', 'delaySeconds must be a number >= 1', 400);
+      }
+      sendMs = nowMs + Math.round(delay * 1000);
+    } else {
+      sendMs = timing.sendAt instanceof Date ? timing.sendAt.getTime() : Date.parse(String(timing.sendAt));
+      if (Number.isNaN(sendMs) || sendMs - nowMs < 1000) {
+        throw new SmartInboxError('INVALID_SEND_DELAY', 'sendAt must be a valid date at least 1s in the future', 400);
+      }
+    }
+    const result = await this.queueOrSendEmail({
+      ...input,
+      ownerId: owner,
+      scheduledAt: new Date(sendMs).toISOString(),
+    } as SendMailInput);
+    if (result.status !== 'SCHEDULED') {
+      throw new SmartInboxError('INVALID_SEND_DELAY', 'Pending send was not scheduled', 500);
+    }
+    return { status: 'pending', jobId: result.job.jobId, sendAt: result.job.scheduledAt, job: result.job };
+  }
+
+  /** Cancels a pending/scheduled send. False when missing, not owned, or no longer SCHEDULED. */
+  cancelPendingSend(ownerId: string, jobId: string): boolean {
+    const job = this.scheduledSends.get(jobId);
+    if (!job || job.ownerId !== ownerId || job.status !== 'SCHEDULED') return false;
+    job.status = 'CANCELLED';
+    return true;
+  }
+
+  /** JSON-safe export of everything the engine holds for one owner. */
+  exportUserData(ownerId: string): UserDataExport {
+    const owned = [...this.threads.values()]
+      .filter((t) => t.ownerId === ownerId)
+      .sort((a, b) => Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt))
+      .map((t) => this.cloneThread(t));
+    const data: UserDataExport = {
+      exportedAt: this.now().toISOString(),
+      ownerId,
+      threads: owned.map(({ messages: _messages, ...rest }) => rest),
+      messages: owned.flatMap((t) => t.messages),
+      drafts: this.listDrafts(ownerId),
+      labels: this.listLabels(ownerId),
+      scheduledSends: this.listScheduledSends(ownerId).map(({ approvalGrantId: _grant, ...rest }) => rest),
+      senderOverrides: this.listSenderCategoryOverrides(ownerId),
+      reports: this.listThreadReports(ownerId),
+    };
+    return JSON.parse(JSON.stringify(data)) as UserDataExport;
+  }
+
+  private requireOwnedThread(ownerId: string, threadId: string): MailThreadSummary {
+    const owner = ownerId?.trim();
+    if (!owner) throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    const thread = this.threads.get(threadId);
+    if (!thread || thread.ownerId !== owner) {
+      throw new SmartInboxError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
+    }
+    if (!thread.labels) thread.labels = [];
+    return thread;
+  }
+
   getStats() {
     let messageCount = 0;
     for (const thread of this.threads.values()) {
@@ -1800,6 +2205,12 @@ export class SmartInboxEngine {
     thread: MailThreadSummary;
     delivery?: MoxSendResult;
   }> {
+    // Per-account sender wins when the resolver returns one; resolver errors propagate.
+    const accountId = input.accountId?.trim();
+    if (accountId && this.accountSenderResolver) {
+      const resolved = this.accountSenderResolver(accountId, input.ownerId.trim());
+      if (resolved) sender = resolved;
+    }
     let delivery: MoxSendResult | undefined;
     if (sender) {
       delivery = await sender.sendMessage({
@@ -1928,6 +2339,7 @@ export class SmartInboxEngine {
       ...thread,
       accountIds: [...thread.accountIds],
       participants: [...thread.participants],
+      labels: [...(thread.labels ?? [])],
       messages: thread.messages.map((m) => ({
         ...m,
         references: [...m.references],

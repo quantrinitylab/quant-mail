@@ -1,6 +1,6 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { colors } from '../../theme/colors';
+import { makeStyles, type ThemeColors } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { formatBytes } from '../../lib/mail-utils';
 import { fileBadgeOf } from './attachments';
@@ -18,6 +18,7 @@ export interface AttachmentChipsProps {
 }
 
 export function AttachmentChips({ items, onRemove, disabled }: AttachmentChipsProps): React.ReactNode {
+  const styles = useStyles();
   if (items.length === 0) return null;
   return (
     <ScrollView
@@ -58,7 +59,7 @@ export function AttachmentChips({ items, onRemove, disabled }: AttachmentChipsPr
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   row: {
     gap: spacing.sm,
     paddingVertical: spacing.sm,
@@ -112,4 +113,4 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.bold,
   },
-});
+}));

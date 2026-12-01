@@ -7,7 +7,6 @@ import {
   Platform,
   RefreshControl,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
@@ -24,6 +23,7 @@ import {
   FileText,
   Inbox,
   Info,
+  Filter,
   Mail,
   RefreshCw,
   Search,
@@ -33,14 +33,24 @@ import {
   Sparkles,
   SquarePen,
   Star,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { colors } from '../theme/colors';
+import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Category, Draft, Focus, Folder, Thread, ThreadPatch } from '../types';
-import { apiClient } from '../lib/api-client';
+import { apiClient, isApiError } from '../lib/api-client';
+import {
+  getPrefs,
+  listLabels,
+  listThreads,
+  listViews,
+  moveThread,
+  patchThread,
+} from '../lib/api-mail';
+import type { MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
 import { storage } from '../lib/storage';
 import {
   avatarColor,
@@ -155,6 +165,8 @@ interface FilterPillProps {
 }
 
 function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): React.ReactNode {
+  const { colors } = useTheme();
+  const styles = useStyles();
   return (
     <TouchableOpacity
       onPress={onPress}
@@ -173,6 +185,8 @@ function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): Reac
 
 export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const insets = useSafeAreaInsets();
+  const { colors } = useTheme();
+  const styles = useStyles();
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -201,6 +215,11 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const [swipePrefs, setSwipePrefs] = useState<SwipePrefs>(DEFAULT_SWIPE_PREFS);
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
   const [dismissedStatus, setDismissedStatus] = useState<string | null>(null);
+  const [labels, setLabels] = useState<MailLabel[]>([]);
+  const [views, setViews] = useState<MailView[]>([]);
+  const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [listsError, setListsError] = useState<string | null>(null);
 
   const requestSeq = useRef(0);
   const rawCountRef = useRef(0);
@@ -211,7 +230,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
 
   const isDrafts = folder === 'DRAFTS';
-  const filtersApply = folder === 'INBOX';
+  const filtersApply = folder === 'INBOX' && activeViewId === null && activeLabelId === null;
   const isSelectionMode = selectedIds.size > 0;
   const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
   const activeFilterCount = filtersApply
@@ -222,19 +241,40 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   // Preferences, accounts, counts
   // --------------------------------------------------------------------------
 
+  const applySwipePrefs = (next: SwipePrefs) => {
+    setSwipePrefs((prev) => (prev.left === next.left && prev.right === next.right ? prev : next));
+  };
+
+  /** Server `swipeActions` win; the local mirror covers offline or a missing prefs route. */
   const loadSwipePrefs = async (): Promise<void> => {
+    try {
+      const prefs = await getPrefs();
+      if (prefs.swipeActions && (prefs.swipeActions.left || prefs.swipeActions.right)) {
+        applySwipePrefs(resolveSwipePrefs(prefs.swipeActions));
+        return;
+      }
+    } catch {
+      // Fall through to the local mirror.
+    }
     try {
       const raw = await storage.getItem(SWIPE_PREFS_KEY);
       const parsed: unknown = raw ? JSON.parse(raw) : null;
-      const next = resolveSwipePrefs(parsed);
-      setSwipePrefs((prev) => (prev.left === next.left && prev.right === next.right ? prev : next));
+      applySwipePrefs(resolveSwipePrefs(parsed));
     } catch {
-      setSwipePrefs((prev) =>
-        prev.left === DEFAULT_SWIPE_PREFS.left && prev.right === DEFAULT_SWIPE_PREFS.right
-          ? prev
-          : DEFAULT_SWIPE_PREFS,
-      );
+      applySwipePrefs(DEFAULT_SWIPE_PREFS);
     }
+  };
+
+  const loadLists = async (): Promise<void> => {
+    const [labelResult, viewResult] = await Promise.allSettled([listLabels(), listViews()]);
+    const problems: string[] = [];
+    if (labelResult.status === 'fulfilled') setLabels(labelResult.value);
+    else if (isApiError(labelResult.reason) && labelResult.reason.status === 404) setLabels([]);
+    else problems.push('labels');
+    if (viewResult.status === 'fulfilled') setViews(viewResult.value);
+    else if (isApiError(viewResult.reason) && viewResult.reason.status === 404) setViews([]);
+    else problems.push('views');
+    setListsError(problems.length > 0 ? `Could not load ${problems.join(' and ')}.` : null);
   };
 
   const loadInboxUnread = async (): Promise<void> => {
@@ -263,6 +303,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   useEffect(() => {
     let cancelled = false;
     void loadSwipePrefs();
+    void loadLists();
     apiClient
       .getAccounts()
       .then((rows) => {
@@ -330,17 +371,52 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     rawCountRef.current = 0;
   };
 
-  const threadQuery = (offset: number) => ({
-    accountId: activeAccountId ?? undefined,
-    folder: viewFilter === 'STARRED' ? undefined : folder,
-    category: filtersApply && category !== 'ALL' ? category : undefined,
-    focus: filtersApply && focus !== 'ALL' ? focus : undefined,
-    q: debouncedQuery || undefined,
-    unreadOnly: viewFilter === 'UNREAD' ? true : undefined,
-    flaggedOnly: viewFilter === 'STARRED' ? true : undefined,
-    limit: PAGE_SIZE,
-    offset,
-  });
+  const activeView = activeViewId ? views.find((view) => view.id === activeViewId) ?? null : null;
+  const activeLabel = activeLabelId ? labels.find((label) => label.id === activeLabelId) ?? null : null;
+  const scopedByList = activeView !== null || activeLabelId !== null;
+
+  const threadQuery = (offset: number): ThreadListQuery => {
+    const base: ThreadListQuery = {
+      accountId: activeAccountId ?? undefined,
+      folder: viewFilter === 'STARRED' ? undefined : folder,
+      category: filtersApply && category !== 'ALL' ? category : undefined,
+      focus: filtersApply && focus !== 'ALL' ? focus : undefined,
+      q: debouncedQuery || undefined,
+      unread: viewFilter === 'UNREAD' ? true : undefined,
+      limit: PAGE_SIZE,
+      offset,
+    };
+    if (activeView) {
+      const filters = activeView.filters ?? {};
+      return {
+        ...base,
+        folder: filters.folder,
+        category: undefined,
+        focus: undefined,
+        label: filters.label,
+        from: filters.from,
+        unread: filters.unread || undefined,
+        hasAttachment: filters.hasAttachment || undefined,
+        q: [filters.q, debouncedQuery].filter((part) => part && part.trim()).join(' ') || undefined,
+      };
+    }
+    if (activeLabelId) {
+      return { ...base, folder: undefined, category: undefined, focus: undefined, label: activeLabelId };
+    }
+    return base;
+  };
+
+  /** `/v1/mail/threads` has no starred filter in the shared contract, so Starred filters client-side. */
+  const fetchThreads = (offset: number): Promise<Thread[]> =>
+    viewFilter === 'STARRED' && !scopedByList
+      ? apiClient.getThreads({
+          accountId: activeAccountId ?? undefined,
+          q: debouncedQuery || undefined,
+          flaggedOnly: true,
+          limit: PAGE_SIZE,
+          offset,
+        })
+      : listThreads(threadQuery(offset));
 
   const visibleInStarred = (rows: Thread[]): Thread[] =>
     viewFilter === 'STARRED'
@@ -364,7 +440,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         setHasMore(false);
         rawCountRef.current = 0;
       } else {
-        const rows = await apiClient.getThreads(threadQuery(0));
+        const rows = await fetchThreads(0);
         if (requestSeq.current !== seq) return;
         rawCountRef.current = rows.length;
         setThreads(visibleInStarred(rows));
@@ -390,7 +466,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     const seq = requestSeq.current;
     setLoadingMore(true);
     try {
-      const rows = await apiClient.getThreads(threadQuery(rawCountRef.current));
+      const rows = await fetchThreads(rawCountRef.current);
       if (requestSeq.current !== seq) return;
       rawCountRef.current += rows.length;
       const incoming = visibleInStarred(rows);
@@ -411,12 +487,12 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   useEffect(() => {
     if (!accountsReady) return;
     void loadRows();
-  }, [accountsReady, activeAccountId, folder, viewFilter, category, focus, queryDep]);
+  }, [accountsReady, activeAccountId, folder, viewFilter, category, focus, queryDep, activeLabelId, activeViewId]);
 
   const refresh = async (): Promise<void> => {
     setRefreshing(true);
     try {
-      await Promise.all([loadRows(true), loadInboxUnread(), loadSwipePrefs()]);
+      await Promise.all([loadRows(true), loadInboxUnread(), loadSwipePrefs(), loadLists()]);
     } finally {
       setRefreshing(false);
     }
@@ -444,8 +520,20 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   // --------------------------------------------------------------------------
 
   const belongsInView = (thread: Thread): boolean => {
+    const hidden = thread.folder === 'TRASH' || thread.folder === 'SPAM';
+    if (activeView) {
+      const filters = activeView.filters ?? {};
+      if (filters.folder) {
+        if (thread.folder !== filters.folder) return false;
+      } else if (hidden) {
+        return false;
+      }
+      if (filters.unread && !thread.unread) return false;
+      return true;
+    }
+    if (activeLabelId) return !hidden;
     if (viewFilter === 'STARRED') {
-      return thread.flagged && thread.folder !== 'TRASH' && thread.folder !== 'SPAM';
+      return thread.flagged && !hidden;
     }
     if (thread.folder !== folder) return false;
     if (viewFilter === 'UNREAD') return thread.unread;
@@ -478,20 +566,32 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     });
   };
 
-  /** Optimistic update. Returns the number of threads the server rejected. */
+  /**
+   * Optimistic update. Folder changes go through POST /move; read and flag state through PATCH.
+   * Returns the number of threads the server rejected.
+   */
   const updateThreads = async (ids: string[], patch: ThreadPatch): Promise<number> => {
     applyLocal(ids, patch);
+    const target = patch.folder;
+    const isMove = target === 'INBOX' || target === 'ARCHIVE' || target === 'TRASH' || target === 'SPAM';
+    const flags: { unread?: boolean; flagged?: boolean } = {};
+    if (patch.unread !== undefined) flags.unread = patch.unread;
+    if (patch.flagged !== undefined) flags.flagged = patch.flagged;
     const results = await Promise.all(
-      ids.map(async (id): Promise<Thread | null> => {
+      ids.map(async (id): Promise<Thread | 'ok' | null> => {
         try {
-          return await apiClient.updateThread(id, patch);
+          let latest: Thread | undefined;
+          if (target !== undefined && !isMove) return await apiClient.updateThread(id, patch);
+          if (isMove) latest = await moveThread(id, target as MoveFolder);
+          if (Object.keys(flags).length > 0) latest = await patchThread(id, flags);
+          return latest ?? 'ok';
         } catch {
           return null;
         }
       }),
     );
-    const confirmed = results.filter((row): row is Thread => row !== null);
-    const failed = ids.length - confirmed.length;
+    const confirmed = results.filter((row): row is Thread => row !== null && row !== 'ok');
+    const failed = results.filter((row) => row === null).length;
     if (failed > 0) {
       setError(
         failed === 1 ? 'One conversation could not be updated.' : `${failed} conversations could not be updated.`,
@@ -618,8 +718,9 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   // Navigation between views
   // --------------------------------------------------------------------------
 
-  const activeChip: ViewChip | null =
-    folder === 'INBOX'
+  const activeChip: ViewChip | null = scopedByList
+    ? null
+    : folder === 'INBOX'
       ? viewFilter === 'UNREAD'
         ? 'UNREAD'
         : viewFilter === 'STARRED'
@@ -631,9 +732,15 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           ? 'SENT'
           : null;
 
+  const clearListScope = () => {
+    setActiveLabelId(null);
+    setActiveViewId(null);
+  };
+
   const selectChip = (chip: ViewChip) => {
     if (chip === activeChip) return;
     resetScope();
+    clearListScope();
     if (chip === 'DRAFTS') {
       setFolder('DRAFTS');
       setViewFilter('ALL');
@@ -647,17 +754,45 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   };
 
   const selectShowFilter = (next: ViewFilter) => {
-    if (next === viewFilter && folder === 'INBOX') return;
+    if (next === viewFilter && folder === 'INBOX' && !scopedByList) return;
     resetScope();
+    clearListScope();
     setFolder('INBOX');
     setViewFilter(next);
   };
 
   const selectFolder = (next: Folder) => {
     setDrawerOpen(false);
-    if (next === folder && viewFilter === 'ALL') return;
+    if (next === folder && viewFilter === 'ALL' && !scopedByList) return;
     resetScope();
+    clearListScope();
     setFolder(next);
+    setViewFilter('ALL');
+  };
+
+  const selectLabel = (label: MailLabel) => {
+    setDrawerOpen(false);
+    if (activeLabelId === label.id && !activeViewId) return;
+    resetScope();
+    setActiveViewId(null);
+    setActiveLabelId(label.id);
+    setFolder('INBOX');
+    setViewFilter('ALL');
+  };
+
+  const selectView = (view: MailView | null) => {
+    setDrawerOpen(false);
+    if (view === null) {
+      if (!activeViewId) return;
+      resetScope();
+      clearListScope();
+      return;
+    }
+    if (activeViewId === view.id) return;
+    resetScope();
+    setActiveLabelId(null);
+    setActiveViewId(view.id);
+    setFolder('INBOX');
     setViewFilter('ALL');
   };
 
@@ -721,9 +856,24 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     return threads.map((thread): ListRow => ({ kind: 'thread', key: `t:${thread.threadId}`, thread }));
   }, [isDrafts, drafts, threads, debouncedQuery]);
 
-  const viewTitle =
-    viewFilter === 'UNREAD' ? 'Unread' : viewFilter === 'STARRED' ? 'Starred' : FOLDER_TITLES[folder];
-  const TitleIcon = viewFilter === 'UNREAD' ? Mail : viewFilter === 'STARRED' ? Star : FOLDER_ICONS[folder];
+  const viewTitle = activeView
+    ? activeView.name
+    : activeLabel
+      ? activeLabel.name
+      : viewFilter === 'UNREAD'
+        ? 'Unread'
+        : viewFilter === 'STARRED'
+          ? 'Starred'
+          : FOLDER_TITLES[folder];
+  const TitleIcon = activeView
+    ? Filter
+    : activeLabel
+      ? Tag
+      : viewFilter === 'UNREAD'
+        ? Mail
+        : viewFilter === 'STARRED'
+          ? Star
+          : FOLDER_ICONS[folder];
 
   // --------------------------------------------------------------------------
   // Render helpers
@@ -893,6 +1043,42 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           >
             <chip.Icon size={14} color={active ? colors.accent : colors.muted} />
             <Text style={[styles.viewChipText, active && styles.viewChipTextActive]}>{chip.label}</Text>
+          </TouchableOpacity>
+        );
+      })}
+      {activeLabel ? (
+        <TouchableOpacity
+          key={`label:${activeLabel.id}`}
+          onPress={() => selectChip('INBOX')}
+          activeOpacity={0.8}
+          style={[styles.viewChip, styles.viewChipActive]}
+          accessibilityRole="button"
+          accessibilityState={{ selected: true }}
+          accessibilityLabel={`Label ${activeLabel.name}, tap to clear`}
+        >
+          <View style={[styles.pillDot, { backgroundColor: activeLabel.color || colors.accent }]} />
+          <Text style={[styles.viewChipText, styles.viewChipTextActive]}>{activeLabel.name}</Text>
+          <X size={12} color={colors.accent} />
+        </TouchableOpacity>
+      ) : null}
+      {views.map((view) => {
+        const active = activeViewId === view.id;
+        return (
+          <TouchableOpacity
+            key={`view:${view.id}`}
+            onPress={() => selectView(active ? null : view)}
+            activeOpacity={0.8}
+            style={[styles.viewChip, active && styles.viewChipActive]}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={`View ${view.name}`}
+          >
+            {view.icon ? (
+              <Text style={styles.viewChipEmoji}>{view.icon}</Text>
+            ) : (
+              <Filter size={14} color={active ? colors.accent : colors.muted} />
+            )}
+            <Text style={[styles.viewChipText, active && styles.viewChipTextActive]}>{view.name}</Text>
           </TouchableOpacity>
         );
       })}
@@ -1122,6 +1308,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         swipeRight={swipePrefs.right}
         onSwipeStart={() => void loadSwipePrefs()}
         recipientMode={folder === 'SENT'}
+        labels={labels}
       />
     );
   };
@@ -1229,6 +1416,14 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         unreadCounts={{ INBOX: inboxUnread }}
         onSelectAccount={selectAccount}
         onSelectFolder={selectFolder}
+        labels={labels}
+        views={views}
+        activeLabelId={activeLabelId}
+        activeViewId={activeViewId}
+        onSelectLabel={selectLabel}
+        onSelectView={(view) => selectView(view)}
+        listsError={listsError}
+        onRetryLists={() => void loadLists()}
         onClose={() => setDrawerOpen(false)}
       />
 
@@ -1374,7 +1569,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   screen: {
     flex: 1,
     backgroundColor: colors.background,
@@ -1529,6 +1724,9 @@ const styles = StyleSheet.create({
   viewChipTextActive: {
     color: colors.accent,
     fontWeight: typography.fontWeights.semibold,
+  },
+  viewChipEmoji: {
+    fontSize: typography.fontSizes.sm,
   },
 
   // Banners
@@ -1872,4 +2070,4 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
   },
-});
+}));

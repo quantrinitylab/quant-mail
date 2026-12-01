@@ -1,0 +1,442 @@
+/**
+ * QuantMail Mobile - Settings, account and auth endpoints (PARITY.md API contract).
+ * Every call goes to the real backend through `apiClient.call`. There are no mock fallbacks:
+ * callers surface errors and empty states themselves.
+ */
+
+import { apiClient, AuthSessionResponse, UserProfile } from './api-client';
+import { storage } from './storage';
+import { Account, AccountProvider, Thread } from '../types';
+
+// ============================================================================
+// Preferences
+// ============================================================================
+
+export type ThemePref = 'system' | 'light' | 'dark';
+
+export interface ThemePrefs {
+  theme: ThemePref;
+  highContrast: boolean;
+}
+
+export type NotificationMode = 'all' | 'primary' | 'senders' | 'none';
+
+export interface NotificationPrefs {
+  enabled: boolean;
+  mode: NotificationMode;
+  senders: string[];
+}
+
+export interface SwipeActionPrefs {
+  left: string[];
+  right: string[];
+}
+
+export interface Prefs {
+  theme?: ThemePref;
+  highContrast?: boolean;
+  language?: string;
+  hideSignatures?: boolean;
+  sidebarHidden?: boolean;
+  hoverActions?: string[];
+  swipeActions?: SwipeActionPrefs;
+  undoSendSeconds?: number;
+  notifications?: NotificationPrefs;
+  shortcuts?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+const PREFS_CACHE_KEY = 'quantmail:prefs';
+const THEME_CACHE_KEY = 'quantmail:theme_prefs';
+const PREFS_MAX_BYTES = 32 * 1024;
+
+export async function readCachedPrefs(): Promise<Prefs> {
+  const raw = await storage.getItem(PREFS_CACHE_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Prefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeCachedPrefs(prefs: Prefs): Promise<void> {
+  await storage.setItem(PREFS_CACHE_KEY, JSON.stringify(prefs));
+}
+
+/** GET /v1/prefs -> { prefs }. Mirrors the result locally. */
+export async function fetchPrefs(): Promise<Prefs> {
+  const res = await apiClient.call<{ prefs?: Prefs }>('/v1/prefs');
+  const prefs = res?.prefs && typeof res.prefs === 'object' ? res.prefs : {};
+  await writeCachedPrefs(prefs);
+  return prefs;
+}
+
+/** PUT /v1/prefs { prefs } (server shallow-merges). Returns the merged prefs. */
+export async function savePrefs(patch: Prefs): Promise<Prefs> {
+  const body = { prefs: patch };
+  if (JSON.stringify(body).length > PREFS_MAX_BYTES) {
+    throw new Error('Preferences are too large to save (32 KB limit).');
+  }
+  // The cache is written only after the server accepts the change, so a failed save never
+  // leaves a local value that looks persisted.
+  const res = await apiClient.call<{ prefs?: Prefs }>('/v1/prefs', { method: 'PUT', body });
+  if (res?.prefs && typeof res.prefs === 'object') {
+    await writeCachedPrefs(res.prefs);
+    return res.prefs;
+  }
+  const merged = { ...(await readCachedPrefs()), ...patch };
+  await writeCachedPrefs(merged);
+  return merged;
+}
+
+export async function readCachedThemePrefs(): Promise<ThemePrefs | null> {
+  const raw = await storage.getItem(THEME_CACHE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ThemePrefs>;
+    const theme = parsed.theme === 'light' || parsed.theme === 'dark' ? parsed.theme : 'system';
+    return { theme, highContrast: parsed.highContrast === true };
+  } catch {
+    return null;
+  }
+}
+
+export async function writeCachedThemePrefs(prefs: ThemePrefs): Promise<void> {
+  await storage.setItem(THEME_CACHE_KEY, JSON.stringify(prefs));
+}
+
+// ============================================================================
+// Labels and blocked senders
+// ============================================================================
+
+export interface Label {
+  id: string;
+  name: string;
+  color: string;
+  icon?: string;
+  rules?: unknown;
+  createdAt: string;
+}
+
+export interface LabelInput {
+  name: string;
+  color?: string;
+  icon?: string;
+  rules?: unknown;
+}
+
+export async function listLabels(): Promise<Label[]> {
+  const res = await apiClient.call<{ labels?: Label[] }>('/v1/labels');
+  return Array.isArray(res?.labels) ? res.labels : [];
+}
+
+export async function createLabel(input: LabelInput): Promise<Label> {
+  const res = await apiClient.call<{ label: Label }>('/v1/labels', { method: 'POST', body: input });
+  return res.label;
+}
+
+export async function updateLabel(id: string, patch: Partial<LabelInput>): Promise<Label> {
+  const res = await apiClient.call<{ label: Label }>(`/v1/labels/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: patch,
+  });
+  return res.label;
+}
+
+export async function deleteLabel(id: string): Promise<void> {
+  await apiClient.call<void>(`/v1/labels/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export interface BlockedSender {
+  address: string;
+  createdAt?: string;
+}
+
+export async function listBlockedSenders(): Promise<BlockedSender[]> {
+  const res = await apiClient.call<{ blockedSenders?: Array<BlockedSender | string>; senders?: Array<BlockedSender | string> }>(
+    '/v1/blocked-senders'
+  );
+  const raw = res?.blockedSenders ?? res?.senders ?? [];
+  return Array.isArray(raw) ? raw.map((s) => (typeof s === 'string' ? { address: s } : s)) : [];
+}
+
+export async function blockSender(address: string): Promise<void> {
+  await apiClient.call<unknown>('/v1/blocked-senders', {
+    method: 'POST',
+    body: { address: address.trim().toLowerCase() },
+  });
+}
+
+export async function unblockSender(address: string): Promise<void> {
+  await apiClient.call<void>(`/v1/blocked-senders/${encodeURIComponent(address)}`, { method: 'DELETE' });
+}
+
+// ============================================================================
+// Connected mailboxes
+// ============================================================================
+
+export interface MailboxServerConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+}
+
+export interface MailboxConnectInput {
+  provider: Extract<AccountProvider, 'GMAIL' | 'OUTLOOK' | 'IMAP'>;
+  email: string;
+  displayName?: string;
+  /** App password for Gmail/Outlook, or the mailbox password for IMAP. */
+  password: string;
+  username?: string;
+  imap?: MailboxServerConfig;
+  smtp?: MailboxServerConfig;
+}
+
+export interface MailboxTestResult {
+  imap: { ok: boolean; error?: string };
+  smtp: { ok: boolean; error?: string };
+}
+
+export const PROVIDER_PRESETS: Record<'GMAIL' | 'OUTLOOK', { imap: MailboxServerConfig; smtp: MailboxServerConfig }> = {
+  GMAIL: {
+    imap: { host: 'imap.gmail.com', port: 993, secure: true },
+    smtp: { host: 'smtp.gmail.com', port: 465, secure: true },
+  },
+  OUTLOOK: {
+    imap: { host: 'outlook.office365.com', port: 993, secure: true },
+    smtp: { host: 'smtp.office365.com', port: 587, secure: false },
+  },
+};
+
+function mailboxBody(input: MailboxConnectInput) {
+  const preset = input.provider === 'IMAP' ? undefined : PROVIDER_PRESETS[input.provider];
+  return {
+    provider: input.provider,
+    email: input.email.trim().toLowerCase(),
+    displayName: input.displayName?.trim() || input.email.trim(),
+    username: input.username?.trim() || input.email.trim().toLowerCase(),
+    password: input.password,
+    imap: input.imap ?? preset?.imap,
+    smtp: input.smtp ?? preset?.smtp,
+  };
+}
+
+export async function listAccounts(): Promise<Account[]> {
+  const res = await apiClient.call<{ accounts?: Account[] }>('/v1/accounts');
+  return Array.isArray(res?.accounts) ? res.accounts : [];
+}
+
+/** POST /v1/accounts/test -> { imap:{ok,error?}, smtp:{ok,error?} } */
+export async function testMailbox(input: MailboxConnectInput): Promise<MailboxTestResult> {
+  return apiClient.call<MailboxTestResult>('/v1/accounts/test', { method: 'POST', body: mailboxBody(input) });
+}
+
+/** POST /v1/accounts -> { account } */
+export async function connectMailbox(input: MailboxConnectInput): Promise<Account> {
+  const res = await apiClient.call<{ account: Account }>('/v1/accounts', { method: 'POST', body: mailboxBody(input) });
+  return res.account;
+}
+
+export async function resumeAccount(accountId: string): Promise<Account | null> {
+  const res = await apiClient.call<{ account?: Account }>(`/v1/accounts/${encodeURIComponent(accountId)}/resume`, {
+    method: 'POST',
+  });
+  return res?.account ?? null;
+}
+
+export async function syncAccount(accountId: string): Promise<{ syncedCount?: number; errors?: string[] }> {
+  return apiClient.call<{ syncedCount?: number; errors?: string[] }>(
+    `/v1/accounts/${encodeURIComponent(accountId)}/sync`,
+    { method: 'POST' }
+  );
+}
+
+export async function disconnectAccount(accountId: string): Promise<void> {
+  await apiClient.call<void>(`/v1/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
+}
+
+// ============================================================================
+// Auth (no mock fallbacks)
+// ============================================================================
+
+async function persistSession(res: AuthSessionResponse): Promise<AuthSessionResponse> {
+  if (!res?.token || !res.user) {
+    throw new Error(res?.message || 'Sign-in failed. The server did not return a session.');
+  }
+  apiClient.setAuthToken(res.token);
+  apiClient.setOwnerId(res.user.id);
+  await storage.setUserProfile(res.user);
+  if (res.account) {
+    const existing = await storage.getAccounts();
+    await storage.saveAccounts([res.account, ...existing.filter((a) => a.accountId !== res.account!.accountId)]);
+    await storage.setActiveAccountId(res.account.accountId);
+  }
+  // Written last: storage notifies auth listeners, which navigate into the app.
+  await storage.setAuthToken(res.token);
+  return res;
+}
+
+export async function startSignup(email: string): Promise<{ success: boolean; message?: string }> {
+  return apiClient.call<{ success: boolean; message?: string }>('/v1/auth/signup/start', {
+    method: 'POST',
+    body: { email: email.trim().toLowerCase() },
+  });
+}
+
+export async function verifySignup(
+  email: string,
+  code: string
+): Promise<{ success: boolean; verificationToken: string; message?: string }> {
+  return apiClient.call<{ success: boolean; verificationToken: string; message?: string }>('/v1/auth/signup/verify', {
+    method: 'POST',
+    body: { email: email.trim().toLowerCase(), code: code.trim() },
+  });
+}
+
+export async function checkHandle(handle: string): Promise<{ available: boolean; handle: string; message?: string }> {
+  return apiClient.call<{ available: boolean; handle: string; message?: string }>('/v1/auth/handles/check', {
+    method: 'POST',
+    body: { handle: handle.trim().toLowerCase().replace(/^@/, '') },
+  });
+}
+
+export async function completeSignup(params: {
+  verificationToken: string;
+  handle: string;
+  displayName: string;
+  password?: string;
+}): Promise<AuthSessionResponse> {
+  const res = await apiClient.call<AuthSessionResponse>('/v1/auth/signup/complete', {
+    method: 'POST',
+    body: {
+      verificationToken: params.verificationToken,
+      handle: params.handle.trim().toLowerCase().replace(/^@/, ''),
+      displayName: params.displayName.trim(),
+      password: params.password,
+    },
+  });
+  return persistSession(res);
+}
+
+export async function login(identifier: string, password?: string): Promise<AuthSessionResponse> {
+  const res = await apiClient.call<AuthSessionResponse>('/v1/auth/login', {
+    method: 'POST',
+    body: { identifier: identifier.trim().toLowerCase(), password },
+  });
+  return persistSession(res);
+}
+
+export async function fetchMe(): Promise<UserProfile> {
+  const res = await apiClient.call<{ user: UserProfile }>('/v1/auth/me');
+  if (!res?.user) throw new Error('Could not load your profile.');
+  await storage.setUserProfile(res.user);
+  return res.user;
+}
+
+/** POST /v1/auth/logout revokes the token server-side; local session is cleared either way. */
+export async function logout(): Promise<{ revoked: boolean; error?: string }> {
+  let revoked = true;
+  let error: string | undefined;
+  try {
+    await apiClient.call<unknown>('/v1/auth/logout', { method: 'POST' });
+  } catch (err) {
+    revoked = false;
+    error = err instanceof Error ? err.message : String(err);
+  }
+  apiClient.setAuthToken(null);
+  await storage.removeUserProfile();
+  await storage.saveAccounts([]);
+  await storage.setActiveAccountId(null);
+  await storage.removeItem(PREFS_CACHE_KEY);
+  await storage.removeAuthToken();
+  return { revoked, error };
+}
+
+// ============================================================================
+// Feedback, support, export
+// ============================================================================
+
+export type FeedbackCategory = 'bug' | 'idea' | 'question' | 'other';
+
+export async function sendFeedback(input: {
+  message: string;
+  category?: FeedbackCategory;
+  rating?: number;
+}): Promise<{ id: string }> {
+  return apiClient.call<{ id: string }>('/v1/feedback', { method: 'POST', body: input });
+}
+
+export async function askSupport(message: string): Promise<string> {
+  const res = await apiClient.call<{ reply?: string }>('/v1/support/chat', { method: 'POST', body: { message } });
+  return res?.reply ?? '';
+}
+
+/** GET /v1/export -> JSON document with the user's data. */
+export async function exportData(): Promise<unknown> {
+  return apiClient.call<unknown>('/v1/export');
+}
+
+// ============================================================================
+// Contacts and search
+// ============================================================================
+
+export interface ContactSuggestion {
+  email: string;
+  name?: string;
+  lastContactedAt?: string;
+  count?: number;
+}
+
+export async function searchContacts(q: string): Promise<ContactSuggestion[]> {
+  const res = await apiClient.call<{ contacts?: ContactSuggestion[] }>('/v1/contacts', { params: { q } });
+  return Array.isArray(res?.contacts) ? res.contacts : [];
+}
+
+export type SearchThread = Thread & { labels?: string[]; hasAttachments?: boolean };
+
+export interface ThreadSearchParams {
+  q?: string;
+  from?: string;
+  label?: string;
+  unread?: boolean;
+  hasAttachment?: boolean;
+  folder?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function searchThreads(params: ThreadSearchParams): Promise<SearchThread[]> {
+  const res = await apiClient.call<{ threads?: SearchThread[] }>('/v1/mail/threads', {
+    params: {
+      q: params.q?.trim() || undefined,
+      from: params.from?.trim() || undefined,
+      label: params.label || undefined,
+      unread: params.unread ? true : undefined,
+      hasAttachment: params.hasAttachment ? true : undefined,
+      folder: params.folder || undefined,
+      limit: params.limit ?? 30,
+      offset: params.offset ?? 0,
+    },
+  });
+  return Array.isArray(res?.threads) ? res.threads : [];
+}
+
+// ============================================================================
+// Push devices
+// ============================================================================
+
+export async function registerPushDevice(input: { token: string; platform: string }): Promise<void> {
+  await apiClient.call<unknown>('/v1/push/devices', { method: 'POST', body: input });
+}
+
+export function errorText(err: unknown, fallback = 'Something went wrong.'): string {
+  if (err instanceof Error && err.message) {
+    if (/Network request failed|Failed to fetch|Aborted/i.test(err.message)) {
+      return 'Can’t reach QuantMail. Check your connection and try again.';
+    }
+    return err.message;
+  }
+  return fallback;
+}

@@ -9,15 +9,18 @@ import {
   CheckCheck,
   Code2,
   CornerDownLeft,
+  Eye,
   FileEdit,
   Inbox,
   LayoutGrid,
+  PanelLeft,
   Plus,
   Search,
   Send,
   Settings,
   ShieldAlert,
   Star,
+  Tag,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -33,12 +36,19 @@ export interface CommandPaletteProps {
   onOpenDevConsole: () => void;
   onToggleDensity: () => void;
   onMarkAllRead: () => void;
+  labels?: Array<{ id: string; name: string }>;
+  views?: Array<{ id: string; name: string }>;
+  onOpenLabel?: (labelId: string) => void;
+  onOpenView?: (viewId: string) => void;
+  onCreateLabel?: () => void;
+  onCreateView?: () => void;
+  onToggleSidebar?: () => void;
 }
 
 interface CommandItem {
   id: string;
   label: string;
-  section: 'Quick Actions' | 'Mailbox';
+  section: 'Quick Actions' | 'Mailbox' | 'Labels' | 'Views';
   hint: string;
   icon: typeof Inbox;
   keywords: string[];
@@ -56,6 +66,13 @@ export default function CommandPalette({
   onOpenDevConsole,
   onToggleDensity,
   onMarkAllRead,
+  labels,
+  views,
+  onOpenLabel,
+  onOpenView,
+  onCreateLabel,
+  onCreateView,
+  onToggleSidebar,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -233,17 +250,100 @@ export default function CommandPalette({
           onNavigate('TRASH');
         },
       },
+      ...(onToggleSidebar
+        ? [
+            {
+              id: 'toggle-sidebar',
+              label: 'Toggle Sidebar',
+              section: 'Quick Actions' as const,
+              hint: '',
+              icon: PanelLeft,
+              keywords: ['sidebar', 'collapse', 'hide', 'show', 'nav'],
+              run: () => {
+                onClose();
+                onToggleSidebar();
+              },
+            },
+          ]
+        : []),
+      ...(onCreateLabel
+        ? [
+            {
+              id: 'create-label',
+              label: 'Create Label',
+              section: 'Labels' as const,
+              hint: '',
+              icon: Tag,
+              keywords: ['label', 'new', 'create', 'tag'],
+              run: () => {
+                onClose();
+                onCreateLabel();
+              },
+            },
+          ]
+        : []),
+      ...(onOpenLabel
+        ? (labels ?? []).map((entry) => ({
+            id: `label:${entry.id}`,
+            label: `Go to ${entry.name}`,
+            section: 'Labels' as const,
+            hint: '',
+            icon: Tag,
+            keywords: ['label', 'go', entry.name],
+            run: () => {
+              onClose();
+              onOpenLabel(entry.id);
+            },
+          }))
+        : []),
+      ...(onCreateView
+        ? [
+            {
+              id: 'create-view',
+              label: 'Create View',
+              section: 'Views' as const,
+              hint: '',
+              icon: Eye,
+              keywords: ['view', 'new', 'create', 'filter', 'saved search'],
+              run: () => {
+                onClose();
+                onCreateView();
+              },
+            },
+          ]
+        : []),
+      ...(onOpenView
+        ? (views ?? []).map((entry) => ({
+            id: `view:${entry.id}`,
+            label: `Go to ${entry.name}`,
+            section: 'Views' as const,
+            hint: '',
+            icon: Eye,
+            keywords: ['view', 'go', entry.name],
+            run: () => {
+              onClose();
+              onOpenView(entry.id);
+            },
+          }))
+        : []),
     ],
     [
+      labels,
       onClose,
       onCompose,
+      onCreateLabel,
+      onCreateView,
       onMarkAllRead,
       onNavigate,
       onOpenCalendar,
       onOpenContacts,
       onOpenDevConsole,
+      onOpenLabel,
       onOpenSettings,
+      onOpenView,
       onToggleDensity,
+      onToggleSidebar,
+      views,
     ],
   );
 
@@ -342,7 +442,7 @@ export default function CommandPalette({
       className="palette-overlay"
       onMouseDown={handleOverlayMouseDown}
       role="presentation"
-      style={{ background: 'rgba(0, 0, 0, 0.76)' }}
+      style={{ background: 'var(--overlay)' }}
     >
       <div
         className="palette"
@@ -350,34 +450,34 @@ export default function CommandPalette({
         aria-modal="true"
         aria-label="Command palette"
         style={{
-          background: '#000000',
-          border: '1px solid #2F3336',
-          color: '#EFF3F4',
+          background: 'var(--card)',
+          border: '1px solid var(--border)',
+          color: 'var(--text)',
         }}
       >
         <div
           className="palette-input-wrap"
-          style={{ borderBottom: '1px solid #2F3336', background: '#16181C' }}
+          style={{ borderBottom: '1px solid var(--border)', background: 'var(--card-raised)' }}
         >
-          <Search size={15} aria-hidden style={{ color: '#71767B' }} />
+          <Search size={15} aria-hidden style={{ color: 'var(--muted)' }} />
           <input
             ref={inputRef}
             className="palette-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search actions, folders, or settings..."
+            placeholder="Search actions, folders, labels, or views..."
             aria-label="Search commands"
-            style={{ color: '#EFF3F4' }}
+            style={{ color: 'var(--text)' }}
             autoFocus
           />
-          <span className="kbd" style={{ borderColor: '#2F3336', color: '#71767B', background: '#000000' }}>
+          <span className="kbd" style={{ borderColor: 'var(--border)', color: 'var(--muted)', background: 'var(--card)' }}>
             Esc
           </span>
         </div>
 
-        <div ref={listRef} className="palette-list" role="listbox" style={{ background: '#000000' }}>
+        <div ref={listRef} className="palette-list" role="listbox" style={{ background: 'var(--card)' }}>
           {filteredCommands.length === 0 ? (
-            <div className="palette-empty" style={{ color: '#71767B' }}>
+            <div className="palette-empty" style={{ color: 'var(--muted)' }}>
               No command matches &quot;{query}&quot;.
             </div>
           ) : (
@@ -396,7 +496,7 @@ export default function CommandPalette({
                         fontWeight: 700,
                         letterSpacing: '0.08em',
                         textTransform: 'uppercase',
-                        color: '#71767B',
+                        color: 'var(--muted)',
                       }}
                     >
                       {command.section}
@@ -413,24 +513,24 @@ export default function CommandPalette({
                     onMouseEnter={() => setSelectedIndex(index)}
                     onClick={() => command.run()}
                     style={{
-                      background: isSelected ? 'rgba(29, 155, 240, 0.14)' : 'transparent',
-                      color: isSelected ? '#EFF3F4' : '#71767B',
-                      border: isSelected ? '1px solid rgba(29, 155, 240, 0.35)' : '1px solid transparent',
+                      background: isSelected ? 'var(--accent-soft)' : 'transparent',
+                      color: isSelected ? 'var(--text)' : 'var(--muted)',
+                      border: isSelected ? '1px solid var(--accent-line)' : '1px solid transparent',
                     }}
                   >
                     <Icon
                       size={14}
                       aria-hidden
-                      style={{ color: isSelected ? '#1D9BF0' : '#71767B' }}
+                      style={{ color: isSelected ? 'var(--accent)' : 'var(--muted)' }}
                     />
-                    <span style={{ color: isSelected ? '#EFF3F4' : '#EFF3F4' }}>{command.label}</span>
+                    <span style={{ color: 'var(--text)' }}>{command.label}</span>
                     {command.hint ? (
                       <span
                         className="kbd"
                         style={{
-                          borderColor: '#2F3336',
-                          background: '#16181C',
-                          color: isSelected ? '#1D9BF0' : '#71767B',
+                          borderColor: 'var(--border)',
+                          background: 'var(--card-raised)',
+                          color: isSelected ? 'var(--accent)' : 'var(--muted)',
                         }}
                       >
                         {command.hint}
@@ -446,9 +546,9 @@ export default function CommandPalette({
         <div
           className="palette-foot"
           style={{
-            borderTop: '1px solid #2F3336',
-            background: '#16181C',
-            color: '#71767B',
+            borderTop: '1px solid var(--border)',
+            background: 'var(--card-raised)',
+            color: 'var(--muted)',
             alignItems: 'center',
           }}
         >

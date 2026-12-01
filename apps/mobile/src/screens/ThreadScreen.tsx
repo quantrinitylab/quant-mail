@@ -4,8 +4,8 @@ import {
   Alert,
   Modal,
   ScrollView,
-  StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -14,10 +14,14 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  Check,
   Clock,
   Check as MailOpen,
   Mail,
+  Plus,
   RefreshCw,
+  Search as SearchIcon,
+  Tag,
   Send as Reply,
   Users as ReplyAll,
   Mail as Forward,
@@ -25,10 +29,24 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react-native';
-import { colors } from '../theme/colors';
+import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, Message, Thread, ThreadPatch } from '../types';
+import { Account, Message, RootStackParamList } from '../types';
 import { apiClient } from '../lib/api-client';
+import {
+  blockSender,
+  createLabel,
+  getPrefs,
+  listLabels,
+  moveThread,
+  patchThread,
+  reportThread,
+  setThreadLabels,
+  snoozeThread,
+  stripHtmlSignature,
+  stripSignature,
+} from '../lib/api-mail';
+import type { LabeledThread, MailLabel, MoveFolder, ReportReason } from '../lib/api-mail';
 import {
   attachmentDataUrl,
   attachmentSizeOf,
@@ -58,19 +76,7 @@ import { HtmlMessageView } from '../components/HtmlMessageView';
 export interface ThreadScreenProps {
   navigation: {
     goBack: () => void;
-    navigate: (
-      screen: 'Compose',
-      params?: {
-        threadId?: string;
-        inReplyTo?: string;
-        subject?: string;
-        to?: string[];
-        cc?: string[];
-        body?: string;
-        references?: string[];
-        mode?: 'reply' | 'replyAll' | 'forward';
-      },
-    ) => void;
+    navigate: (screen: 'Compose', params?: RootStackParamList['Compose']) => void;
   };
   route: { params: { threadId: string; subject?: string } };
 }
@@ -82,6 +88,19 @@ interface MenuEntry {
   onPress: () => void;
 }
 
+const MOVE_TARGETS: Array<{ folder: MoveFolder; label: string }> = [
+  { folder: 'INBOX', label: 'Inbox' },
+  { folder: 'ARCHIVE', label: 'Archive' },
+  { folder: 'SPAM', label: 'Spam' },
+  { folder: 'TRASH', label: 'Trash' },
+];
+
+const REPORT_REASONS: Array<{ reason: ReportReason; label: string }> = [
+  { reason: 'spam', label: 'Report as spam' },
+  { reason: 'phishing', label: 'Report phishing' },
+  { reason: 'other', label: 'Report other problem' },
+];
+
 function previewOf(message: Message): string {
   const line = (message.body ?? '')
     .split('\n')
@@ -92,8 +111,10 @@ function previewOf(message: Message): string {
 
 export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.ReactNode {
   const insets = useSafeAreaInsets();
+  const { colors } = useTheme();
+  const styles = useStyles();
   const threadId = route.params.threadId;
-  const [thread, setThread] = useState<Thread | null>(null);
+  const [thread, setThread] = useState<LabeledThread | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
@@ -106,6 +127,16 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const [menuOpen, setMenuOpen] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [hideSignatures, setHideSignatures] = useState(false);
+  const [labels, setLabels] = useState<MailLabel[]>([]);
+  const [labelsError, setLabelsError] = useState<string | null>(null);
+  const [labelsLoading, setLabelsLoading] = useState(false);
+  const [labelsOpen, setLabelsOpen] = useState(false);
+  const [labelQuery, setLabelQuery] = useState('');
+  const [labelBusy, setLabelBusy] = useState<string | null>(null);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportNote, setReportNote] = useState('');
+  const [moveOpen, setMoveOpen] = useState(false);
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
 
@@ -116,14 +147,16 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     Promise.all([
       apiClient.getThread(threadId),
       apiClient.getAccounts().catch((): Account[] => []),
+      getPrefs().catch(() => ({ hideSignatures: false })),
     ])
-      .then(([result, accountRows]) => {
+      .then(([result, accountRows, prefs]) => {
         if (cancelled) return;
         const resolved =
           result.messages && result.messages.length > 0 ? result.messages : threadMessages(result.thread);
-        setThread(result.thread);
+        setThread(result.thread as LabeledThread);
         setMessages(resolved);
         setAccounts(accountRows);
+        setHideSignatures(prefs.hideSignatures === true);
         setExpandedMessages({});
       })
       .catch((cause: unknown) => {
@@ -136,6 +169,22 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       cancelled = true;
     };
   }, [threadId, attempt]);
+
+  const loadLabels = async (): Promise<void> => {
+    setLabelsLoading(true);
+    setLabelsError(null);
+    try {
+      setLabels(await listLabels());
+    } catch (cause) {
+      setLabelsError(errorMessage(cause));
+    } finally {
+      setLabelsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadLabels();
+  }, []);
 
   const latestIndex = messages.length - 1;
 
@@ -169,7 +218,25 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       });
     }
     return chips;
-  }, [thread]);
+  }, [thread, colors]);
+
+  const appliedLabelIds: string[] = thread?.labels ?? [];
+
+  const appliedLabels = useMemo(
+    () =>
+      appliedLabelIds.map(
+        (id) => labels.find((label) => label.id === id || label.name === id) ?? { id, name: id, color: colors.accent },
+      ),
+    [appliedLabelIds, labels, colors],
+  );
+
+  const filteredLabels = useMemo(() => {
+    const query = labelQuery.trim().toLowerCase();
+    if (!query) return labels;
+    return labels.filter((label) => label.name.toLowerCase().includes(query));
+  }, [labels, labelQuery]);
+
+  const exactLabelMatch = labels.some((label) => label.name.toLowerCase() === labelQuery.trim().toLowerCase());
 
   const noteBlocked = (messageId: string, count: number) => {
     setBlockedCounts((current) => (current[messageId] === count ? current : { ...current, [messageId]: count }));
@@ -189,16 +256,13 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     setExpandedRecipients((current) => ({ ...current, [key]: !current[key] }));
   };
 
-  const applyThreadPatch = async (patch: ThreadPatch, busyKey: string, leaveThread: boolean): Promise<void> => {
+  const applyMove = async (folder: MoveFolder, busyKey: string, notice?: string): Promise<void> => {
     if (!thread || busyAction !== null) return;
     setBusyAction(busyKey);
     try {
-      const updated = await apiClient.updateThread(thread.threadId, patch);
-      if (leaveThread) {
-        navigation.goBack();
-        return;
-      }
-      setThread((current) => (current ? { ...current, ...updated } : updated));
+      await moveThread(thread.threadId, folder);
+      if (notice) Alert.alert(notice);
+      navigation.goBack();
     } catch (cause) {
       Alert.alert('Action failed', errorMessage(cause));
     } finally {
@@ -206,19 +270,134 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     }
   };
 
+  const applyPatch = async (patch: { unread?: boolean; flagged?: boolean }, busyKey: string): Promise<void> => {
+    if (!thread || busyAction !== null) return;
+    setBusyAction(busyKey);
+    const previous = thread;
+    setThread({ ...thread, ...patch });
+    try {
+      const updated = await patchThread(thread.threadId, patch);
+      if (updated) setThread((current) => (current ? { ...current, ...updated } : updated));
+    } catch (cause) {
+      setThread(previous);
+      Alert.alert('Action failed', errorMessage(cause));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const confirmDelete = () => {
+    Alert.alert('Delete thread?', 'The thread moves to Trash.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => void applyMove('TRASH', 'trash') },
+    ]);
+  };
+
   const confirmSnooze = async (preset: SnoozePreset): Promise<void> => {
     if (!thread || busyAction !== null) return;
     setBusyAction('snooze');
     try {
-      const updated = await apiClient.snoozeThread(thread.threadId, preset.iso);
-      setThread((current) => (current ? { ...current, ...updated } : updated));
+      const updated = await snoozeThread(thread.threadId, preset.iso);
+      setThread((current) =>
+        current ? { ...current, ...(updated ?? {}), snoozedUntil: updated?.snoozedUntil ?? preset.iso } : current,
+      );
       setSnoozeOpen(false);
-      Alert.alert('Snoozed', `This thread returns ${preset.label.toLowerCase()}.`);
+      Alert.alert('Reminder set', `This thread returns ${preset.label.toLowerCase()}.`);
     } catch (cause) {
-      Alert.alert('Snooze failed', errorMessage(cause));
+      Alert.alert('Reminder failed', errorMessage(cause));
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const toggleLabel = async (label: MailLabel): Promise<void> => {
+    if (!thread || labelBusy !== null) return;
+    const applied = appliedLabelIds.includes(label.id) || appliedLabelIds.includes(label.name);
+    setLabelBusy(label.id);
+    const previous = thread;
+    const nextIds = applied
+      ? appliedLabelIds.filter((id) => id !== label.id && id !== label.name)
+      : [...appliedLabelIds, label.id];
+    setThread({ ...thread, labels: nextIds });
+    try {
+      const updated = await setThreadLabels(
+        thread.threadId,
+        applied ? { remove: [label.id] } : { add: [label.id] },
+      );
+      if (updated) setThread((current) => (current ? { ...current, ...updated } : updated));
+    } catch (cause) {
+      setThread(previous);
+      Alert.alert('Label update failed', errorMessage(cause));
+    } finally {
+      setLabelBusy(null);
+    }
+  };
+
+  const createAndApplyLabel = async (): Promise<void> => {
+    const name = labelQuery.trim();
+    if (!name || !thread || labelBusy !== null) return;
+    setLabelBusy('new');
+    try {
+      const created = await createLabel({ name });
+      setLabels((current) => [...current, created]);
+      setLabelQuery('');
+      const updated = await setThreadLabels(thread.threadId, { add: [created.id] });
+      setThread((current) =>
+        current
+          ? { ...current, ...(updated ?? {}), labels: updated?.labels ?? [...(current.labels ?? []), created.id] }
+          : current,
+      );
+    } catch (cause) {
+      Alert.alert('Could not create label', errorMessage(cause));
+    } finally {
+      setLabelBusy(null);
+    }
+  };
+
+  const submitReport = async (reason: ReportReason): Promise<void> => {
+    if (!thread || busyAction !== null) return;
+    setBusyAction('report');
+    try {
+      await reportThread(thread.threadId, reason, reportNote.trim() || undefined);
+      setReportOpen(false);
+      setReportNote('');
+      Alert.alert('Reported', 'The thread was moved to Spam.');
+      navigation.goBack();
+    } catch (cause) {
+      Alert.alert('Report failed', errorMessage(cause));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const confirmBlock = () => {
+    if (!thread) return;
+    const last = messages[messages.length - 1];
+    const address = (last ? senderAddressOf(last) : thread.primarySender) || '';
+    if (!address) {
+      Alert.alert('No sender address', 'This thread has no sender address to block.');
+      return;
+    }
+    Alert.alert('Block sender?', `Future mail from ${address} goes to Spam.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Block',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusyAction('block');
+            try {
+              await blockSender(address);
+              Alert.alert('Sender blocked', address);
+            } catch (cause) {
+              Alert.alert('Block failed', errorMessage(cause));
+            } finally {
+              setBusyAction(null);
+            }
+          })();
+        },
+      },
+    ]);
   };
 
   const openAttachment = async (attachment: Message['attachments'][number]) => {
@@ -287,7 +466,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         <>
           <TouchableOpacity
             style={styles.topIcon}
-            onPress={() => void applyThreadPatch({ folder: 'ARCHIVE' }, 'archive', true)}
+            onPress={() => void applyMove('ARCHIVE', 'archive')}
             disabled={busyAction !== null}
             accessibilityRole="button"
             accessibilityLabel="Archive"
@@ -296,7 +475,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.topIcon}
-            onPress={() => void applyThreadPatch({ folder: 'TRASH' }, 'trash', true)}
+            onPress={confirmDelete}
             disabled={busyAction !== null}
             accessibilityRole="button"
             accessibilityLabel="Delete"
@@ -305,7 +484,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.topIcon}
-            onPress={() => void applyThreadPatch({ unread: !thread.unread }, 'read', false)}
+            onPress={() => void applyPatch({ unread: !thread.unread }, 'read')}
             disabled={busyAction !== null}
             accessibilityRole="button"
             accessibilityLabel={thread.unread ? 'Mark as read' : 'Mark as unread'}
@@ -378,19 +557,35 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     {
       id: 'star',
       label: thread.flagged ? 'Remove star' : 'Star',
-      onPress: () => void applyThreadPatch({ flagged: !thread.flagged }, 'flag', false),
+      onPress: () => void applyPatch({ flagged: !thread.flagged }, 'flag'),
     },
     {
       id: 'read',
       label: thread.unread ? 'Mark as read' : 'Mark as unread',
-      onPress: () => void applyThreadPatch({ unread: !thread.unread }, 'read', false),
+      onPress: () => void applyPatch({ unread: !thread.unread }, 'read'),
+    },
+    {
+      id: 'labels',
+      label: 'Labels',
+      onPress: () => setLabelsOpen(true),
+    },
+    {
+      id: 'move',
+      label: 'Move to…',
+      onPress: () => setMoveOpen(true),
+    },
+    {
+      id: 'block',
+      label: 'Block sender',
+      destructive: true,
+      onPress: confirmBlock,
     },
     ...(thread.folder !== 'INBOX'
       ? [
           {
             id: 'inbox',
             label: 'Move to inbox',
-            onPress: () => void applyThreadPatch({ folder: 'INBOX' }, 'inbox', true),
+            onPress: () => void applyMove('INBOX', 'inbox', 'Moved to Inbox'),
           },
         ]
       : []),
@@ -399,7 +594,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           {
             id: 'spam',
             label: 'Report spam',
-            onPress: () => void applyThreadPatch({ folder: 'SPAM' }, 'spam', true),
+            onPress: () => setReportOpen(true),
           },
         ]
       : []),
@@ -407,7 +602,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       id: 'trash',
       label: 'Move to trash',
       destructive: true,
-      onPress: () => void applyThreadPatch({ folder: 'TRASH' }, 'trash', true),
+      onPress: confirmDelete,
     },
   ];
 
@@ -492,8 +687,8 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             </View>
 
             <HtmlMessageView
-              html={message.htmlBody}
-              text={message.body}
+              html={hideSignatures && message.htmlBody ? stripHtmlSignature(message.htmlBody) : message.htmlBody}
+              text={hideSignatures && message.body ? stripSignature(message.body) : message.body}
               allowRemoteImages={allowRemoteImages}
               onBlockedImagesChange={(count) => noteBlocked(key, count)}
             />
@@ -543,6 +738,19 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                   {chip.text}
                 </Text>
               </View>
+            ))}
+            {appliedLabels.map((label) => (
+              <TouchableOpacity
+                key={`label-${label.id}`}
+                style={[styles.chip, { borderColor: label.color || colors.accent }]}
+                onPress={() => setLabelsOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel={`Label ${label.name}`}
+              >
+                <Text style={[styles.chipText, { color: label.color || colors.accent }]} numberOfLines={1}>
+                  {label.name}
+                </Text>
+              </TouchableOpacity>
             ))}
             {riskVisible ? (
               <View style={[styles.chip, { borderColor: riskColor }]}>
@@ -680,11 +888,175 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           </View>
         </View>
       </Modal>
+
+      <Modal visible={moveOpen} transparent animationType="slide" onRequestClose={() => setMoveOpen(false)}>
+        <View style={styles.sheetOverlay}>
+          <TouchableOpacity
+            style={styles.sheetBackdrop}
+            activeOpacity={1}
+            onPress={() => setMoveOpen(false)}
+            accessibilityLabel="Dismiss move options"
+          />
+          <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.base }]}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.sheetTitle}>Move to</Text>
+            {MOVE_TARGETS.filter((target) => target.folder !== thread.folder).map((target) => (
+              <TouchableOpacity
+                key={target.folder}
+                style={styles.sheetRow}
+                disabled={busyAction !== null}
+                onPress={() => {
+                  setMoveOpen(false);
+                  void applyMove(target.folder, `move-${target.folder}`, `Moved to ${target.label}`);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Move to ${target.label}`}
+              >
+                <Text style={styles.sheetRowText}>{target.label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      </Modal>
+
+      <Modal visible={labelsOpen} transparent animationType="slide" onRequestClose={() => setLabelsOpen(false)}>
+        <View style={styles.sheetOverlay}>
+          <TouchableOpacity
+            style={styles.sheetBackdrop}
+            activeOpacity={1}
+            onPress={() => setLabelsOpen(false)}
+            accessibilityLabel="Dismiss labels"
+          />
+          <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.base }]}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Tag size={18} color={colors.accent} />
+              <Text style={styles.sheetTitle}>Labels</Text>
+            </View>
+            <View style={styles.labelSearch}>
+              <SearchIcon size={16} color={colors.muted} />
+              <TextInput
+                style={styles.labelInput}
+                value={labelQuery}
+                onChangeText={setLabelQuery}
+                placeholder="Search or create a label"
+                placeholderTextColor={colors.muted}
+                autoCapitalize="none"
+                accessibilityLabel="Search labels"
+              />
+            </View>
+            {labelsLoading ? (
+              <ActivityIndicator color={colors.accent} style={{ marginVertical: spacing.md }} />
+            ) : labelsError ? (
+              <View>
+                <Text style={styles.sheetError}>Labels unavailable: {labelsError}</Text>
+                <TouchableOpacity
+                  style={styles.sheetRow}
+                  onPress={() => void loadLabels()}
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry loading labels"
+                >
+                  <Text style={styles.sheetRowText}>Retry</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <ScrollView style={styles.labelList} keyboardShouldPersistTaps="handled">
+                {filteredLabels.length === 0 && !labelQuery.trim() ? (
+                  <Text style={styles.sheetMessage}>No labels yet. Type a name to create one.</Text>
+                ) : null}
+                {filteredLabels.map((label) => {
+                  const applied = appliedLabelIds.includes(label.id) || appliedLabelIds.includes(label.name);
+                  return (
+                    <TouchableOpacity
+                      key={label.id}
+                      style={styles.labelRow}
+                      disabled={labelBusy !== null}
+                      onPress={() => void toggleLabel(label)}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: applied }}
+                      accessibilityLabel={label.name}
+                    >
+                      <View style={[styles.labelDot, { backgroundColor: label.color || colors.accent }]} />
+                      <Text style={styles.labelName} numberOfLines={1}>
+                        {label.name}
+                      </Text>
+                      {labelBusy === label.id ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : applied ? (
+                        <Check size={16} color={colors.accent} />
+                      ) : null}
+                    </TouchableOpacity>
+                  );
+                })}
+                {labelQuery.trim() && !exactLabelMatch ? (
+                  <TouchableOpacity
+                    style={styles.labelRow}
+                    disabled={labelBusy !== null}
+                    onPress={() => void createAndApplyLabel()}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Create label ${labelQuery.trim()}`}
+                  >
+                    <Plus size={16} color={colors.accent} />
+                    <Text style={styles.labelName} numberOfLines={1}>
+                      Create "{labelQuery.trim()}"
+                    </Text>
+                    {labelBusy === 'new' ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+                  </TouchableOpacity>
+                ) : null}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      <Modal visible={reportOpen} transparent animationType="slide" onRequestClose={() => setReportOpen(false)}>
+        <View style={styles.sheetOverlay}>
+          <TouchableOpacity
+            style={styles.sheetBackdrop}
+            activeOpacity={1}
+            onPress={() => setReportOpen(false)}
+            accessibilityLabel="Dismiss report options"
+          />
+          <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.base }]}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <ShieldAlert size={18} color={colors.danger} />
+              <Text style={styles.sheetTitle}>Report thread</Text>
+            </View>
+            <TextInput
+              style={styles.reportNote}
+              value={reportNote}
+              onChangeText={setReportNote}
+              placeholder="Optional note"
+              placeholderTextColor={colors.muted}
+              multiline
+              accessibilityLabel="Report note"
+            />
+            {REPORT_REASONS.map((entry) => (
+              <TouchableOpacity
+                key={entry.reason}
+                style={styles.sheetRow}
+                disabled={busyAction !== null}
+                onPress={() => void submitReport(entry.reason)}
+                accessibilityRole="button"
+                accessibilityLabel={entry.label}
+              >
+                <Text style={[styles.sheetRowText, entry.reason === 'phishing' && styles.sheetRowDanger]}>
+                  {entry.label}
+                </Text>
+              </TouchableOpacity>
+            ))}
+            {busyAction === 'report' ? (
+              <ActivityIndicator color={colors.accent} style={{ marginTop: spacing.sm }} />
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   screen: {
     flex: 1,
     backgroundColor: colors.background,
@@ -1030,4 +1402,62 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
   },
-});
+  labelSearch: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  labelInput: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+    paddingVertical: spacing.sm,
+  },
+  labelList: {
+    maxHeight: 320,
+  },
+  labelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  labelDot: {
+    width: 10,
+    height: 10,
+    borderRadius: radii.full,
+  },
+  labelName: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+  },
+  sheetMessage: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.sm,
+    paddingVertical: spacing.md,
+  },
+  sheetError: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.sm,
+    paddingVertical: spacing.md,
+  },
+  reportNote: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+    padding: spacing.md,
+    minHeight: 64,
+    marginTop: spacing.sm,
+    textAlignVertical: 'top',
+  },
+}));

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Modal, StyleSheet, TouchableOpacity, View } from 'react-native';
-import { colors } from '../../theme/colors';
+import { makeStyles, type ThemeColors } from '../../theme/ThemeProvider';
 import { radii, spacing } from '../../theme/spacing';
 
 export interface ComposeSheetProps {
@@ -11,6 +11,7 @@ export interface ComposeSheetProps {
 }
 
 export function ComposeSheet({ visible, onClose, children, dismissLabel }: ComposeSheetProps): React.ReactNode {
+  const styles = useStyles();
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={styles.overlay}>
@@ -26,7 +27,7 @@ export function ComposeSheet({ visible, onClose, children, dismissLabel }: Compo
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   overlay: {
     flex: 1,
     justifyContent: 'flex-end',
@@ -50,4 +51,4 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xxxl,
     maxHeight: '82%',
   },
-});
+}));

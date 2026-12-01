@@ -1,10 +1,23 @@
 ﻿import React, { useEffect, useMemo, useRef } from 'react';
-import { Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { Archive, Clock, Inbox, Mail, Send, Trash2, AlertTriangle, Users, FileText } from 'lucide-react-native';
-import { colors } from '../theme/colors';
+import { Modal, ScrollView, Text, TouchableOpacity, View } from 'react-native';
+import {
+  Archive,
+  Clock,
+  Inbox,
+  Mail,
+  Send,
+  Trash2,
+  AlertTriangle,
+  Users,
+  FileText,
+  Tag,
+  Filter,
+} from 'lucide-react-native';
+import { makeStyles, ThemeColors, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Folder } from '../types';
 import { avatarColor, initialsFor, rn } from '../lib/mail-utils';
+import type { MailLabel, MailView } from '../lib/api-mail';
 
 export interface FolderDrawerProps {
   visible: boolean;
@@ -17,6 +30,17 @@ export interface FolderDrawerProps {
   onOpenContacts?: () => void;
   onOpenTemplates?: () => void;
   onClose: () => void;
+  /** Labels from GET /v1/labels. */
+  labels?: MailLabel[];
+  /** Saved views from GET /v1/views. */
+  views?: MailView[];
+  activeLabelId?: string | null;
+  activeViewId?: string | null;
+  onSelectLabel?: (label: MailLabel) => void;
+  onSelectView?: (view: MailView) => void;
+  /** Inline error when labels/views could not be loaded. */
+  listsError?: string | null;
+  onRetryLists?: () => void;
 }
 
 const FOLDER_ORDER: ReadonlyArray<Folder> = [
@@ -52,7 +76,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   CUSTOM: 'Custom',
 };
 
-function statusTone(status: string): string {
+function statusTone(status: string, colors: ThemeColors): string {
   if (status === 'ERROR' || status === 'SYNC_ERROR') return colors.danger;
   if (status === 'PAUSED' || status === 'DISCONNECTED') return colors.muted;
   return colors.success;
@@ -69,7 +93,17 @@ export function FolderDrawer({
   onOpenContacts,
   onOpenTemplates,
   onClose,
+  labels = [],
+  views = [],
+  activeLabelId = null,
+  activeViewId = null,
+  onSelectLabel,
+  onSelectView,
+  listsError = null,
+  onRetryLists,
 }: FolderDrawerProps): React.ReactNode {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const translateX = useRef(new rn.Animated.Value(0)).current;
   const width = useMemo(() => Math.min(320, rn.Dimensions.get('window').width * 0.84), []);
 
@@ -148,7 +182,7 @@ export function FolderDrawer({
                         {PROVIDER_LABELS[account.provider] ?? account.provider}
                       </Text>
                     </View>
-                    <View style={[styles.statusDot, { backgroundColor: statusTone(account.status) }]} />
+                    <View style={[styles.statusDot, { backgroundColor: statusTone(account.status, colors) }]} />
                   </TouchableOpacity>
                 );
               })
@@ -159,7 +193,7 @@ export function FolderDrawer({
 
             {FOLDER_ORDER.map((folder) => {
               const meta = FOLDER_META[folder];
-              const active = folder === activeFolder;
+              const active = folder === activeFolder && !activeLabelId && !activeViewId;
               const count = unreadCounts?.[folder] ?? 0;
               const Icon = meta.Icon;
               return (
@@ -184,6 +218,90 @@ export function FolderDrawer({
                 </TouchableOpacity>
               );
             })}
+
+            {onSelectView && views.length > 0 ? (
+              <>
+                <View style={styles.divider} />
+                <Text style={styles.sectionLabel}>VIEWS</Text>
+                {views.map((view) => {
+                  const active = view.id === activeViewId;
+                  return (
+                    <TouchableOpacity
+                      key={`view-${view.id}`}
+                      activeOpacity={0.8}
+                      onPress={() => onSelectView(view)}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`${view.name} view`}
+                      style={[styles.folderRow, active && styles.folderRowActive]}
+                    >
+                      <View style={[styles.folderIcon, active && styles.folderIconActive]}>
+                        {view.icon ? (
+                          <Text style={styles.emojiIcon}>{view.icon}</Text>
+                        ) : (
+                          <Filter size={17} color={active ? colors.accent : colors.textSecondary} />
+                        )}
+                      </View>
+                      <Text
+                        style={[styles.folderLabel, active && styles.folderLabelActive]}
+                        numberOfLines={1}
+                      >
+                        {view.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </>
+            ) : null}
+
+            {onSelectLabel ? (
+              <>
+                <View style={styles.divider} />
+                <Text style={styles.sectionLabel}>LABELS</Text>
+                {labels.length === 0 && !listsError ? (
+                  <Text style={styles.empty}>No labels yet. Add one from a conversation.</Text>
+                ) : null}
+                {labels.map((label) => {
+                  const active = label.id === activeLabelId;
+                  return (
+                    <TouchableOpacity
+                      key={`label-${label.id}`}
+                      activeOpacity={0.8}
+                      onPress={() => onSelectLabel(label)}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`${label.name} label`}
+                      style={[styles.folderRow, active && styles.folderRowActive]}
+                    >
+                      <View style={[styles.folderIcon, active && styles.folderIconActive]}>
+                        <Tag size={16} color={label.color || colors.textSecondary} />
+                      </View>
+                      <Text
+                        style={[styles.folderLabel, active && styles.folderLabelActive]}
+                        numberOfLines={1}
+                      >
+                        {label.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </>
+            ) : null}
+
+            {listsError ? (
+              <View style={styles.errorBox}>
+                <Text style={styles.errorText}>{listsError}</Text>
+                {onRetryLists ? (
+                  <TouchableOpacity
+                    onPress={onRetryLists}
+                    accessibilityRole="button"
+                    accessibilityLabel="Retry loading labels and views"
+                  >
+                    <Text style={styles.retry}>Retry</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            ) : null}
 
             {(onOpenContacts || onOpenTemplates) ? (
               <>
@@ -239,7 +357,7 @@ export function FolderDrawer({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   overlay: {
     flex: 1,
     flexDirection: 'row',
@@ -414,5 +532,26 @@ const styles = StyleSheet.create({
     letterSpacing: typography.letterSpacing.wide,
     marginTop: 2,
   },
-});
+  emojiIcon: {
+    fontSize: typography.fontSizes.base,
+  },
+  errorBox: {
+    marginTop: spacing.sm,
+    marginHorizontal: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    gap: spacing.xs,
+  },
+  errorText: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.xs,
+  },
+  retry: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+}));
 

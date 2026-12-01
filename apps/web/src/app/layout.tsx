@@ -1,5 +1,9 @@
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
+import '../styles/mail.css';
+import '../styles/thread.css';
+import '../styles/compose.css';
+import '../styles/settings.css';
 
 export const metadata: Metadata = {
   title: 'QuantMail - Sovereign Email',

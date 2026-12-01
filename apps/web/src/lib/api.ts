@@ -480,13 +480,17 @@ function withOwner(path: string, owner = ownerId): string {
   return `${path}${joiner}ownerId=${encodeURIComponent(owner)}`;
 }
 
-interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+export interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   body?: unknown;
   ownerOverride?: string;
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+/**
+ * Shared authenticated JSON request helper. Feature modules
+ * (`lib/api-<area>.ts`) build on this instead of editing this file.
+ */
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = 'GET', body, ownerOverride } = options;
   const url = `${apiBase()}${ownerOverride ? withOwner(path, ownerOverride) : path}`;
 

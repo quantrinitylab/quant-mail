@@ -161,6 +161,22 @@ export class ApiClient {
     return stored;
   }
 
+  /**
+   * Public authenticated JSON request. Feature modules
+   * (`lib/api-<area>.ts`) build on this instead of editing this class.
+   */
+  call<T>(
+    endpoint: string,
+    options: {
+      method?: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
+      body?: unknown;
+      params?: Record<string, string | number | boolean | undefined>;
+      headers?: Record<string, string>;
+    } = {}
+  ): Promise<T> {
+    return this.request<T>(endpoint, options);
+  }
+
   private async request<T>(
     endpoint: string,
     options: {

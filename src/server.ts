@@ -997,13 +997,29 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return;
         }
 
+        // Deliver the OTP through the in-house engine. Never log the code itself.
         try {
-          (templates as any).renderTemplate('otp', {
+          const otpRender = (templates as any).renderTemplate('otp', {
             code,
             brandName: 'QuantMail',
             expiryMinutes: 15,
           });
-          console.log(`[quant-mail-auth] Sent OTP code ${code} to ${email}`);
+          const otpFrom = process.env['QUANTMAIL_OTP_FROM'] ?? 'QuantMail <no-reply@quantmail.in>';
+          void moxClient
+            .sendMessage({
+              from: otpFrom,
+              to: [email],
+              subject: otpRender?.subject || `Your QuantMail code is ${code}`,
+              text: otpRender?.text || `Your QuantMail verification code is ${code}. It expires in 15 minutes.`,
+              ...(otpRender?.html ? { html: otpRender.html } : {}),
+            })
+            .then(() => console.log(`[quant-mail-auth] OTP delivered to ${email}`))
+            .catch((sendErr: unknown) =>
+              console.error(
+                `[quant-mail-auth] OTP delivery to ${email} failed:`,
+                sendErr instanceof Error ? sendErr.message : String(sendErr),
+              ),
+            );
         } catch (templateErr) {
           console.error('[quant-mail-auth] Failed to render OTP template:', templateErr);
         }

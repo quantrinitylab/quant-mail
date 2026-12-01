@@ -51,12 +51,12 @@ export interface CalendarViewProps {
 }
 
 const OBSIDIAN = {
-  bg: '#000000',
-  surface: '#16181C',
-  border: '#2F3336',
-  accent: '#1D9BF0',
-  text: '#EFF3F4',
-  muted: '#71767B',
+  bg: 'var(--obsidian)',
+  surface: 'var(--card)',
+  border: 'var(--border)',
+  accent: 'var(--accent)',
+  text: 'var(--text)',
+  muted: 'var(--muted)',
 } as const;
 
 const TIMELINE_START_HOUR = 8; // 8 AM
@@ -280,21 +280,21 @@ function rsvpBadgeMeta(status: RsvpStatus): {
     case 'Accepted':
       return {
         color: OBSIDIAN.accent,
-        bg: 'rgba(29, 155, 240, 0.14)',
-        border: 'rgba(29, 155, 240, 0.45)',
+        bg: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+        border: 'color-mix(in srgb, var(--accent) 45%, transparent)',
         icon: CheckCircle2,
       };
     case 'Tentative':
       return {
         color: OBSIDIAN.text,
-        bg: 'rgba(239, 243, 244, 0.08)',
+        bg: 'color-mix(in srgb, var(--text) 8%, transparent)',
         border: OBSIDIAN.border,
         icon: HelpCircle,
       };
     case 'Declined':
       return {
         color: OBSIDIAN.muted,
-        bg: 'rgba(113, 118, 123, 0.1)',
+        bg: 'color-mix(in srgb, var(--muted) 10%, transparent)',
         border: OBSIDIAN.border,
         icon: XCircle,
       };
@@ -302,7 +302,7 @@ function rsvpBadgeMeta(status: RsvpStatus): {
     default:
       return {
         color: OBSIDIAN.accent,
-        bg: 'rgba(29, 155, 240, 0.08)',
+        bg: 'color-mix(in srgb, var(--accent) 8%, transparent)',
         border: OBSIDIAN.accent,
         icon: Clock,
       };
@@ -1026,7 +1026,7 @@ export default function CalendarView({
                 borderRadius: 8,
                 border: `1px solid ${selectedDateKey === todayKey ? OBSIDIAN.accent : OBSIDIAN.border}`,
                 background:
-                  selectedDateKey === todayKey ? 'rgba(29, 155, 240, 0.14)' : OBSIDIAN.surface,
+                  selectedDateKey === todayKey ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : OBSIDIAN.surface,
                 color: selectedDateKey === todayKey ? OBSIDIAN.accent : OBSIDIAN.text,
                 fontSize: 12,
                 fontWeight: 700,
@@ -1048,8 +1048,8 @@ export default function CalendarView({
                 color: OBSIDIAN.accent,
                 padding: '4px 10px',
                 borderRadius: 999,
-                border: `1px solid rgba(29, 155, 240, 0.4)`,
-                background: 'rgba(29, 155, 240, 0.1)',
+                border: `1px solid color-mix(in srgb, var(--accent) 40%, transparent)`,
+                background: 'color-mix(in srgb, var(--accent) 10%, transparent)',
               }}
             >
               {statusNotice}
@@ -1421,7 +1421,7 @@ export default function CalendarView({
                       background: isSelected
                         ? OBSIDIAN.accent
                         : isToday
-                          ? 'rgba(29, 155, 240, 0.14)'
+                          ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
                           : 'transparent',
                       border: isToday && !isSelected ? `1px solid ${OBSIDIAN.accent}` : '1px solid transparent',
                       color: isSelected
@@ -1485,9 +1485,9 @@ export default function CalendarView({
                     fontWeight: 700,
                     padding: '1px 7px',
                     borderRadius: 999,
-                    background: 'rgba(29, 155, 240, 0.14)',
+                    background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
                     color: OBSIDIAN.accent,
-                    border: `1px solid rgba(29, 155, 240, 0.4)`,
+                    border: `1px solid color-mix(in srgb, var(--accent) 40%, transparent)`,
                   }}
                 >
                   {needsActionCount} pending
@@ -1507,7 +1507,7 @@ export default function CalendarView({
                 padding: '7px 10px',
                 borderRadius: 8,
                 border: `1px solid ${inviteFilterOnly ? OBSIDIAN.accent : OBSIDIAN.border}`,
-                background: inviteFilterOnly ? 'rgba(29, 155, 240, 0.12)' : OBSIDIAN.bg,
+                background: inviteFilterOnly ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : OBSIDIAN.bg,
                 color: inviteFilterOnly ? OBSIDIAN.accent : OBSIDIAN.text,
                 fontSize: 12,
                 fontWeight: 600,
@@ -1675,7 +1675,7 @@ export default function CalendarView({
                       style={{
                         padding: '8px 6px',
                         borderRight: `1px solid ${OBSIDIAN.border}`,
-                        background: isSelected ? 'rgba(29, 155, 240, 0.08)' : 'transparent',
+                        background: isSelected ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent',
                         display: 'flex',
                         flexDirection: 'column',
                         alignItems: 'center',
@@ -1751,7 +1751,7 @@ export default function CalendarView({
                           position: 'relative',
                           borderRight: `1px solid ${OBSIDIAN.border}`,
                           background:
-                            day.key === selectedDateKey ? 'rgba(29, 155, 240, 0.03)' : 'transparent',
+                            day.key === selectedDateKey ? 'color-mix(in srgb, var(--accent) 3%, transparent)' : 'transparent',
                         }}
                       >
                         {hours.map((hour) => (
@@ -1805,7 +1805,7 @@ export default function CalendarView({
                                 borderRadius: 8,
                                 padding: '5px 7px',
                                 background: isSelected
-                                  ? 'rgba(29, 155, 240, 0.2)'
+                                  ? 'color-mix(in srgb, var(--accent) 20%, transparent)'
                                   : OBSIDIAN.surface,
                                 border: `1px solid ${isSelected ? OBSIDIAN.accent : OBSIDIAN.border}`,
                                 borderLeft: `3px solid ${
@@ -1984,7 +1984,7 @@ export default function CalendarView({
                             borderRadius: 10,
                             padding: '8px 12px',
                             background: isSelected
-                              ? 'rgba(29, 155, 240, 0.16)'
+                              ? 'color-mix(in srgb, var(--accent) 16%, transparent)'
                               : OBSIDIAN.surface,
                             border: `1px solid ${isSelected ? OBSIDIAN.accent : OBSIDIAN.border}`,
                             borderLeft: `3px solid ${

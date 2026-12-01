@@ -467,7 +467,7 @@ export default function ContactsModal({
       className="overlay"
       role="presentation"
       onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-      style={{ background: 'rgba(0, 0, 0, 0.78)' }}
+      style={{ background: 'var(--overlay)' }}
     >
       <div
         className="modal"
@@ -478,9 +478,9 @@ export default function ContactsModal({
           maxWidth: 940,
           height: '82vh',
           maxHeight: 740,
-          background: '#000000',
-          border: '1px solid #2F3336',
-          color: '#EFF3F4',
+          background: 'var(--obsidian)',
+          border: '1px solid var(--border)',
+          color: 'var(--text)',
           overflow: 'hidden',
         }}
       >
@@ -488,16 +488,16 @@ export default function ContactsModal({
         <div
           className="modal-head"
           style={{
-            borderBottom: '1px solid #2F3336',
-            background: '#000000',
+            borderBottom: '1px solid var(--border)',
+            background: 'var(--obsidian)',
             flexWrap: 'wrap',
             gap: 10,
             padding: '14px 16px',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginRight: 6 }}>
-            <Users size={17} color="#1D9BF0" aria-hidden />
-            <h2 className="modal-title" style={{ color: '#EFF3F4', margin: 0 }}>
+            <Users size={17} color="var(--accent)" aria-hidden />
+            <h2 className="modal-title" style={{ color: 'var(--text)', margin: 0 }}>
               Contacts &amp; Directory
             </h2>
             <span className="badge neutral mono">{contacts.length}</span>
@@ -513,11 +513,11 @@ export default function ContactsModal({
               height: 34,
               padding: '0 10px',
               borderRadius: 999,
-              background: '#16181C',
-              border: '1px solid #2F3336',
+              background: 'var(--card)',
+              border: '1px solid var(--border)',
             }}
           >
-            <Search size={14} color="#71767B" aria-hidden />
+            <Search size={14} color="var(--muted)" aria-hidden />
             <input
               ref={searchInputRef}
               value={search}
@@ -531,7 +531,7 @@ export default function ContactsModal({
                 border: 0,
                 outline: 'none',
                 fontSize: 13,
-                color: '#EFF3F4',
+                color: 'var(--text)',
               }}
             />
             {search ? (
@@ -539,7 +539,7 @@ export default function ContactsModal({
                 type="button"
                 onClick={() => setSearch('')}
                 aria-label="Clear search"
-                style={{ color: '#71767B', display: 'grid', placeItems: 'center' }}
+                style={{ color: 'var(--muted)', display: 'grid', placeItems: 'center' }}
               >
                 <X size={13} aria-hidden />
               </button>
@@ -555,8 +555,8 @@ export default function ContactsModal({
               gap: 3,
               padding: 3,
               borderRadius: 999,
-              background: '#16181C',
-              border: '1px solid #2F3336',
+              background: 'var(--card)',
+              border: '1px solid var(--border)',
             }}
           >
             {FILTER_TABS.map((tab) => {
@@ -573,8 +573,8 @@ export default function ContactsModal({
                     borderRadius: 999,
                     fontSize: 12,
                     fontWeight: 600,
-                    color: active ? '#000000' : '#71767B',
-                    background: active ? '#EFF3F4' : 'transparent',
+                    color: active ? 'var(--obsidian)' : 'var(--muted)',
+                    background: active ? 'var(--text)' : 'transparent',
                     transition: 'background 120ms ease, color 120ms ease',
                   }}
                 >
@@ -601,8 +601,8 @@ export default function ContactsModal({
             style={{
               width: 340,
               minWidth: 260,
-              borderRight: '1px solid #2F3336',
-              background: '#000000',
+              borderRight: '1px solid var(--border)',
+              background: 'var(--obsidian)',
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
@@ -613,15 +613,15 @@ export default function ContactsModal({
                 style={{
                   padding: '48px 20px',
                   textAlign: 'center',
-                  color: '#71767B',
+                  color: 'var(--muted)',
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
                   gap: 10,
                 }}
               >
-                <Users size={24} color="#71767B" aria-hidden />
-                <div style={{ fontSize: 13, fontWeight: 600, color: '#EFF3F4' }}>No matching contacts</div>
+                <Users size={24} color="var(--muted)" aria-hidden />
+                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>No matching contacts</div>
                 <div style={{ fontSize: 12 }}>
                   Adjust your filter or add a new contact to your directory.
                 </div>
@@ -660,9 +660,9 @@ export default function ContactsModal({
                       alignItems: 'center',
                       gap: 11,
                       padding: '12px 14px',
-                      borderBottom: '1px solid #2F3336',
-                      background: isSelected ? '#16181C' : 'transparent',
-                      borderLeft: isSelected ? '2px solid #1D9BF0' : '2px solid transparent',
+                      borderBottom: '1px solid var(--border)',
+                      background: isSelected ? 'var(--card)' : 'transparent',
+                      borderLeft: isSelected ? '2px solid var(--accent)' : '2px solid transparent',
                       cursor: 'pointer',
                       transition: 'background 120ms ease',
                     }}
@@ -692,7 +692,7 @@ export default function ContactsModal({
                           style={{
                             fontSize: 13.5,
                             fontWeight: 700,
-                            color: '#EFF3F4',
+                            color: 'var(--text)',
                             whiteSpace: 'nowrap',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -706,9 +706,9 @@ export default function ContactsModal({
                             fontWeight: 700,
                             padding: '1px 6px',
                             borderRadius: 999,
-                            border: '1px solid #2F3336',
-                            color: contact.category === 'Team' ? '#1D9BF0' : '#71767B',
-                            background: contact.category === 'Team' ? 'rgba(29, 155, 240, 0.12)' : '#16181C',
+                            border: '1px solid var(--border)',
+                            color: contact.category === 'Team' ? 'var(--accent)' : 'var(--muted)',
+                            background: contact.category === 'Team' ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'var(--card)',
                             flex: 'none',
                           }}
                         >
@@ -720,7 +720,7 @@ export default function ContactsModal({
                         className="mono"
                         style={{
                           fontSize: 11.5,
-                          color: '#71767B',
+                          color: 'var(--muted)',
                           whiteSpace: 'nowrap',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
@@ -733,7 +733,7 @@ export default function ContactsModal({
                       <div
                         style={{
                           fontSize: 11,
-                          color: '#71767B',
+                          color: 'var(--muted)',
                           display: 'flex',
                           alignItems: 'center',
                           gap: 4,
@@ -758,12 +758,12 @@ export default function ContactsModal({
                         borderRadius: 999,
                         display: 'grid',
                         placeItems: 'center',
-                        color: contact.vip ? '#1D9BF0' : '#71767B',
-                        background: contact.vip ? 'rgba(29, 155, 240, 0.12)' : 'transparent',
+                        color: contact.vip ? 'var(--accent)' : 'var(--muted)',
+                        background: contact.vip ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'transparent',
                         flex: 'none',
                       }}
                     >
-                      <Star size={14} fill={contact.vip ? '#1D9BF0' : 'none'} aria-hidden />
+                      <Star size={14} fill={contact.vip ? 'var(--accent)' : 'none'} aria-hidden />
                     </button>
                   </div>
                 );
@@ -778,15 +778,15 @@ export default function ContactsModal({
               minWidth: 0,
               overflowY: 'auto',
               padding: 22,
-              background: '#000000',
+              background: 'var(--obsidian)',
             }}
           >
             {formMode !== 'none' ? (
               <form onSubmit={handleSaveContact} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <UserPlus size={16} color="#1D9BF0" aria-hidden />
-                    <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: '#EFF3F4' }}>
+                    <UserPlus size={16} color="var(--accent)" aria-hidden />
+                    <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: 'var(--text)' }}>
                       {formMode === 'create' ? 'Add New Contact' : `Edit ${selectedContact?.name ?? 'Contact'}`}
                     </h3>
                   </div>
@@ -811,7 +811,7 @@ export default function ContactsModal({
                       value={draft.name}
                       onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
                       placeholder="Ada Lovelace"
-                      style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                      style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                     />
                   </div>
                   <div className="field">
@@ -822,7 +822,7 @@ export default function ContactsModal({
                       value={draft.company}
                       onChange={(e) => setDraft((prev) => ({ ...prev, company: e.target.value }))}
                       placeholder="quantmail.in"
-                      style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                      style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                     />
                   </div>
                 </div>
@@ -835,7 +835,7 @@ export default function ContactsModal({
                     value={draft.emailsText}
                     onChange={(e) => setDraft((prev) => ({ ...prev, emailsText: e.target.value }))}
                     placeholder="ada@quantmail.in, ada.lovelace@example.com"
-                    style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                 </div>
 
@@ -848,7 +848,7 @@ export default function ContactsModal({
                       value={draft.phone}
                       onChange={(e) => setDraft((prev) => ({ ...prev, phone: e.target.value }))}
                       placeholder="+1 (415) 555-0140"
-                      style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                      style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                     />
                   </div>
                   <div className="field">
@@ -858,7 +858,7 @@ export default function ContactsModal({
                       className="select"
                       value={draft.category}
                       onChange={(e) => setDraft((prev) => ({ ...prev, category: e.target.value as ContactCategory }))}
-                      style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                      style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                     >
                       <option value="Team">Team</option>
                       <option value="External">External</option>
@@ -873,8 +873,8 @@ export default function ContactsModal({
                     gap: 10,
                     padding: '10px 12px',
                     borderRadius: 10,
-                    background: '#16181C',
-                    border: '1px solid #2F3336',
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
                     cursor: 'pointer',
                   }}
                 >
@@ -882,10 +882,10 @@ export default function ContactsModal({
                     type="checkbox"
                     checked={draft.vip}
                     onChange={(e) => setDraft((prev) => ({ ...prev, vip: e.target.checked }))}
-                    style={{ accentColor: '#1D9BF0', width: 16, height: 16 }}
+                    style={{ accentColor: 'var(--accent)', width: 16, height: 16 }}
                   />
-                  <Star size={14} color="#1D9BF0" fill={draft.vip ? '#1D9BF0' : 'none'} aria-hidden />
-                  <span style={{ fontSize: 13, fontWeight: 600, color: '#EFF3F4' }}>Mark as VIP contact</span>
+                  <Star size={14} color="var(--accent)" fill={draft.vip ? 'var(--accent)' : 'none'} aria-hidden />
+                  <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>Mark as VIP contact</span>
                 </label>
 
                 <div className="field">
@@ -896,7 +896,7 @@ export default function ContactsModal({
                     value={draft.notes}
                     onChange={(e) => setDraft((prev) => ({ ...prev, notes: e.target.value }))}
                     placeholder="Context, role, timezone, or preferences..."
-                    style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4', minHeight: 96 }}
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)', minHeight: 96 }}
                   />
                 </div>
 
@@ -930,8 +930,8 @@ export default function ContactsModal({
                     gap: 14,
                     padding: 16,
                     borderRadius: 12,
-                    background: '#16181C',
-                    border: '1px solid #2F3336',
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
@@ -960,7 +960,7 @@ export default function ContactsModal({
                     })()}
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <h3 style={{ margin: 0, fontSize: 18, fontWeight: 800, color: '#EFF3F4' }}>
+                        <h3 style={{ margin: 0, fontSize: 18, fontWeight: 800, color: 'var(--text)' }}>
                           {selectedContact.name}
                         </h3>
                         {selectedContact.vip ? (
@@ -973,12 +973,12 @@ export default function ContactsModal({
                               fontWeight: 700,
                               padding: '2px 8px',
                               borderRadius: 999,
-                              color: '#1D9BF0',
-                              background: 'rgba(29, 155, 240, 0.14)',
-                              border: '1px solid rgba(29, 155, 240, 0.4)',
+                              color: 'var(--accent)',
+                              background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                              border: '1px solid color-mix(in srgb, var(--accent) 40%, transparent)',
                             }}
                           >
-                            <Star size={10} fill="#1D9BF0" aria-hidden />
+                            <Star size={10} fill="var(--accent)" aria-hidden />
                             VIP
                           </span>
                         ) : null}
@@ -988,9 +988,9 @@ export default function ContactsModal({
                             fontWeight: 700,
                             padding: '2px 8px',
                             borderRadius: 999,
-                            color: '#71767B',
-                            background: '#000000',
-                            border: '1px solid #2F3336',
+                            color: 'var(--muted)',
+                            background: 'var(--obsidian)',
+                            border: '1px solid var(--border)',
                           }}
                         >
                           {selectedContact.category}
@@ -1003,7 +1003,7 @@ export default function ContactsModal({
                           gap: 6,
                           marginTop: 4,
                           fontSize: 12.5,
-                          color: '#71767B',
+                          color: 'var(--muted)',
                         }}
                       >
                         <Building2 size={13} aria-hidden />
@@ -1054,8 +1054,8 @@ export default function ContactsModal({
                     style={{
                       padding: 14,
                       borderRadius: 10,
-                      background: '#16181C',
-                      border: '1px solid #2F3336',
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 8,
@@ -1070,10 +1070,10 @@ export default function ContactsModal({
                         fontWeight: 700,
                         letterSpacing: '0.08em',
                         textTransform: 'uppercase',
-                        color: '#71767B',
+                        color: 'var(--muted)',
                       }}
                     >
-                      <Mail size={12} color="#1D9BF0" aria-hidden />
+                      <Mail size={12} color="var(--accent)" aria-hidden />
                       Email Addresses
                     </div>
                     {selectedContact.emails.map((email, index) => (
@@ -1086,8 +1086,8 @@ export default function ContactsModal({
                           gap: 8,
                           padding: '6px 8px',
                           borderRadius: 7,
-                          background: '#000000',
-                          border: '1px solid #2F3336',
+                          background: 'var(--obsidian)',
+                          border: '1px solid var(--border)',
                         }}
                       >
                         <div style={{ minWidth: 0 }}>
@@ -1095,7 +1095,7 @@ export default function ContactsModal({
                             className="mono"
                             style={{
                               fontSize: 12,
-                              color: '#EFF3F4',
+                              color: 'var(--text)',
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
@@ -1104,7 +1104,7 @@ export default function ContactsModal({
                             {email}
                           </div>
                           {index === 0 ? (
-                            <span style={{ fontSize: 10, color: '#1D9BF0', fontWeight: 600 }}>Primary</span>
+                            <span style={{ fontSize: 10, color: 'var(--accent)', fontWeight: 600 }}>Primary</span>
                           ) : null}
                         </div>
                         <button
@@ -1113,7 +1113,7 @@ export default function ContactsModal({
                           onClick={() => handleCopyEmail(email)}
                           aria-label={`Copy ${email}`}
                         >
-                          {copiedEmail === email ? <Check size={12} color="#00BA7C" /> : <Copy size={12} />}
+                          {copiedEmail === email ? <Check size={12} color="var(--ok)" /> : <Copy size={12} />}
                         </button>
                       </div>
                     ))}
@@ -1123,8 +1123,8 @@ export default function ContactsModal({
                     style={{
                       padding: 14,
                       borderRadius: 10,
-                      background: '#16181C',
-                      border: '1px solid #2F3336',
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 8,
@@ -1139,21 +1139,21 @@ export default function ContactsModal({
                         fontWeight: 700,
                         letterSpacing: '0.08em',
                         textTransform: 'uppercase',
-                        color: '#71767B',
+                        color: 'var(--muted)',
                       }}
                     >
-                      <Phone size={12} color="#1D9BF0" aria-hidden />
+                      <Phone size={12} color="var(--accent)" aria-hidden />
                       Phone
                     </div>
                     <div
                       className="mono"
                       style={{
                         fontSize: 13,
-                        color: selectedContact.phone ? '#EFF3F4' : '#71767B',
+                        color: selectedContact.phone ? 'var(--text)' : 'var(--muted)',
                         padding: '8px 10px',
                         borderRadius: 7,
-                        background: '#000000',
-                        border: '1px solid #2F3336',
+                        background: 'var(--obsidian)',
+                        border: '1px solid var(--border)',
                       }}
                     >
                       {selectedContact.phone || 'Not provided'}
@@ -1166,8 +1166,8 @@ export default function ContactsModal({
                   style={{
                     padding: 14,
                     borderRadius: 10,
-                    background: '#16181C',
-                    border: '1px solid #2F3336',
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 8,
@@ -1182,13 +1182,13 @@ export default function ContactsModal({
                       fontWeight: 700,
                       letterSpacing: '0.08em',
                       textTransform: 'uppercase',
-                      color: '#71767B',
+                      color: 'var(--muted)',
                     }}
                   >
-                    <FileText size={12} color="#1D9BF0" aria-hidden />
+                    <FileText size={12} color="var(--accent)" aria-hidden />
                     Notes
                   </div>
-                  <div style={{ fontSize: 13, lineHeight: 1.55, color: selectedContact.notes ? '#EFF3F4' : '#71767B' }}>
+                  <div style={{ fontSize: 13, lineHeight: 1.55, color: selectedContact.notes ? 'var(--text)' : 'var(--muted)' }}>
                     {selectedContact.notes || 'No notes recorded for this contact.'}
                   </div>
                 </div>
@@ -1198,8 +1198,8 @@ export default function ContactsModal({
                   style={{
                     padding: 14,
                     borderRadius: 10,
-                    background: '#16181C',
-                    border: '1px solid #2F3336',
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 10,
@@ -1221,16 +1221,16 @@ export default function ContactsModal({
                         fontWeight: 700,
                         letterSpacing: '0.08em',
                         textTransform: 'uppercase',
-                        color: '#71767B',
+                        color: 'var(--muted)',
                       }}
                     >
-                      <MessageSquare size={12} color="#1D9BF0" aria-hidden />
+                      <MessageSquare size={12} color="var(--accent)" aria-hidden />
                       Recent Email Threads ({matchingThreads.length})
                     </div>
                   </div>
 
                   {matchingThreads.length === 0 ? (
-                    <div style={{ fontSize: 12.5, color: '#71767B', padding: '6px 0' }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--muted)', padding: '6px 0' }}>
                       No recent threads with {selectedContact.name}.
                     </div>
                   ) : (
@@ -1250,21 +1250,21 @@ export default function ContactsModal({
                             textAlign: 'left',
                             padding: '10px 12px',
                             borderRadius: 8,
-                            background: '#000000',
-                            border: '1px solid #2F3336',
+                            background: 'var(--obsidian)',
+                            border: '1px solid var(--border)',
                             cursor: onSelectThread ? 'pointer' : 'default',
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                            <span style={{ fontSize: 13, fontWeight: 700, color: '#EFF3F4' }}>{thread.subject}</span>
-                            <span className="mono" style={{ fontSize: 11, color: '#71767B', flex: 'none' }}>
+                            <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>{thread.subject}</span>
+                            <span className="mono" style={{ fontSize: 11, color: 'var(--muted)', flex: 'none' }}>
                               {thread.dateLabel}
                             </span>
                           </div>
                           <div
                             style={{
                               fontSize: 12,
-                              color: '#71767B',
+                              color: 'var(--muted)',
                               marginTop: 4,
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
@@ -1288,12 +1288,12 @@ export default function ContactsModal({
                   alignItems: 'center',
                   justifyContent: 'center',
                   gap: 10,
-                  color: '#71767B',
+                  color: 'var(--muted)',
                   textAlign: 'center',
                 }}
               >
                 <Users size={28} aria-hidden />
-                <div style={{ fontSize: 14, fontWeight: 700, color: '#EFF3F4' }}>Select a contact</div>
+                <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--text)' }}>Select a contact</div>
                 <div style={{ fontSize: 12.5, maxWidth: 280 }}>
                   Choose someone from the directory or create a new contact to view details and threads.
                 </div>

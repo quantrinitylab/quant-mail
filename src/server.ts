@@ -7,8 +7,10 @@ import {
   scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { createSovereignMailEngine, SmtpInboundServer } from './sovereign-mail-engine.js';
 import {
   evaluateDomainDnsRecords,
   InMemoryMoxClient,
@@ -192,6 +194,7 @@ export interface QuantMailServerDeps {
   dbPath?: string;
   authSecret?: string;
   requireApprovalGrant?: boolean;
+  smtpInbound?: { enabled?: boolean };
 }
 
 export interface QuantMailServerInstance {
@@ -551,7 +554,48 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     ownsSqliteStore = true;
   }
 
-  const moxClient: MoxClientPort = deps.moxClient ?? new InMemoryMoxClient();
+  const platformDkimDomain = process.env['QUANTMAIL_DKIM_DOMAIN']?.trim().toLowerCase();
+  const platformDkimSelector = process.env['QUANTMAIL_DKIM_SELECTOR']?.trim();
+  const platformDkimKeyPath = process.env['QUANTMAIL_DKIM_PRIVATE_KEY_PATH']?.trim();
+  let platformDkimKey: { selector: string; privateKeyPem: string } | undefined;
+  if (platformDkimDomain && platformDkimSelector && platformDkimKeyPath) {
+    try {
+      platformDkimKey = { selector: platformDkimSelector, privateKeyPem: readFileSync(platformDkimKeyPath, 'utf8') };
+    } catch (error) {
+      console.error(
+        `[quant-mail] could not read QUANTMAIL_DKIM_PRIVATE_KEY_PATH: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  const relayHost = process.env['QUANTMAIL_SMTP_RELAY_HOST']?.trim();
+  const relayPort = Number(process.env['QUANTMAIL_SMTP_RELAY_PORT'] ?? 587) || 587;
+  const relayConfig = relayHost
+    ? {
+        host: relayHost,
+        port: relayPort,
+        username: process.env['QUANTMAIL_SMTP_RELAY_USER'],
+        password: process.env['QUANTMAIL_SMTP_RELAY_PASS'],
+        tls: relayPort === 465,
+      }
+    : undefined;
+  if (relayConfig && !deps.moxClient) {
+    console.log(
+      `[quant-mail] outbound relay ${relayConfig.host}:${relayConfig.port} (${relayConfig.tls ? 'implicit TLS' : 'STARTTLS'}, auth ${relayConfig.username ? 'on' : 'off'})`,
+    );
+  }
+
+  const moxClient: MoxClientPort =
+    deps.moxClient ??
+    createSovereignMailEngine({
+      ...(relayConfig ? { relay: relayConfig, starttls: 'require' as const } : {}),
+      dkimLookup: (domain) => {
+        const developerKey = developerApi.findDomainDkim(domain);
+        if (developerKey) return developerKey;
+        if (platformDkimKey && platformDkimDomain && domain.toLowerCase() === platformDkimDomain) return platformDkimKey;
+        return undefined;
+      },
+    });
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: deps.masterKey });
   const inbox = deps.inbox ?? new SmartInboxEngine();
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
@@ -2430,33 +2474,70 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }
   });
 
-  const listen = (port = DEFAULT_PORT, host = '127.0.0.1'): Promise<{ port: number; host: string; url: string }> =>
-    new Promise((resolve, reject) => {
+  const inboundSmtpEnabled = deps.smtpInbound?.enabled ?? process.env['QUANTMAIL_SMTP_INBOUND_ENABLED'] === 'true';
+  const localMailDomains = (process.env['QUANTMAIL_LOCAL_DOMAINS'] ?? 'quantmail.in')
+    .split(',')
+    .map((d: string) => d.trim().toLowerCase())
+    .filter(Boolean);
+  let inboundServer: SmtpInboundServer | null = null;
+
+  const startInboundSmtp = async (): Promise<{ port: number; host: string } | null> => {
+    if (!inboundSmtpEnabled) return null;
+    inboundServer = new SmtpInboundServer({
+      port: Number(process.env['QUANTMAIL_SMTP_INBOUND_PORT'] ?? 25),
+      host: process.env['QUANTMAIL_SMTP_INBOUND_HOST'] ?? '0.0.0.0',
+      heloName: process.env['QUANTMAIL_SMTP_HELO'] ?? 'mx.quantmail.in',
+      localDomains: localMailDomains,
+      onError: (error, context) => console.error(`[quant-mail-smtp-in] ${context}: ${error.message}`),
+      onMessage: async (envelope) => {
+        for (const recipient of envelope.recipients) {
+          const [localPart, domain] = recipient.toLowerCase().split('@');
+          if (!localPart || !domain || !localMailDomains.includes(domain)) continue;
+          const user = sqliteStore?.getUserByHandle(localPart) ?? null;
+          const ownerId = user?.id ?? localPart;
+          const account = accountSync.listAccounts(ownerId)[0];
+          if (!account) {
+            console.error(`[quant-mail-smtp-in] no mailbox for ${recipient}`);
+            continue;
+          }
+          inbox.ingestEmail({ ownerId, accountId: account.accountId, rawEmail: envelope.raw });
+        }
+      },
+    });
+    return inboundServer.listen();
+  };
+
+  const listen = async (port = DEFAULT_PORT, host = '127.0.0.1'): Promise<{ port: number; host: string; url: string }> => {
+    await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, host, () => {
         server.off('error', reject);
-        const address = server.address();
-        const boundPort = typeof address === 'object' && address ? address.port : port;
-        const boundHost = typeof address === 'object' && address ? address.address : host;
-        resolve({
-          port: boundPort,
-          host: boundHost,
-          url: `http://${boundHost}:${boundPort}`,
-        });
+        resolve();
       });
     });
+    const address = server.address();
+    const boundPort = typeof address === 'object' && address ? address.port : port;
+    const boundHost = typeof address === 'object' && address ? address.address : host;
+    await startInboundSmtp();
+    return { port: boundPort, host: boundHost, url: `http://${boundHost}:${boundPort}` };
+  };
 
-  const close = (): Promise<void> =>
-    new Promise((resolve, reject) => {
-      clearInterval(timer);
-      if (ownsSqliteStore && sqliteStore) {
-        sqliteStore.close();
-      }
+  const close = async (): Promise<void> => {
+    clearInterval(timer);
+    if (inboundServer) {
+      await inboundServer.close();
+      inboundServer = null;
+    }
+    if (ownsSqliteStore && sqliteStore) {
+      sqliteStore.close();
+    }
+    await new Promise<void>((resolve, reject) => {
       server.close((err) => {
         if (err) reject(err);
         else resolve();
       });
     });
+  };
 
   return {
     server,

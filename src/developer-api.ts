@@ -483,6 +483,17 @@ export class DeveloperApiEngine {
     return list;
   }
 
+  /** DKIM signing material for a sending domain, across all owners. */
+  findDomainDkim(domain: string): { selector: string; privateKeyPem: string } | undefined {
+    const wanted = domain.trim().toLowerCase();
+    for (const record of this.domains.values()) {
+      if (record.domain.toLowerCase() === wanted && record.dkimPrivateKeyPem) {
+        return { selector: record.dkimSelector, privateKeyPem: record.dkimPrivateKeyPem };
+      }
+    }
+    return undefined;
+  }
+
   getDomain(ownerId: string, domainId: string): DomainRecord | null {
     const d = this.domains.get(domainId);
     if (!d || d.ownerId !== ownerId) return null;

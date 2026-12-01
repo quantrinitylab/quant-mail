@@ -54,7 +54,7 @@ export interface MoxSendResult {
   submitId: string;
   acceptedAt: string;
   status: 'ACCEPTED';
-  provider: 'mox-webapi';
+  provider: 'mox-webapi' | 'sovereign-smtp';
 }
 
 /**

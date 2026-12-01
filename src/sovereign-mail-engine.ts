@@ -1,0 +1,1288 @@
+/**
+ * QuantMail Sovereign Mail Engine
+ *
+ * A zero-dependency, fully in-house mail transport:
+ *  - RFC 6376 DKIM signing and verification (relaxed/relaxed, rsa-sha256)
+ *  - RFC 5321 direct-to-MX SMTP delivery with STARTTLS and retry queue
+ *  - RFC 5321 inbound SMTP server (MX) with local-domain routing
+ *
+ * No third-party mail API (Resend/SES/Postmark) and no external MTA binary is
+ * required: QuantMail owns the whole delivery path.
+ */
+
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  createSign,
+  createVerify,
+  randomUUID,
+} from 'node:crypto';
+import { promises as dns } from 'node:dns';
+import {
+  connect as netConnect,
+  createServer as createTcpServer,
+  type Server as TcpServer,
+  type Socket,
+} from 'node:net';
+import { hostname as osHostname } from 'node:os';
+import { connect as tlsConnect, type TLSSocket } from 'node:tls';
+
+import { buildMimeMessage } from './multi-account-sync.js';
+import {
+  MoxAdapterError,
+  parseEmailAddress,
+  type MoxClientPort,
+  type MoxHealthResult,
+  type MoxSendRequest,
+  type MoxSendResult,
+  type MoxSuppressionEntry,
+} from './mox-adapter.js';
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function stripCrLf(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function domainOf(address: string): string {
+  const parsed = parseEmailAddress(address);
+  const email = parsed?.address ?? address;
+  const at = email.lastIndexOf('@');
+  return at === -1 ? '' : email.slice(at + 1).trim().toLowerCase();
+}
+
+function splitMessage(raw: string): { headers: Array<{ name: string; value: string; raw: string }>; body: string } {
+  const normalized = raw.replace(/\r?\n/g, '\r\n');
+  const separator = normalized.indexOf('\r\n\r\n');
+  const headerBlock = separator === -1 ? normalized : normalized.slice(0, separator);
+  const body = separator === -1 ? '' : normalized.slice(separator + 4);
+
+  const headers: Array<{ name: string; value: string; raw: string }> = [];
+  let current: { name: string; value: string; raw: string } | null = null;
+
+  for (const line of headerBlock.split('\r\n')) {
+    if (/^[ \t]/.test(line) && current) {
+      current.value += ` ${line.trim()}`;
+      current.raw += `\r\n${line}`;
+      continue;
+    }
+    const colon = line.indexOf(':');
+    if (colon === -1) continue;
+    current = {
+      name: line.slice(0, colon).trim(),
+      value: line.slice(colon + 1).trim(),
+      raw: line,
+    };
+    headers.push(current);
+  }
+
+  return { headers, body };
+}
+
+function dropHeaders(raw: string, namesToDrop: string[]): string {
+  const drop = new Set(namesToDrop.map((n) => n.toLowerCase()));
+  const { headers, body } = splitMessage(raw);
+  const kept = headers.filter((h) => !drop.has(h.name.toLowerCase())).map((h) => h.raw);
+  return `${kept.join('\r\n')}\r\n\r\n${body}`;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6376 canonicalization
+// ---------------------------------------------------------------------------
+
+export function canonicalizeHeaderRelaxed(name: string, value: string): string {
+  const lowered = name.trim().toLowerCase();
+  const unfolded = value.replace(/\r?\n(?=[ \t])/g, ' ');
+  const compressed = unfolded.replace(/[ \t]+/g, ' ').trim();
+  return `${lowered}:${compressed}`;
+}
+
+export function canonicalizeBodyRelaxed(body: string): string {
+  const lines = body.replace(/\r?\n/g, '\n').split('\n');
+  const cleaned = lines.map((line) => line.replace(/[ \t]+/g, ' ').replace(/[ \t]+$/, ''));
+  while (cleaned.length > 0 && cleaned[cleaned.length - 1] === '') cleaned.pop();
+  if (cleaned.length === 0) return '\r\n';
+  return `${cleaned.join('\r\n')}\r\n`;
+}
+
+// ---------------------------------------------------------------------------
+// DKIM signing / verification
+// ---------------------------------------------------------------------------
+
+export interface DkimSignOptions {
+  domain: string;
+  selector: string;
+  privateKeyPem: string;
+  /** Header names to sign, in signing order. Missing headers are skipped. */
+  headers?: string[];
+  /** Unix seconds; injectable for deterministic tests. */
+  timestamp?: number;
+}
+
+const DEFAULT_DKIM_HEADERS = [
+  'from',
+  'to',
+  'cc',
+  'subject',
+  'date',
+  'message-id',
+  'mime-version',
+  'content-type',
+  'list-unsubscribe',
+  'list-unsubscribe-post',
+  'reply-to',
+  'in-reply-to',
+  'references',
+];
+
+/**
+ * Adds a `DKIM-Signature` header to an RFC 5322 message. The signature is
+ * always emitted with `b=` as the final tag so verification can truncate it.
+ */
+export function signDkimMessage(rawMessage: string, options: DkimSignOptions): string {
+  const { headers, body } = splitMessage(rawMessage);
+  const bodyHash = createHash('sha256').update(canonicalizeBodyRelaxed(body), 'utf8').digest('base64');
+
+  const requested = (options.headers ?? DEFAULT_DKIM_HEADERS).map((h) => h.toLowerCase());
+  const present = new Set(headers.map((h) => h.name.toLowerCase()));
+  const signedNames = requested.filter((name) => present.has(name));
+
+  const signedHeaderLines = signedNames.map((name) => {
+    // RFC 6376 §5.4.2: for repeated headers, sign the last instance.
+    const match = [...headers].reverse().find((h) => h.name.toLowerCase() === name);
+    return canonicalizeHeaderRelaxed(name, match?.value ?? '');
+  });
+
+  const timestamp = options.timestamp ?? Math.floor(Date.now() / 1000);
+  const dkimValue =
+    `v=1; a=rsa-sha256; c=relaxed/relaxed; d=${options.domain}; s=${options.selector}; ` +
+    `t=${timestamp}; h=${signedNames.join(':')}; bh=${bodyHash}; b=`;
+
+  const dkimHeaderForHash = canonicalizeHeaderRelaxed('DKIM-Signature', dkimValue);
+  const signedData = `${signedHeaderLines.map((line) => `${line}\r\n`).join('')}${dkimHeaderForHash}`;
+
+  const signature = createSign('RSA-SHA256').update(signedData, 'utf8').sign(options.privateKeyPem, 'base64');
+  const dkimHeader = `DKIM-Signature: ${dkimValue}${signature}`;
+
+  const original = headers.map((h) => h.raw).join('\r\n');
+  return `${dkimHeader}\r\n${original}\r\n\r\n${body}`;
+}
+
+export interface DkimVerifyResult {
+  status: 'pass' | 'fail' | 'none' | 'temperror';
+  domain?: string;
+  selector?: string;
+  reason?: string;
+  bodyHashMatch?: boolean;
+}
+
+/** Derives the DKIM DNS `p=` value (base64 SPKI DER) from a private key PEM. */
+export function dkimPublicKeyBase64(privateKeyPem: string): string {
+  const publicKey = createPublicKey(createPrivateKey(privateKeyPem));
+  return publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+}
+
+/**
+ * Returns the exact DNS TXT record to publish for a DKIM private key:
+ * `<selector>._domainkey.<domain>` with value `v=DKIM1; k=rsa; p=<base64 SPKI>`.
+ */
+export function dkimDnsRecord(
+  privateKeyPem: string,
+  domain: string,
+  selector: string,
+): { name: string; type: 'TXT'; value: string } {
+  return {
+    name: `${selector}._domainkey.${domain}`,
+    type: 'TXT',
+    value: `v=DKIM1; k=rsa; p=${dkimPublicKeyBase64(privateKeyPem)}`,
+  };
+}
+
+/**
+ * Verifies a DKIM-Signature on a message. `publicKeyBase64` is the DNS `p=`
+ * value; when omitted the caller-supplied `publicKeyResolver` is used.
+ */
+export async function verifyDkimSignature(
+  rawMessage: string,
+  publicKeyBase64?: string,
+  publicKeyResolver?: (domain: string, selector: string) => Promise<string | undefined>,
+): Promise<DkimVerifyResult> {
+  const { headers, body } = splitMessage(rawMessage);
+  const dkimHeader = [...headers].reverse().find((h) => h.name.toLowerCase() === 'dkim-signature');
+  if (!dkimHeader) return { status: 'none', reason: 'no DKIM-Signature header' };
+
+  const tags: Record<string, string> = {};
+  for (const segment of dkimHeader.value.split(';')) {
+    const eq = segment.indexOf('=');
+    if (eq === -1) continue;
+    tags[segment.slice(0, eq).trim().toLowerCase()] = segment.slice(eq + 1).trim();
+  }
+
+  const domain = tags['d'];
+  const selector = tags['s'];
+  const bodyHashTag = tags['bh'];
+  const signature = tags['b'] ?? '';
+  const signedNames = (tags['h'] ?? '').split(':').map((n) => n.trim().toLowerCase()).filter(Boolean);
+
+  if (!domain || !selector || !bodyHashTag || !signature || signedNames.length === 0) {
+    return { status: 'fail', reason: 'incomplete DKIM-Signature tags' };
+  }
+
+  const actualBodyHash = createHash('sha256').update(canonicalizeBodyRelaxed(body), 'utf8').digest('base64');
+  const bodyHashMatch = actualBodyHash === bodyHashTag;
+
+  const signedHeaderLines = signedNames.map((name) => {
+    const match = [...headers].reverse().find((h) => h.name.toLowerCase() === name);
+    if (!match) return canonicalizeHeaderRelaxed(name, '');
+    return canonicalizeHeaderRelaxed(name, match.value);
+  });
+
+  // Rebuild the DKIM header with an empty b= for hashing.
+  const bIndex = dkimHeader.value.lastIndexOf('b=');
+  if (bIndex === -1) return { status: 'fail', reason: 'missing b= tag' };
+  const dkimValueWithoutSignature = dkimHeader.value.slice(0, bIndex + 2);
+  const dkimHeaderForHash = canonicalizeHeaderRelaxed('DKIM-Signature', dkimValueWithoutSignature);
+
+  const signedData = `${signedHeaderLines.map((line) => `${line}\r\n`).join('')}${dkimHeaderForHash}`;
+
+  let keyBase64 = publicKeyBase64;
+  if (!keyBase64 && publicKeyResolver) {
+    keyBase64 = await publicKeyResolver(domain, selector);
+  }
+  if (!keyBase64) return { status: 'temperror', reason: 'no public key available', bodyHashMatch, domain, selector };
+
+  const publicKey = createPublicKey({
+    key: Buffer.from(keyBase64, 'base64'),
+    format: 'der',
+    type: 'spki',
+  });
+
+  const valid = createVerify('RSA-SHA256').update(signedData, 'utf8').verify(publicKey, signature, 'base64');
+
+  return {
+    status: valid && bodyHashMatch ? 'pass' : 'fail',
+    domain,
+    selector,
+    bodyHashMatch,
+    reason: valid ? undefined : bodyHashMatch ? 'signature mismatch' : 'body hash mismatch',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// MX resolution
+// ---------------------------------------------------------------------------
+
+export async function resolveMxHosts(domain: string): Promise<string[]> {
+  try {
+    const records = await dns.resolveMx(domain);
+    const hosts = records
+      .sort((a, b) => a.priority - b.priority)
+      .map((r) => r.exchange.replace(/\.$/, ''))
+      .filter(Boolean);
+    if (hosts.length > 0) return hosts;
+  } catch {
+    // fall through to implicit MX
+  }
+  // RFC 5321 §5.1: if no MX, treat the A record of the domain as the host.
+  try {
+    const addresses = await dns.resolve4(domain);
+    if (addresses.length > 0) return [domain];
+  } catch {
+    // ignore
+  }
+  return [domain];
+}
+
+// ---------------------------------------------------------------------------
+// Low-level SMTP delivery
+// ---------------------------------------------------------------------------
+
+interface SmtpResponse {
+  code: number;
+  lines: string[];
+}
+
+class SmtpLineReader {
+  private buffer = '';
+  private socket: Socket | TLSSocket | null = null;
+  private handler: ((chunk: Buffer) => void) | null = null;
+
+  attach(socket: Socket | TLSSocket): void {
+    if (this.socket && this.handler) this.socket.off('data', this.handler);
+    this.buffer = '';
+    this.socket = socket;
+    this.handler = (chunk: Buffer) => {
+      this.buffer += chunk.toString('utf8');
+    };
+    socket.on('data', this.handler);
+  }
+
+  async readResponse(timeoutMs: number, context: string): Promise<SmtpResponse> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const lines = this.buffer.split('\r\n');
+      const complete: string[] = [];
+      let consumed = 0;
+      let done = false;
+
+      for (let i = 0; i < lines.length - 1; i += 1) {
+        const line = lines[i] ?? '';
+        complete.push(line);
+        consumed += line.length + 2;
+        if (/^\d{3}(?: |$)/.test(line)) {
+          done = true;
+          break;
+        }
+      }
+
+      if (done && complete.length > 0) {
+        this.buffer = this.buffer.slice(consumed);
+        const last = complete[complete.length - 1] ?? '';
+        return { code: Number.parseInt(last.slice(0, 3), 10), lines: complete };
+      }
+
+      if (Date.now() > deadline) {
+        throw new MoxAdapterError('SMTP_TIMEOUT', `SMTP timeout waiting for ${context}`, 504);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+  }
+}
+
+export interface RawSmtpDeliveryOptions {
+  host: string;
+  port: number;
+  heloName: string;
+  envelopeFrom: string;
+  recipients: string[];
+  rawMessage: string;
+  timeoutMs?: number;
+  starttls?: 'require' | 'opportunistic' | 'off';
+  rejectUnauthorized?: boolean;
+  servername?: string;
+  /** Start the connection with TLS directly (SMTPS, port 465) instead of STARTTLS. */
+  implicitTls?: boolean;
+  /** SMTP AUTH credentials (PLAIN or LOGIN, whichever the server advertises). */
+  auth?: { username: string; password: string };
+  /** Permit AUTH over an unencrypted connection. Only for loopback tests. */
+  allowInsecureAuth?: boolean;
+}
+
+export interface RawSmtpDeliveryResult {
+  accepted: string[];
+  rejected: Array<{ recipient: string; code: string; message: string }>;
+  usedTls: boolean;
+}
+
+function dotStuff(message: string): string {
+  const normalized = message.replace(/\r?\n/g, '\r\n');
+  const stuffed = normalized.replace(/^\./gm, '..');
+  return stuffed.endsWith('\r\n') ? stuffed : `${stuffed}\r\n`;
+}
+
+function assertAuthenticated(response: SmtpResponse, host: string): void {
+  if (response.code === 235) return;
+  const detail = response.lines.join(' ');
+  if (response.code === 535) {
+    throw new MoxAdapterError('SMTP_AUTH_FAILED', `SMTP authentication failed at ${host} (535): ${detail}`, 401);
+  }
+  throw new MoxAdapterError('SMTP_AUTH_REJECTED', `SMTP authentication rejected at ${host} (${response.code}): ${detail}`, 502);
+}
+
+/** Performs one raw SMTP transaction against a single host. */
+export async function smtpDeliverRaw(options: RawSmtpDeliveryOptions): Promise<RawSmtpDeliveryResult> {
+  const timeoutMs = options.timeoutMs ?? 20_000;
+  const reader = new SmtpLineReader();
+  let socket: Socket | TLSSocket | null = null;
+  let usedTls = false;
+
+  const send = (payload: string): void => {
+    if (!socket) throw new MoxAdapterError('SMTP_NOT_CONNECTED', 'SMTP socket is not connected', 409);
+    socket.write(payload);
+  };
+
+  const command = async (payload: string, context: string): Promise<SmtpResponse> => {
+    send(payload.endsWith('\r\n') ? payload : `${payload}\r\n`);
+    return reader.readResponse(timeoutMs, context);
+  };
+
+  try {
+    if (options.implicitTls) {
+      socket = await new Promise<TLSSocket>((resolve, reject) => {
+        const attempt = tlsConnect(
+          {
+            host: options.host,
+            port: options.port,
+            servername: options.servername ?? options.host,
+            rejectUnauthorized: options.rejectUnauthorized ?? true,
+          },
+          () => resolve(attempt),
+        );
+        attempt.setTimeout(timeoutMs, () => {
+          attempt.destroy();
+          reject(new MoxAdapterError('SMTP_CONNECT_TIMEOUT', `Timed out connecting to ${options.host}:${options.port}`, 504));
+        });
+        attempt.on('error', (error) => reject(new MoxAdapterError('SMTP_CONNECT_FAILED', `TLS connection failed: ${error.message}`, 502)));
+      });
+      usedTls = true;
+    } else {
+      socket = await new Promise<Socket>((resolve, reject) => {
+        const attempt = netConnect({ host: options.host, port: options.port }, () => resolve(attempt));
+        attempt.setTimeout(timeoutMs, () => {
+          attempt.destroy();
+          reject(new MoxAdapterError('SMTP_CONNECT_TIMEOUT', `Timed out connecting to ${options.host}:${options.port}`, 504));
+        });
+        attempt.on('error', (error) => reject(new MoxAdapterError('SMTP_CONNECT_FAILED', `Connection failed: ${error.message}`, 502)));
+      });
+    }
+    reader.attach(socket);
+
+    const greeting = await reader.readResponse(timeoutMs, 'greeting');
+    if (greeting.code !== 220) {
+      throw new MoxAdapterError('SMTP_GREETING_FAILED', `Unexpected greeting: ${greeting.lines.join(' ')}`, 502);
+    }
+
+    let ehlo = await command(`EHLO ${options.heloName}`, 'EHLO');
+    if (ehlo.code !== 250) {
+      ehlo = await command(`HELO ${options.heloName}`, 'HELO');
+    }
+
+    const capabilities = ehlo.lines.join('\n').toUpperCase();
+    const advertisedStartTls = capabilities.includes('STARTTLS');
+    const mode = options.implicitTls ? 'off' : (options.starttls ?? 'opportunistic');
+
+    if (socket && mode !== 'off' && advertisedStartTls) {
+      const starttls = await command('STARTTLS', 'STARTTLS');
+      if (starttls.code === 220) {
+        socket = await new Promise<TLSSocket>((resolve, reject) => {
+          const secure = tlsConnect(
+            {
+              socket: socket as Socket,
+              servername: options.servername ?? options.host,
+              rejectUnauthorized: options.rejectUnauthorized ?? true,
+            },
+            () => resolve(secure),
+          );
+          secure.on('error', (error) => reject(new MoxAdapterError('SMTP_STARTTLS_FAILED', `STARTTLS failed: ${error.message}`, 502)));
+        });
+        usedTls = true;
+        reader.attach(socket);
+        ehlo = await command(`EHLO ${options.heloName}`, 'EHLO after STARTTLS');
+      } else if (mode === 'require') {
+        throw new MoxAdapterError('SMTP_STARTTLS_REJECTED', `STARTTLS rejected: ${starttls.lines.join(' ')}`, 502);
+      }
+    } else if (mode === 'require') {
+      throw new MoxAdapterError('SMTP_STARTTLS_UNAVAILABLE', `${options.host} does not advertise STARTTLS`, 502);
+    }
+
+    if (options.auth) {
+      if (!usedTls && !options.allowInsecureAuth) {
+        throw new MoxAdapterError(
+          'SMTP_AUTH_INSECURE',
+          `Refusing to send SMTP credentials to ${options.host}:${options.port} over an unencrypted connection`,
+          502,
+        );
+      }
+
+      const advertised = ehlo.lines
+        .map((line) => /^250[- ]AUTH[ =](.*)$/i.exec(line)?.[1])
+        .filter((value): value is string => typeof value === 'string')
+        .flatMap((value) => value.toUpperCase().split(/\s+/))
+        .filter(Boolean);
+
+      const { username, password } = options.auth;
+      if (advertised.includes('PLAIN')) {
+        const token = Buffer.from(`\0${username}\0${password}`, 'utf8').toString('base64');
+        const result = await command(`AUTH PLAIN ${token}`, 'AUTH PLAIN');
+        assertAuthenticated(result, options.host);
+      } else if (advertised.includes('LOGIN')) {
+        const start = await command('AUTH LOGIN', 'AUTH LOGIN');
+        if (start.code !== 334) assertAuthenticated(start, options.host);
+        const user = await command(Buffer.from(username, 'utf8').toString('base64'), 'AUTH LOGIN username');
+        if (user.code !== 334) assertAuthenticated(user, options.host);
+        const pass = await command(Buffer.from(password, 'utf8').toString('base64'), 'AUTH LOGIN password');
+        assertAuthenticated(pass, options.host);
+      } else {
+        throw new MoxAdapterError(
+          'SMTP_AUTH_UNSUPPORTED',
+          `${options.host} does not advertise AUTH PLAIN or AUTH LOGIN`,
+          502,
+        );
+      }
+    }
+
+    const mailFrom = await command(`MAIL FROM:<${stripCrLf(options.envelopeFrom)}>`, 'MAIL FROM');
+    if (mailFrom.code !== 250) {
+      throw new MoxAdapterError(
+        'SMTP_MAIL_FROM_REJECTED',
+        `MAIL FROM rejected (${mailFrom.code}): ${mailFrom.lines.join(' ')}`,
+        422,
+      );
+    }
+
+    const accepted: string[] = [];
+    const rejected: Array<{ recipient: string; code: string; message: string }> = [];
+    for (const recipient of options.recipients) {
+      const response = await command(`RCPT TO:<${stripCrLf(recipient)}>`, `RCPT TO ${recipient}`);
+      if (response.code === 250 || response.code === 251) {
+        accepted.push(recipient);
+      } else {
+        rejected.push({ recipient, code: String(response.code), message: response.lines.join(' ') });
+      }
+    }
+
+    if (accepted.length > 0) {
+      const data = await command('DATA', 'DATA');
+      if (data.code !== 354) {
+        throw new MoxAdapterError('SMTP_DATA_REJECTED', `DATA rejected (${data.code}): ${data.lines.join(' ')}`, 502);
+      }
+      send(`${dotStuff(options.rawMessage)}.\r\n`);
+      const stored = await reader.readResponse(timeoutMs, 'message acceptance');
+      if (stored.code !== 250) {
+        throw new MoxAdapterError(
+          'SMTP_MESSAGE_REJECTED',
+          `Message rejected (${stored.code}): ${stored.lines.join(' ')}`,
+          422,
+        );
+      }
+    }
+
+    try {
+      send('QUIT\r\n');
+    } catch {
+      // best effort
+    }
+
+    return { accepted, rejected, usedTls };
+  } finally {
+    socket?.destroy();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sovereign outbound engine (implements the MoxClientPort mail interface)
+// ---------------------------------------------------------------------------
+
+export interface DkimKeyMaterial {
+  selector: string;
+  privateKeyPem: string;
+}
+
+export interface SovereignMailEngineOptions {
+  heloName?: string;
+  /** Smart host / relay. When absent, mail is delivered direct-to-MX. */
+  relay?: {
+    host: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    /** Implicit TLS (SMTPS, usually port 465). When false/absent, STARTTLS is used. */
+    tls?: boolean;
+    /** Permit AUTH over an unencrypted connection. Loopback tests only. */
+    allowInsecureAuth?: boolean;
+  };
+  /** Ports used for direct-to-MX delivery attempts, in order. */
+  mxPorts?: number[];
+  timeoutMs?: number;
+  starttls?: 'require' | 'opportunistic' | 'off';
+  rejectUnauthorized?: boolean;
+  dkimLookup?: (domain: string) => DkimKeyMaterial | undefined;
+  mxResolver?: (domain: string) => Promise<string[]>;
+  maxAttempts?: number;
+  retryBaseMs?: number;
+  onDelivery?: (event: {
+    messageId: string;
+    domain: string;
+    status: 'delivered' | 'deferred' | 'failed';
+    attempt: number;
+    detail?: string;
+    accepted?: string[];
+    rejected?: Array<{ recipient: string; code: string; message: string }>;
+    usedTls?: boolean;
+  }) => void;
+}
+
+interface QueuedDelivery {
+  messageId: string;
+  domain: string;
+  envelopeFrom: string;
+  recipients: string[];
+  rawMessage: string;
+  attempts: number;
+}
+
+export class SovereignMailEngine implements MoxClientPort {
+  private readonly heloName: string;
+  private readonly relay?: SovereignMailEngineOptions['relay'];
+  private readonly mxPorts: number[];
+  private readonly timeoutMs: number;
+  private readonly starttls: 'require' | 'opportunistic' | 'off';
+  private readonly rejectUnauthorized: boolean;
+  private readonly dkimLookup?: (domain: string) => DkimKeyMaterial | undefined;
+  private readonly mxResolver: (domain: string) => Promise<string[]>;
+  private readonly maxAttempts: number;
+  private readonly retryBaseMs: number;
+  private readonly onDelivery?: SovereignMailEngineOptions['onDelivery'];
+  private readonly suppressions: MoxSuppressionEntry[] = [];
+  private readonly retryTimers = new Set<NodeJS.Timeout>();
+  private readonly pending = new Map<string, QueuedDelivery>();
+  private closed = false;
+
+  constructor(options: SovereignMailEngineOptions = {}) {
+    this.heloName = options.heloName ?? osHostname() ?? 'quantmail.local';
+    this.relay = options.relay;
+    this.mxPorts = options.mxPorts ?? [25, 587, 2525];
+    this.timeoutMs = options.timeoutMs ?? 20_000;
+    this.starttls = options.starttls ?? 'opportunistic';
+    this.rejectUnauthorized = options.rejectUnauthorized ?? true;
+    this.dkimLookup = options.dkimLookup;
+    this.mxResolver = options.mxResolver ?? resolveMxHosts;
+    this.maxAttempts = options.maxAttempts ?? 5;
+    this.retryBaseMs = options.retryBaseMs ?? 2_000;
+    this.onDelivery = options.onDelivery;
+  }
+
+  getSuppressionList(): Promise<MoxSuppressionEntry[]> {
+    return Promise.resolve([...this.suppressions]);
+  }
+
+  addSuppression(email: string, reason: string): Promise<MoxSuppressionEntry> {
+    const normalized = email.trim().toLowerCase();
+    const existing = this.suppressions.find((entry) => entry.email === normalized);
+    if (existing) return Promise.resolve(existing);
+    const entry: MoxSuppressionEntry = { email: normalized, reason, createdAt: new Date().toISOString() };
+    this.suppressions.push(entry);
+    return Promise.resolve(entry);
+  }
+
+  healthCheck(): Promise<MoxHealthResult> {
+    return Promise.resolve({ reachable: true, baseUrl: this.relay ? `smtp://${this.relay.host}` : 'smtp://direct-to-mx' });
+  }
+
+  /** Number of deliveries currently awaiting a retry. */
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  async sendMessage(request: MoxSendRequest): Promise<MoxSendResult> {
+    const messageId = request.messageId ?? `<${randomUUID()}@${domainOf(request.from) || 'quantmail.in'}>`;
+    const submitId = `sub_${randomUUID()}`;
+
+    const raw = this.buildRawMessage(request, messageId);
+    const envelopeFrom = parseEmailAddress(request.from)?.address ?? request.from;
+
+    const allRecipients = [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])]
+      .map((value) => parseEmailAddress(value)?.address ?? value)
+      .filter(Boolean);
+
+    if (allRecipients.length === 0) {
+      throw new MoxAdapterError('INVALID_RECIPIENTS', 'At least one recipient is required', 400);
+    }
+
+    const blocked = allRecipients.filter((recipient) =>
+      this.suppressions.some((entry) => entry.email === recipient.toLowerCase()),
+    );
+    if (blocked.length === allRecipients.length) {
+      throw new MoxAdapterError('RECIPIENT_SUPPRESSED', `All recipients are suppressed: ${blocked.join(', ')}`, 422);
+    }
+
+    const deliverable = allRecipients.filter((recipient) => !blocked.includes(recipient));
+    const byDomain = new Map<string, string[]>();
+    for (const recipient of deliverable) {
+      const domain = domainOf(recipient);
+      if (!domain) continue;
+      const list = byDomain.get(domain) ?? [];
+      list.push(recipient);
+      byDomain.set(domain, list);
+    }
+
+    let acceptedTotal = 0;
+    let lastError: Error | undefined;
+
+    for (const [domain, recipients] of byDomain) {
+      try {
+        const result = await this.deliverDomain({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+        acceptedTotal += result.accepted.length;
+        if (result.rejected.length > 0) {
+          this.scheduleRetry({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+        }
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+        this.scheduleRetry({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+      }
+    }
+
+    if (acceptedTotal === 0) {
+      const detail = lastError?.message ?? 'every recipient was rejected by the remote MX';
+      throw new MoxAdapterError('SMTP_DELIVERY_FAILED', detail, 502);
+    }
+
+    return {
+      messageId,
+      submitId,
+      acceptedAt: new Date().toISOString(),
+      status: 'ACCEPTED',
+      provider: 'sovereign-smtp',
+    };
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
+    this.pending.clear();
+  }
+
+  // -- internals ----------------------------------------------------------
+
+  private buildRawMessage(request: MoxSendRequest, messageId: string): string {
+    const attachments = (request.attachedFiles ?? request.AttachedFiles ?? []).map((file) => ({
+      filename: file.Name ?? 'attachment.bin',
+      contentType: file.ContentType,
+      contentBase64: file.Data,
+    }));
+
+    let raw = buildMimeMessage({
+      from: request.from,
+      to: request.to,
+      cc: request.cc,
+      bcc: request.bcc,
+      subject: request.subject,
+      text: request.text,
+      html: request.html,
+      messageId,
+      inReplyTo: request.inReplyTo,
+      references: request.references,
+      headers: request.headers,
+      attachments,
+    });
+
+    // Bcc must never be transmitted as a header.
+    raw = dropHeaders(raw, ['bcc']);
+
+    const fromDomain = domainOf(request.from);
+    const key = fromDomain ? this.dkimLookup?.(fromDomain) : undefined;
+    if (key) {
+      try {
+        raw = signDkimMessage(raw, { domain: fromDomain, selector: key.selector, privateKeyPem: key.privateKeyPem });
+      } catch (error) {
+        this.onDelivery?.({
+          messageId,
+          domain: fromDomain,
+          status: 'deferred',
+          attempt: 0,
+          detail: `DKIM signing failed: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+
+    return raw;
+  }
+
+  private async deliverDomain(queueItem: QueuedDelivery): Promise<RawSmtpDeliveryResult> {
+    const hosts = this.relay ? [this.relay.host] : await this.mxResolver(queueItem.domain);
+    const ports = this.relay ? [this.relay.port ?? (this.relay.tls ? 465 : 587)] : this.mxPorts;
+    const relay = this.relay;
+    const auth =
+      relay?.username !== undefined && relay.password !== undefined
+        ? { username: relay.username, password: relay.password }
+        : undefined;
+    let lastError: Error | undefined;
+
+    for (const host of hosts) {
+      for (const port of ports) {
+        try {
+          const result = await smtpDeliverRaw({
+            host,
+            port,
+            heloName: this.heloName,
+            envelopeFrom: queueItem.envelopeFrom,
+            recipients: queueItem.recipients,
+            rawMessage: queueItem.rawMessage,
+            timeoutMs: this.timeoutMs,
+            starttls: this.starttls,
+            rejectUnauthorized: this.rejectUnauthorized,
+            servername: host,
+            implicitTls: relay?.tls === true,
+            auth,
+            allowInsecureAuth: relay?.allowInsecureAuth === true,
+          });
+
+          this.onDelivery?.({
+            messageId: queueItem.messageId,
+            domain: queueItem.domain,
+            status: result.accepted.length > 0 ? 'delivered' : 'failed',
+            attempt: queueItem.attempts,
+            accepted: result.accepted,
+            rejected: result.rejected,
+            usedTls: result.usedTls,
+          });
+          return result;
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error));
+        }
+      }
+    }
+
+    throw lastError ?? new MoxAdapterError('SMTP_NO_HOSTS', `No MX hosts reachable for ${queueItem.domain}`, 502);
+  }
+
+  private scheduleRetry(queueItem: QueuedDelivery): void {
+    if (this.closed) return;
+    const attempts = queueItem.attempts + 1;
+    if (attempts > this.maxAttempts) {
+      this.onDelivery?.({
+        messageId: queueItem.messageId,
+        domain: queueItem.domain,
+        status: 'failed',
+        attempt: attempts,
+        detail: 'retry budget exhausted',
+      });
+      return;
+    }
+
+    const delay = this.retryBaseMs * 2 ** (attempts - 1);
+    this.pending.set(`${queueItem.messageId}:${queueItem.domain}`, { ...queueItem, attempts });
+
+    const timer = setTimeout(async () => {
+      this.retryTimers.delete(timer);
+      const key = `${queueItem.messageId}:${queueItem.domain}`;
+      const current = this.pending.get(key);
+      if (!current || this.closed) return;
+      try {
+        const result = await this.deliverDomain(current);
+        if (result.accepted.length > 0) {
+          this.pending.delete(key);
+        } else {
+          this.scheduleRetry(current);
+        }
+      } catch (error) {
+        this.pending.delete(key);
+        this.scheduleRetry(current);
+        this.onDelivery?.({
+          messageId: current.messageId,
+          domain: current.domain,
+          status: 'deferred',
+          attempt: current.attempts,
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }, delay);
+
+    this.retryTimers.add(timer);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound SMTP server (MX)
+// ---------------------------------------------------------------------------
+
+export interface InboundEnvelope {
+  from: string;
+  recipients: string[];
+  raw: string;
+  remoteAddress?: string;
+  tls: boolean;
+  /** Set when the session authenticated through submission mode. */
+  authenticatedUser?: string;
+}
+
+export interface SmtpInboundServerOptions {
+  port?: number;
+  host?: string;
+  heloName?: string;
+  /** Domains this server accepts mail for. */
+  localDomains: string[];
+  maxMessageBytes?: number;
+  timeoutMs?: number;
+  onMessage: (envelope: InboundEnvelope) => Promise<void> | void;
+  onError?: (error: Error, context: string) => void;
+  tls?: { key: string | Buffer; cert: string | Buffer };
+  /** Require STARTTLS before accepting mail. */
+  requireStartTls?: boolean;
+  /**
+   * Optional authenticated submission mode (AUTH PLAIN / AUTH LOGIN). Authenticated
+   * sessions may relay to non-local domains; unauthenticated sessions still get 550.
+   */
+  submission?: {
+    verify: (user: string, pass: string) => Promise<boolean>;
+    /** Advertise/accept AUTH on unencrypted connections. Loopback tests only. */
+    allowInsecureAuth?: boolean;
+    /** Mechanisms to advertise and accept. Defaults to both PLAIN and LOGIN. */
+    mechanisms?: Array<'PLAIN' | 'LOGIN'>;
+  };
+}
+
+export class SmtpInboundServer {
+  private readonly options: SmtpInboundServerOptions;
+  private server: TcpServer | null = null;
+  private readonly sockets = new Set<Socket>();
+
+  constructor(options: SmtpInboundServerOptions) {
+    this.options = options;
+  }
+
+  get address(): { port: number; host: string } | null {
+    const addr = this.server?.address();
+    if (!addr || typeof addr === 'string') return null;
+    return { port: addr.port, host: addr.address };
+  }
+
+  async listen(): Promise<{ port: number; host: string }> {
+    const server = createTcpServer((socket) => this.handleConnection(socket));
+    this.server = server;
+    this.sockets.add(server as unknown as Socket);
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(this.options.port ?? 25, this.options.host ?? '0.0.0.0', () => resolve());
+    });
+
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : (this.options.port ?? 25);
+    return { port, host: this.options.host ?? '0.0.0.0' };
+  }
+
+  async close(): Promise<void> {
+    for (const socket of this.sockets) {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    this.sockets.clear();
+    if (this.server) {
+      await new Promise<void>((resolve) => this.server?.close(() => resolve()));
+      this.server = null;
+    }
+  }
+
+  private handleConnection(rawSocket: Socket): void {
+    let socket: Socket | TLSSocket = rawSocket;
+    this.sockets.add(rawSocket);
+    let buffer = '';
+    let state: 'greeting' | 'mail' | 'rcpt' | 'data' | 'done' = 'greeting';
+    let envelopeFrom = '';
+    const recipients: string[] = [];
+    let tls = false;
+    let dataLines: string[] = [];
+    let authenticatedUser: string | undefined;
+    let authStep: { mech: 'plain' } | { mech: 'login-user' } | { mech: 'login-pass'; user: string } | null = null;
+
+    const maxBytes = this.options.maxMessageBytes ?? 32 * 1024 * 1024;
+    const timeoutMs = this.options.timeoutMs ?? 300_000;
+    const localDomains = new Set(this.options.localDomains.map((d) => d.toLowerCase()));
+
+    const write = (line: string): void => {
+      try {
+        socket.write(`${line}\r\n`);
+      } catch {
+        // ignore
+      }
+    };
+
+    const isLocal = (address: string): boolean => {
+      const domain = domainOf(address);
+      return Boolean(domain) && localDomains.has(domain);
+    };
+
+    const timer = setTimeout(() => {
+      write('421 4.4.2 Idle timeout, closing connection');
+      socket.destroy();
+    }, timeoutMs);
+    timer.unref?.();
+
+    write(`220 ${this.options.heloName} ESMTP QuantMail Sovereign Engine`);
+
+    const authMechanisms = (): Array<'PLAIN' | 'LOGIN'> => this.options.submission?.mechanisms ?? ['PLAIN', 'LOGIN'];
+
+    const authAllowed = (): boolean =>
+      Boolean(this.options.submission) && (tls || this.options.submission?.allowInsecureAuth === true);
+
+    const finishAuth = async (user: string, pass: string): Promise<void> => {
+      let ok = false;
+      try {
+        ok = (await this.options.submission?.verify(user, pass)) === true;
+      } catch (error) {
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'submission.verify');
+      }
+      if (ok) {
+        authenticatedUser = user;
+        write('235 2.7.0 Authentication successful');
+      } else {
+        authenticatedUser = undefined;
+        write('535 5.7.8 Authentication credentials invalid');
+      }
+    };
+
+    const decodeB64 = (value: string): string | null => {
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null;
+      return Buffer.from(value, 'base64').toString('utf8');
+    };
+
+    const processAuthStep = async (line: string, step: NonNullable<typeof authStep>): Promise<void> => {
+      authStep = null;
+      if (line === '*') {
+        write('501 5.0.0 Authentication cancelled');
+        return;
+      }
+      const decoded = decodeB64(line.trim());
+      if (decoded === null) {
+        write('501 5.5.2 Invalid base64 data');
+        return;
+      }
+      if (step.mech === 'plain') {
+        const [, user, pass] = decoded.split('\0');
+        if (user === undefined || pass === undefined) {
+          write('501 5.5.2 Malformed PLAIN response');
+          return;
+        }
+        await finishAuth(user, pass);
+      } else if (step.mech === 'login-user') {
+        authStep = { mech: 'login-pass', user: decoded };
+        write(`334 ${Buffer.from('Password:', 'utf8').toString('base64')}`);
+      } else {
+        await finishAuth(step.user, decoded);
+      }
+    };
+
+    const processLine = async (line: string): Promise<void> => {
+      if (authStep && state !== 'data') {
+        await processAuthStep(line, authStep);
+        return;
+      }
+
+      if (state === 'data') {
+        if (line === '.') {
+          const raw = dataLines.join('\r\n');
+          dataLines = [];
+          state = 'done';
+          try {
+            await this.options.onMessage({
+              from: envelopeFrom,
+              recipients: [...recipients],
+              raw,
+              remoteAddress: rawSocket.remoteAddress,
+              tls,
+              ...(authenticatedUser ? { authenticatedUser } : {}),
+            });
+            write('250 2.0.0 Message accepted for delivery');
+          } catch (error) {
+            this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'onMessage');
+            write('451 4.3.0 Temporary failure processing message');
+          }
+          recipients.length = 0;
+          envelopeFrom = '';
+          return;
+        }
+        // undo dot-stuffing
+        dataLines.push(line.startsWith('..') ? line.slice(1) : line);
+        if (dataLines.reduce((total, entry) => total + entry.length + 2, 0) > maxBytes) {
+          write('552 5.3.4 Message exceeds maximum size');
+          rawSocket.destroy();
+        }
+        return;
+      }
+
+      const upper = line.toUpperCase();
+
+      if (upper.startsWith('EHLO') || upper.startsWith('HELO')) {
+        const capabilities = [
+          `250-${this.options.heloName} greets you`,
+          '250-PIPELINING',
+          '250-8BITMIME',
+          '250-SMTPUTF8',
+          `250 SIZE ${maxBytes}`,
+        ];
+        if (this.options.tls && !tls) capabilities.splice(2, 0, '250-STARTTLS');
+        if (authAllowed()) capabilities.splice(2, 0, `250-AUTH ${authMechanisms().join(' ')}`);
+        write(capabilities.join('\r\n'));
+        return;
+      }
+
+      if (upper === 'AUTH' || upper.startsWith('AUTH ')) {
+        if (!this.options.submission) {
+          write('502 5.5.1 AUTH not available');
+          return;
+        }
+        if (!authAllowed()) {
+          write('538 5.7.11 Encryption required for requested authentication mechanism');
+          return;
+        }
+        if (authenticatedUser) {
+          write('503 5.5.1 Already authenticated');
+          return;
+        }
+        if (state === 'mail' || state === 'rcpt') {
+          write('503 5.5.1 AUTH not permitted during a mail transaction');
+          return;
+        }
+        const [, mech = '', initial] = line.trim().split(/\s+/);
+        const mechanism = mech.toUpperCase();
+        if ((mechanism === 'PLAIN' || mechanism === 'LOGIN') && !authMechanisms().includes(mechanism)) {
+          write('504 5.5.4 Unrecognized authentication type');
+          return;
+        }
+        if (mechanism === 'PLAIN') {
+          if (initial === undefined) {
+            authStep = { mech: 'plain' };
+            write('334 ');
+            return;
+          }
+          await processAuthStep(initial === '=' ? '' : initial, { mech: 'plain' });
+          return;
+        }
+        if (mechanism === 'LOGIN') {
+          if (initial !== undefined) {
+            await processAuthStep(initial, { mech: 'login-user' });
+            return;
+          }
+          authStep = { mech: 'login-user' };
+          write(`334 ${Buffer.from('Username:', 'utf8').toString('base64')}`);
+          return;
+        }
+        write('504 5.5.4 Unrecognized authentication type');
+        return;
+      }
+
+      if (upper === 'STARTTLS') {
+        if (!this.options.tls) {
+          write('454 4.7.0 TLS not available');
+          return;
+        }
+        write('220 2.0.0 Ready to start TLS');
+        const secure = tlsConnect({ socket, key: this.options.tls.key, cert: this.options.tls.cert }, () => {
+          socket = secure;
+          tls = true;
+          buffer = '';
+          state = 'greeting';
+          envelopeFrom = '';
+          recipients.length = 0;
+          authenticatedUser = undefined;
+          authStep = null;
+        });
+        secure.on('data', (chunk: Buffer) => {
+          buffer += chunk.toString('utf8');
+          void drain();
+        });
+        secure.on('error', () => secure.destroy());
+        return;
+      }
+
+      if (upper.startsWith('MAIL FROM:')) {
+        if (this.options.requireStartTls && !tls) {
+          write('530 5.7.0 Must issue STARTTLS first');
+          return;
+        }
+        const match = /<([^>]*)>/.exec(line);
+        envelopeFrom = (match?.[1] ?? '').trim();
+        state = 'mail';
+        write('250 2.1.0 Sender accepted');
+        return;
+      }
+
+      if (upper.startsWith('RCPT TO:')) {
+        if (state !== 'mail' && state !== 'rcpt') {
+          write('503 5.5.1 Need MAIL FROM first');
+          return;
+        }
+        const match = /<([^>]*)>/.exec(line);
+        const recipient = (match?.[1] ?? '').trim();
+        if (!recipient) {
+          write('501 5.1.3 Bad recipient address');
+          return;
+        }
+        if (!isLocal(recipient) && !authenticatedUser) {
+          write('550 5.7.1 Relay access denied for non-local domain');
+          return;
+        }
+        recipients.push(recipient);
+        state = 'rcpt';
+        write('250 2.1.5 Recipient accepted');
+        return;
+      }
+
+      if (upper === 'DATA') {
+        if (recipients.length === 0) {
+          write('503 5.5.1 Need RCPT TO first');
+          return;
+        }
+        state = 'data';
+        dataLines = [];
+        write('354 End data with <CR><LF>.<CR><LF>');
+        return;
+      }
+
+      if (upper === 'RSET') {
+        state = 'greeting';
+        envelopeFrom = '';
+        recipients.length = 0;
+        dataLines = [];
+        write('250 2.0.0 Reset');
+        return;
+      }
+
+      if (upper === 'NOOP') {
+        write('250 2.0.0 OK');
+        return;
+      }
+
+      if (upper === 'QUIT') {
+        write('221 2.0.0 Bye');
+        socket.end();
+        return;
+      }
+
+      write('502 5.5.2 Command not implemented');
+    };
+
+    const drain = async (): Promise<void> => {
+      while (true) {
+        const index = buffer.indexOf('\r\n');
+        if (index === -1) break;
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        try {
+          await processLine(line);
+        } catch (error) {
+          this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'processLine');
+        }
+      }
+    };
+
+    socket.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      void drain();
+    });
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => {
+      clearTimeout(timer);
+      this.sockets.delete(rawSocket);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Factory
+// ---------------------------------------------------------------------------
+
+export interface SovereignEnginePaths {
+  engine: SovereignMailEngine;
+  inbound?: SmtpInboundServer;
+}
+
+export interface CreateSovereignMailEngineOptions extends SovereignMailEngineOptions {
+  inbound?: Omit<SmtpInboundServerOptions, 'onMessage'> & {
+    enabled?: boolean;
+    onMessage: (envelope: InboundEnvelope) => Promise<void> | void;
+  };
+}
+
+export function createSovereignMailEngine(options: CreateSovereignMailEngineOptions = {}): SovereignMailEngine {
+  return new SovereignMailEngine(options);
+}

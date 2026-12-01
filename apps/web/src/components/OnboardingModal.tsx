@@ -555,10 +555,10 @@ export default function OnboardingModal({
                   fontWeight: 700,
                   letterSpacing: '-0.02em',
                   color: '#EFF3F4',
-                  marginBottom: '8px',
+                  marginBottom: '4px',
                 }}
               >
-                Meet QuantMail
+                Welcome to QuantMail
               </h1>
               <p
                 style={{
@@ -566,10 +566,10 @@ export default function OnboardingModal({
                   color: '#71767B',
                   lineHeight: '1.5',
                   maxWidth: '360px',
-                  marginBottom: '28px',
+                  marginBottom: '24px',
                 }}
               >
-                Sovereign AI email designed for focus, speed, and privacy.
+                Continue with a QuantMail account
               </p>
 
               <div

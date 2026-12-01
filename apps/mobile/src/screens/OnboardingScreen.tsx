@@ -15,6 +15,7 @@ import {
   ActivityIndicator,
   Platform,
   Alert,
+  Modal,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
@@ -387,45 +388,26 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
   // --------------------------------------------------------------------------
   // Screen 1: Welcome Splash
   // --------------------------------------------------------------------------
+  const [providerSheetOpen, setProviderSheetOpen] = useState(false);
+
   const renderWelcomeSplash = () => (
     <View style={styles.splashContainer}>
       <View style={styles.splashTop}>
         <View style={styles.logoBadge}>
-          <Flame size={44} color={colors.secondaryAccent} />
-          <View style={styles.logoOverlayIcon}>
-            <Mail size={20} color={colors.accent} />
-          </View>
+          <Mail size={40} color={colors.accent} />
         </View>
 
-        <Text style={styles.brandTitle}>QuantMail</Text>
-        <Text style={styles.brandSubtitle}>
-          Sovereign AI email designed for focus, speed, and privacy.
-        </Text>
-
-        <View style={styles.heroFeatureRow}>
-          <View style={styles.heroFeatureItem}>
-            <ShieldCheck size={16} color={colors.success} />
-            <Text style={styles.heroFeatureText}>End-to-End Encrypted</Text>
-          </View>
-          <View style={styles.heroFeatureItem}>
-            <Zap size={16} color={colors.accent} />
-            <Text style={styles.heroFeatureText}>Sub-50ms Search</Text>
-          </View>
-          <View style={styles.heroFeatureItem}>
-            <Sparkles size={16} color={colors.secondaryAccent} />
-            <Text style={styles.heroFeatureText}>Quanty AI Superpowers</Text>
-          </View>
-        </View>
+        <Text style={styles.brandTitle}>Welcome to QuantMail</Text>
+        <Text style={styles.brandSubtitle}>Continue with a QuantMail account</Text>
       </View>
 
       <View style={styles.splashBottom}>
         <TouchableOpacity
           style={styles.pillButtonPrimary}
           activeOpacity={0.85}
-          onPress={() => goToStep(2)}
+          onPress={() => setProviderSheetOpen(true)}
         >
-          <Text style={styles.pillButtonPrimaryText}>Create account</Text>
-          <ArrowRight size={18} color={colors.textInverse} />
+          <Text style={styles.pillButtonPrimaryText}>Get started</Text>
         </TouchableOpacity>
 
         <TouchableOpacity
@@ -437,9 +419,53 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
         </TouchableOpacity>
 
         <Text style={styles.termsNote}>
-          By continuing, you agree to the QuantMail Sovereign Terms of Service.
+          By continuing, you agree to the QuantMail Terms and Privacy Policy.
         </Text>
       </View>
+
+      <Modal
+        visible={providerSheetOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setProviderSheetOpen(false)}
+      >
+        <TouchableOpacity
+          style={styles.sheetBackdrop}
+          activeOpacity={1}
+          onPress={() => setProviderSheetOpen(false)}
+        />
+        <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.lg }]}>
+          <Text style={styles.sheetTitle}>Add an account</Text>
+          {[
+            { key: 'apple', label: 'Continue with Apple', icon: Globe, action: () => undefined },
+            { key: 'microsoft', label: 'Continue with Microsoft', icon: Server, action: () => undefined },
+            { key: 'passkey', label: 'Continue with Passkey', icon: Lock, action: () => undefined },
+            { key: 'sso', label: 'Continue with SSO', icon: Layers, action: () => undefined },
+            {
+              key: 'email',
+              label: 'Continue with Email',
+              icon: Mail,
+              action: () => {
+                setProviderSheetOpen(false);
+                goToStep(2);
+              },
+            },
+          ].map((item) => {
+            const Icon = item.icon;
+            return (
+              <TouchableOpacity
+                key={item.key}
+                style={styles.sheetRow}
+                activeOpacity={0.8}
+                onPress={item.action}
+              >
+                <Icon size={18} color={colors.text} />
+                <Text style={styles.sheetRowText}>{item.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </Modal>
     </View>
   );
 
@@ -453,9 +479,9 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
           <View style={styles.stepIconWrap}>
             <Mail size={28} color={colors.accent} />
           </View>
-          <Text style={styles.stepTitle}>What is your email?</Text>
+          <Text style={styles.stepTitle}>Continue with email</Text>
           <Text style={styles.stepSubtitle}>
-            We'll send a 6-digit verification code to verify your identity.
+            We'll email you a verification code to sign in to QuantMail.
           </Text>
         </View>
 
@@ -513,9 +539,9 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
           <View style={styles.stepIconWrap}>
             <Lock size={28} color={colors.accent} />
           </View>
-          <Text style={styles.stepTitle}>Enter 6-digit code</Text>
+          <Text style={styles.stepTitle}>Verification code</Text>
           <Text style={styles.stepSubtitle}>
-            Sent to <Text style={styles.textHighlight}>{email}</Text>
+            Enter the 6-digit code sent to <Text style={styles.textHighlight}>{email}</Text>
           </Text>
         </View>
 
@@ -771,9 +797,9 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
           <View style={styles.stepIconWrap}>
             <Layers size={28} color={colors.secondaryAccent} />
           </View>
-          <Text style={styles.stepTitle}>Connect secondary accounts</Text>
+          <Text style={styles.stepTitle}>Connect your mail accounts</Text>
           <Text style={styles.stepSubtitle}>
-            Optionally aggregate your existing mailboxes into QuantMail with zero telemetry tracking.
+            Bring Gmail, Outlook, or IMAP mail into QuantMail so every mailbox lives in one place.
           </Text>
         </View>
 
@@ -987,10 +1013,22 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
           <View style={[styles.stepIconWrap, { backgroundColor: colors.accentSubtle }]}>
             <Bell size={28} color={colors.accent} />
           </View>
-          <Text style={styles.stepTitle}>Stay on top of priority emails</Text>
+          <Text style={styles.stepTitle}>Enable push notifications</Text>
           <Text style={styles.stepSubtitle}>
-            Receive notifications only for high-priority senders and direct VIP communications.
+            Get notified only for priority mail and VIP senders, so nothing important is missed.
           </Text>
+        </View>
+
+        <View style={styles.permissionsCard}>
+          <View style={styles.permissionItem}>
+            <View style={styles.permissionIconCircle}>
+              <Mail size={18} color={colors.accent} />
+            </View>
+            <View style={styles.permissionDetails}>
+              <Text style={styles.permissionTitle}>Founder · Welcome to QuantMail</Text>
+              <Text style={styles.permissionDesc}>Your first message is waiting in your inbox.</Text>
+            </View>
+          </View>
         </View>
 
         <View style={styles.permissionsCard}>
@@ -1039,7 +1077,7 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
           }}
           activeOpacity={0.85}
         >
-          <Text style={styles.pillButtonPrimaryText}>Enable Notifications</Text>
+          <Text style={styles.pillButtonPrimaryText}>Continue</Text>
           <ArrowRight size={18} color={colors.textInverse} />
         </TouchableOpacity>
 
@@ -1076,9 +1114,9 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
       {
         icon: <Lock size={36} color={colors.secondaryAccent} />,
         title: 'Sovereign Encryption',
-        badge: 'RFC 5322 & Mox Engine',
+        badge: 'RFC 5322 & DKIM',
         description:
-          'Built directly on modern Mox WebAPI architecture with hardware-backed AES-256-GCM encryption for all stored credentials.',
+          'Outgoing mail is DKIM-signed by QuantMail itself, with AES-256-GCM encryption for every stored credential.',
       },
     ];
 
@@ -1168,7 +1206,7 @@ export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
 
             <View style={styles.readySpecRow}>
               <Text style={styles.readySpecLabel}>Engine Protocol</Text>
-              <Text style={styles.readySpecValue}>Sovereign Mox WebAPI</Text>
+              <Text style={styles.readySpecValue}>QuantMail Sovereign SMTP</Text>
             </View>
 
             <View style={styles.readySpecDivider} />
@@ -1368,6 +1406,37 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: colors.background,
+  },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+  },
+  sheet: {
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    paddingHorizontal: spacing.xl,
+    paddingTop: spacing.lg,
+    borderTopWidth: 1,
+    borderColor: colors.border,
+  },
+  sheetTitle: {
+    color: colors.text,
+    fontSize: typography.fontSizes.lg,
+    fontWeight: typography.fontWeights.bold,
+    marginBottom: spacing.md,
+  },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  sheetRowText: {
+    color: colors.text,
+    fontSize: typography.fontSizes.md,
   },
   topNavigation: {
     height: 48,

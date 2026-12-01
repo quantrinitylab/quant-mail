@@ -198,6 +198,11 @@ export interface QuantMailServerDeps {
   /** SQLite path for user data (labels, prefs, ...). Defaults next to the mail DB, or ':memory:'. */
   userDataDbPath?: string;
   authSecret?: string;
+  /**
+   * Require an authenticated session or API key for every non-public route, even when
+   * QUANTMAIL_AUTH_SECRET is unset. Defaults to true when NODE_ENV=production.
+   */
+  requireAuth?: boolean;
   requireApprovalGrant?: boolean;
   smtpInbound?: { enabled?: boolean };
 }
@@ -701,6 +706,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
   const authSecret = deps.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'];
   const jwtSecret = authSecret ?? 'qm-default-secret';
+  const requireAuth = deps.requireAuth ?? process.env['NODE_ENV'] === 'production';
   const developerApi =
     deps.developerApi ??
     new DeveloperApiEngine({
@@ -1317,6 +1323,49 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
       }
 
+      // Without QUANTMAIL_AUTH_SECRET the block above lets anonymous callers through.
+      // In production that exposed any mailbox via ?ownerId=, so enforce auth here.
+      // /mcp/invoke is not public in this mode because its tools read arguments.ownerId.
+      if (requireAuth && !authenticatedOwnerId) {
+        const isPublic =
+          pathname === '/health' ||
+          pathname === '/' ||
+          pathname === '/index.html' ||
+          pathname === '/mcp' ||
+          pathname === '/v1/webhooks/mox' ||
+          pathname === '/v1/webhooks/mox/outgoing' ||
+          pathname.startsWith('/v1/unsubscribe/') ||
+          isPublicAuthRoute ||
+          pathname === '/.well-known/mta-sts.txt';
+        if (!isPublic) {
+          sendJson(res, 401, {
+            error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
+          });
+          return;
+        }
+      }
+
+      // An authenticated caller can only act as itself: any client-supplied ownerId
+      // (query string or JSON body, including MCP arguments) is replaced by the
+      // authenticated owner, so a stale or forged ownerId cannot reach another mailbox.
+      if (authenticatedOwnerId && parsedUrl.searchParams.has('ownerId')) {
+        parsedUrl.searchParams.set('ownerId', authenticatedOwnerId);
+      }
+      const parseOwnedBody = <T>(rawBuffer: Buffer): T => {
+        const parsed = parseJsonBuffer<T>(rawBuffer);
+        if (authenticatedOwnerId && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const record = parsed as Record<string, unknown>;
+          if ('ownerId' in record) record['ownerId'] = authenticatedOwnerId;
+          for (const key of ['arguments', 'args']) {
+            const nested = record[key];
+            if (nested && typeof nested === 'object' && !Array.isArray(nested) && 'ownerId' in nested) {
+              (nested as Record<string, unknown>)['ownerId'] = authenticatedOwnerId;
+            }
+          }
+        }
+        return parsed;
+      };
+
       // =========================================================================
       // Auth REST API (/v1/auth/*)
       // =========================================================================
@@ -1324,7 +1373,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/auth/signup/start
       if (method === 'POST' && pathname === '/v1/auth/signup/start') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ email?: string }>(rawBuf);
+        const body = parseOwnedBody<{ email?: string }>(rawBuf);
         const rawEmail = body.email?.trim();
         if (!rawEmail || !/^[^\s@]+@[^\s@]+$/.test(rawEmail)) {
           throw new QuantMailServerError('INVALID_EMAIL', 'A valid email address is required', 400);
@@ -1375,7 +1424,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/auth/signup/verify
       if (method === 'POST' && pathname === '/v1/auth/signup/verify') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ email?: string; code?: string }>(rawBuf);
+        const body = parseOwnedBody<{ email?: string; code?: string }>(rawBuf);
         const email = body.email?.trim();
         const code = body.code?.trim();
         if (!email || !code) {
@@ -1408,7 +1457,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/auth/signup/complete
       if (method === 'POST' && pathname === '/v1/auth/signup/complete') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{
+        const body = parseOwnedBody<{
           verificationToken?: string;
           handle?: string;
           displayName?: string;
@@ -1584,7 +1633,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/auth/login
       if (method === 'POST' && pathname === '/v1/auth/login') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ identifier?: string; password?: string }>(rawBuf);
+        const body = parseOwnedBody<{ identifier?: string; password?: string }>(rawBuf);
         const identifier = body.identifier?.trim();
         const password = body.password;
 
@@ -1696,7 +1745,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /mcp/invoke
       if (method === 'POST' && pathname === '/mcp/invoke') {
         const rawBuf = await readRawBody(req);
-        const payload = parseJsonBuffer<McpInvokeBody>(rawBuf);
+        const payload = parseOwnedBody<McpInvokeBody>(rawBuf);
         const toolName = (payload.tool ?? payload.toolName ?? '').trim();
         const args = (payload.arguments ?? payload.args ?? {}) as Record<string, unknown>;
 
@@ -1867,7 +1916,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/accounts
       if (method === 'POST' && pathname === '/v1/accounts') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<ConnectAccountRequest>(rawBuf);
+        const body = parseOwnedBody<ConnectAccountRequest>(rawBuf);
         if (authenticatedOwnerId && !body.ownerId) {
           body.ownerId = authenticatedOwnerId;
         }
@@ -1912,7 +1961,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'POST' && accountSyncMatch) {
         const accountId = decodeURIComponent(accountSyncMatch[1] ?? '');
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{
+        const body = parseOwnedBody<{
           ownerId?: string;
           mailbox?: string;
           maxMessages?: number;
@@ -1948,7 +1997,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!authenticatedOwnerId) {
           throw new QuantMailServerError('UNAUTHORIZED', 'Authentication required', 401);
         }
-        const body = parseJsonBuffer<{ credentials?: unknown; provider?: string; timeoutMs?: number }>(await readRawBody(req));
+        const body = parseOwnedBody<{ credentials?: unknown; provider?: string; timeoutMs?: number }>(await readRawBody(req));
         const result = await accountSync.testAccountConnection({
           credentials: body.credentials as Parameters<MultiAccountSyncEngine['testAccountConnection']>[0]['credentials'],
           provider: body.provider as Parameters<MultiAccountSyncEngine['testAccountConnection']>[0]['provider'],
@@ -2038,7 +2087,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return;
         }
 
-        const body = parseJsonBuffer<IngestEmailInput>(rawBuf);
+        const body = parseOwnedBody<IngestEmailInput>(rawBuf);
         const ingested = inbox.ingestEmail(body);
         sendJson(res, 201, ingested);
         return;
@@ -2116,7 +2165,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           }
         }
 
-        const body = parseJsonBuffer<IngestEmailInput>(rawBuf);
+        const body = parseOwnedBody<IngestEmailInput>(rawBuf);
         if (authenticatedOwnerId && !body.ownerId) {
           body.ownerId = authenticatedOwnerId;
         }
@@ -2265,7 +2314,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'PATCH' && singleThreadMatch) {
         const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{
+        const body = parseOwnedBody<{
           ownerId?: string;
           unread?: boolean;
           flagged?: boolean;
@@ -2290,7 +2339,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'POST' && snoozeMatch) {
         const threadId = decodeURIComponent(snoozeMatch[1] ?? '');
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ ownerId?: string; snoozeUntil?: string }>(rawBuf);
+        const body = parseOwnedBody<{ ownerId?: string; snoozeUntil?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
@@ -2308,7 +2357,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'PATCH' && categoryMatch) {
         const threadId = decodeURIComponent(categoryMatch[1] ?? '');
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<ReassignCategoryBody>(rawBuf);
+        const body = parseOwnedBody<ReassignCategoryBody>(rawBuf);
 
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
@@ -2328,7 +2377,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/mail/drafts
       if (method === 'POST' && pathname === '/v1/mail/drafts') {
         const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
-        const body = parseJsonBuffer<CreateDraftHttpBody>(rawBuf);
+        const body = parseOwnedBody<CreateDraftHttpBody>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
@@ -2374,7 +2423,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'PATCH' && singleDraftMatch) {
         const draftId = decodeURIComponent(singleDraftMatch[1] ?? '');
         const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
-        const body = parseJsonBuffer<UpdateDraftInput & { ownerId?: string }>(rawBuf);
+        const body = parseOwnedBody<UpdateDraftInput & { ownerId?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
@@ -2424,7 +2473,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/mail/send
       if (method === 'POST' && pathname === '/v1/mail/send') {
         const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
-        const body = parseJsonBuffer<SendEmailHttpBody>(rawBuf);
+        const body = parseOwnedBody<SendEmailHttpBody>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
@@ -2487,7 +2536,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/mail/ai/assist (smart reply suggestions, thread summary, draft rewrite)
       if (method === 'POST' && pathname === '/v1/mail/ai/assist') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<AiAssistHttpBody>(rawBuf);
+        const body = parseOwnedBody<AiAssistHttpBody>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'system';
 
         let subject = body.subject ?? '';
@@ -2591,7 +2640,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/suppressions
       if (method === 'POST' && pathname === '/v1/suppressions') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ ownerId?: string; email?: string; reason?: string }>(rawBuf);
+        const body = parseOwnedBody<{ ownerId?: string; email?: string; reason?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
         if (!body.email?.trim()) {
           throw new QuantMailServerError('INVALID_EMAIL', 'Field "email" is required', 400);
@@ -2614,7 +2663,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/domains/dns-check (Domain DNS evaluation)
       if (method === 'POST' && pathname === '/v1/domains/dns-check') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<DnsCheckBody>(rawBuf);
+        const body = parseOwnedBody<DnsCheckBody>(rawBuf);
         if (!body.domain?.trim()) {
           throw new QuantMailServerError('INVALID_DOMAIN', 'Field "domain" is required', 400);
         }
@@ -2630,7 +2679,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/emails (Send Transactional Email)
       if (method === 'POST' && pathname === '/v1/emails') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<ResendEmailInput & { ownerId?: string }>(rawBuf);
+        const body = parseOwnedBody<ResendEmailInput & { ownerId?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
 
         const result = await developerApi.sendTransactionalEmail(body, moxClient, {
@@ -2645,7 +2694,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/emails/batch (Send Batch Emails)
       if (method === 'POST' && pathname === '/v1/emails/batch') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<ResendEmailInput[] | { emails: ResendEmailInput[]; ownerId?: string }>(rawBuf);
+        const body = parseOwnedBody<ResendEmailInput[] | { emails: ResendEmailInput[]; ownerId?: string }>(rawBuf);
         const emailList = Array.isArray(body) ? body : body.emails;
         const ownerId = (!Array.isArray(body) ? body.ownerId?.trim() : undefined) || authenticatedOwnerId || 'developer';
 
@@ -2665,7 +2714,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/domains (Add Custom Domain)
       if (method === 'POST' && pathname === '/v1/domains') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ name?: string; domain?: string; ownerId?: string }>(rawBuf);
+        const body = parseOwnedBody<{ name?: string; domain?: string; ownerId?: string }>(rawBuf);
         const domainName = (body.name ?? body.domain ?? '').trim();
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
 
@@ -2735,7 +2784,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/api-keys (Create API Key)
       if (method === 'POST' && pathname === '/v1/api-keys') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{
+        const body = parseOwnedBody<{
           name?: string;
           permission?: 'full_access' | 'sending_access';
           domain_id?: string;
@@ -2780,7 +2829,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/webhooks (Create Webhook)
       if (method === 'POST' && pathname === '/v1/webhooks') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ url?: string; events?: string[]; secret?: string; ownerId?: string }>(rawBuf);
+        const body = parseOwnedBody<{ url?: string; events?: string[]; secret?: string; ownerId?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
         if (!body.url?.trim()) {
           throw new DeveloperApiError('INVALID_WEBHOOK_URL', 'URL is required', 400);
@@ -2827,7 +2876,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/templates (Create Template)
       if (method === 'POST' && pathname === '/v1/templates') {
         const rawBuf = await readRawBody(req);
-        const body = parseJsonBuffer<{ id?: string; name: string; subject?: string; html: string; text?: string }>(rawBuf);
+        const body = parseOwnedBody<{ id?: string; name: string; subject?: string; html: string; text?: string }>(rawBuf);
         const template = developerApi.getTemplateEngine().createTemplate(body);
         sendJson(res, 201, { template });
         return;

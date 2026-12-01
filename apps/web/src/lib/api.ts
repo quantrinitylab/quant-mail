@@ -486,6 +486,9 @@ export interface RequestOptions {
   ownerOverride?: string;
 }
 
+/** Window event fired when the server rejects the stored session token with 401. */
+export const UNAUTHORIZED_EVENT = 'quantmail:unauthorized';
+
 /**
  * Shared authenticated JSON request helper. Feature modules
  * (`lib/api-<area>.ts`) build on this instead of editing this file.
@@ -529,6 +532,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   if (!response.ok) {
     const envelope = parsed as { error?: { code?: string; message?: string } } | undefined;
+    // A stored token the server no longer accepts (expired, revoked, forged) must not
+    // leave the UI on a stale mailbox. Drop it and let the app reopen sign-in.
+    if (response.status === 401 && currentToken && typeof window !== 'undefined') {
+      clearSession();
+      window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+    }
     throw new ApiError(
       envelope?.error?.message ?? `Request failed with status ${response.status}`,
       response.status,
@@ -793,45 +802,19 @@ export async function getAnalytics(): Promise<EmailAnalytics> {
 
 export async function startSignup(email: string): Promise<SignupStartResult> {
   const cleanEmail = email.trim().toLowerCase();
-  try {
-    return await request<SignupStartResult>('/v1/auth/signup/start', {
-      method: 'POST',
-      body: { email: cleanEmail },
-    });
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.status !== 404 && cause.status !== 0) {
-      throw cause;
-    }
-    return {
-      success: true,
-      message: 'Verification code sent',
-      email: cleanEmail,
-    };
-  }
+  return request<SignupStartResult>('/v1/auth/signup/start', {
+    method: 'POST',
+    body: { email: cleanEmail },
+  });
 }
 
 export async function verifySignup(email: string, code: string): Promise<SignupVerifyResult> {
   const cleanEmail = email.trim().toLowerCase();
   const cleanCode = code.trim();
-  try {
-    return await request<SignupVerifyResult>('/v1/auth/signup/verify', {
-      method: 'POST',
-      body: { email: cleanEmail, code: cleanCode },
-    });
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.status !== 404 && cause.status !== 0) {
-      throw cause;
-    }
-    if (!/^\d{6}$/.test(cleanCode)) {
-      throw new ApiError('Please enter a valid 6-digit code', 400, 'INVALID_CODE');
-    }
-    const verificationToken = `vt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    return {
-      success: true,
-      verificationToken,
-      email: cleanEmail,
-    };
-  }
+  return request<SignupVerifyResult>('/v1/auth/signup/verify', {
+    method: 'POST',
+    body: { email: cleanEmail, code: cleanCode },
+  });
 }
 
 export async function checkHandle(handle: string): Promise<HandleCheckResult> {
@@ -839,148 +822,52 @@ export async function checkHandle(handle: string): Promise<HandleCheckResult> {
   if (!cleanHandle) {
     return { handle: '', available: false };
   }
-  try {
-    return await request<HandleCheckResult>(
-      `/v1/auth/check-handle?handle=${encodeURIComponent(cleanHandle)}`,
-    );
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.status !== 404 && cause.status !== 0) {
-      throw cause;
-    }
-    const reserved = ['admin', 'root', 'quantmail', 'support', 'help', 'security', 'billing', 'api', 'dev', 'system', 'postmaster'];
-    const isValidFormat = /^[a-z0-9][a-z0-9._-]{1,28}[a-z0-9]$/.test(cleanHandle) && cleanHandle.length >= 3;
-    if (!isValidFormat || reserved.includes(cleanHandle)) {
-      return {
-        handle: cleanHandle,
-        available: false,
-        suggestion: cleanHandle.length < 3 ? `${cleanHandle}sovereign` : `${cleanHandle}99`,
-      };
-    }
-    return {
-      handle: cleanHandle,
-      available: true,
-    };
+  return request<HandleCheckResult>(
+    `/v1/auth/check-handle?handle=${encodeURIComponent(cleanHandle)}`,
+  );
+}
+
+function storeSession(session: AuthSession): AuthSession {
+  if (session.token) {
+    setSessionToken(session.token);
   }
+  if (session.user) {
+    setStoredUser(session.user);
+    setOwnerId(session.user.id || session.user.handle);
+  }
+  if (session.account) {
+    setActiveAccountId(session.account.accountId);
+  }
+  return session;
 }
 
 export async function completeSignup(payload: SignupCompletePayload): Promise<AuthSession> {
   const cleanHandle = payload.handle.trim().toLowerCase().replace(/^@+/, '');
-  try {
-    const session = await request<AuthSession>('/v1/auth/signup/complete', {
-      method: 'POST',
-      body: { ...payload, handle: cleanHandle },
-    });
-    if (session.token) {
-      setSessionToken(session.token);
-    }
-    if (session.user) {
-      setStoredUser(session.user);
-      setOwnerId(session.user.id || cleanHandle);
-    }
-    if (session.account) {
-      setActiveAccountId(session.account.accountId);
-    }
-    return session;
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.status !== 404 && cause.status !== 0) {
-      throw cause;
-    }
-    const generatedToken = `qm_sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    const user: AuthUser = {
-      id: cleanHandle,
-      email: `${cleanHandle}@quantmail.in`,
-      handle: cleanHandle,
-      name: payload.name.trim() || cleanHandle,
-      createdAt: new Date().toISOString(),
-    };
-    const defaultAccount: MailAccount = {
-      accountId: `acc_${cleanHandle}`,
-      ownerId: cleanHandle,
-      provider: 'QUANT_MOX',
-      providerName: 'Quant Sovereign Mailbox',
-      badgeColor: '#1D9BF0',
-      email: `${cleanHandle}@quantmail.in`,
-      displayName: payload.name.trim() || cleanHandle,
-      status: 'CONNECTED',
-      hasCredentials: true,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    setSessionToken(generatedToken);
-    setStoredUser(user);
-    setOwnerId(cleanHandle);
-    setActiveAccountId(defaultAccount.accountId);
-    return {
-      token: generatedToken,
-      user,
-      account: defaultAccount,
-    };
-  }
+  const session = await request<AuthSession>('/v1/auth/signup/complete', {
+    method: 'POST',
+    body: { ...payload, handle: cleanHandle },
+  });
+  return storeSession(session);
 }
 
 export async function login(identifier: string, password: string): Promise<AuthSession> {
   const cleanIdentifier = identifier.trim().toLowerCase();
-  try {
-    const session = await request<AuthSession>('/v1/auth/login', {
-      method: 'POST',
-      body: { identifier: cleanIdentifier, password },
-    });
-    if (session.token) {
-      setSessionToken(session.token);
-    }
-    if (session.user) {
-      setStoredUser(session.user);
-      setOwnerId(session.user.id || session.user.handle);
-    }
-    if (session.account) {
-      setActiveAccountId(session.account.accountId);
-    }
-    return session;
-  } catch (cause) {
-    if (cause instanceof ApiError && cause.status !== 404 && cause.status !== 0) {
-      throw cause;
-    }
-    const cleanHandle = cleanIdentifier.includes('@')
-      ? cleanIdentifier.split('@')[0]
-      : cleanIdentifier;
-    const generatedToken = `qm_sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    const user: AuthUser = {
-      id: cleanHandle,
-      email: cleanIdentifier.includes('@') ? cleanIdentifier : `${cleanHandle}@quantmail.in`,
-      handle: cleanHandle,
-      name: cleanHandle.charAt(0).toUpperCase() + cleanHandle.slice(1),
-      createdAt: new Date().toISOString(),
-    };
-    const defaultAccount: MailAccount = {
-      accountId: `acc_${cleanHandle}`,
-      ownerId: cleanHandle,
-      provider: 'QUANT_MOX',
-      providerName: 'Quant Sovereign Mailbox',
-      badgeColor: '#1D9BF0',
-      email: `${cleanHandle}@quantmail.in`,
-      displayName: user.name,
-      status: 'CONNECTED',
-      hasCredentials: true,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    setSessionToken(generatedToken);
-    setStoredUser(user);
-    setOwnerId(cleanHandle);
-    setActiveAccountId(defaultAccount.accountId);
-    return {
-      token: generatedToken,
-      user,
-      account: defaultAccount,
-    };
-  }
+  const session = await request<AuthSession>('/v1/auth/login', {
+    method: 'POST',
+    body: { identifier: cleanIdentifier, password },
+  });
+  return storeSession(session);
 }
 
+/**
+ * Resolves the signed-in user from the server. A 401 means the stored token is
+ * missing, expired or revoked: the local session is cleared and `user` is null.
+ * Other failures (network, 5xx) are rethrown so callers can show an inline error.
+ */
 export async function getMe(): Promise<{ user: AuthUser | null; token?: string }> {
   const token = getSessionToken();
   if (!token) {
-    const storedUser = getStoredUser();
-    return { user: storedUser };
+    return { user: null };
   }
   try {
     const res = await request<{ user: AuthUser }>('/v1/auth/me');
@@ -988,8 +875,11 @@ export async function getMe(): Promise<{ user: AuthUser | null; token?: string }
       setStoredUser(res.user);
     }
     return { user: res.user, token };
-  } catch {
-    const storedUser = getStoredUser();
-    return { user: storedUser, token };
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 401) {
+      clearSession();
+      return { user: null };
+    }
+    throw cause;
   }
 }

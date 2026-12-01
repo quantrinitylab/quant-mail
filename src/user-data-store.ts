@@ -69,11 +69,24 @@ export interface UserPrefs {
   language: string;
   hideSignatures: boolean;
   sidebarHidden: boolean;
-  hoverActions: boolean;
-  swipeActions: { left: string; right: string };
+  /** `true`/`false` toggles the default set; a list picks specific actions. */
+  hoverActions: boolean | string[];
+  /** Each side is one action, or an ordered list of up to 2 (mobile full/partial swipe). */
+  swipeActions: { left: string | string[]; right: string | string[] };
   undoSendSeconds: number;
   notifications: Record<string, unknown>;
-  shortcuts: boolean;
+  /** `true`/`false` toggles keyboard shortcuts; an object maps action -> key binding. */
+  shortcuts: boolean | Record<string, string>;
+}
+
+const ACTION_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,49}$/;
+
+function isActionList(v: unknown, max: number): v is string[] {
+  return Array.isArray(v) && v.length <= max && v.every((a) => typeof a === 'string' && ACTION_NAME.test(a));
+}
+
+function isSwipeSide(v: unknown): boolean {
+  return (typeof v === 'string' && v.length <= 50) || isActionList(v, 2);
 }
 
 export const DEFAULT_PREFS: Readonly<UserPrefs> = Object.freeze({
@@ -303,17 +316,19 @@ const PREF_VALIDATORS: Record<keyof UserPrefs, (value: unknown) => boolean> = {
   language: (v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 35,
   hideSignatures: (v) => typeof v === 'boolean',
   sidebarHidden: (v) => typeof v === 'boolean',
-  hoverActions: (v) => typeof v === 'boolean',
+  hoverActions: (v) => typeof v === 'boolean' || isActionList(v, 8),
   swipeActions: (v) =>
     isPlainObject(v) &&
     Object.keys(v).every((k) => k === 'left' || k === 'right') &&
-    typeof v.left === 'string' &&
-    typeof v.right === 'string' &&
-    v.left.length <= 50 &&
-    v.right.length <= 50,
+    isSwipeSide(v.left) &&
+    isSwipeSide(v.right),
   undoSendSeconds: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 30,
   notifications: (v) => isPlainObject(v),
-  shortcuts: (v) => typeof v === 'boolean',
+  shortcuts: (v) =>
+    typeof v === 'boolean' ||
+    (isPlainObject(v) &&
+      Object.keys(v).length <= 100 &&
+      Object.entries(v).every(([k, b]) => k.length <= 50 && typeof b === 'string' && b.length <= 30)),
 };
 
 function cloneDefaults(): UserPrefs {

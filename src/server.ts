@@ -1943,6 +1943,55 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // POST /v1/accounts/test  (probe credentials before connecting; nothing is saved)
+      if (method === 'POST' && pathname === '/v1/accounts/test') {
+        if (!authenticatedOwnerId) {
+          throw new QuantMailServerError('UNAUTHORIZED', 'Authentication required', 401);
+        }
+        const body = parseJsonBuffer<{ credentials?: unknown; provider?: string; timeoutMs?: number }>(await readRawBody(req));
+        const result = await accountSync.testAccountConnection({
+          credentials: body.credentials as Parameters<MultiAccountSyncEngine['testAccountConnection']>[0]['credentials'],
+          provider: body.provider as Parameters<MultiAccountSyncEngine['testAccountConnection']>[0]['provider'],
+          timeoutMs: body.timeoutMs,
+        });
+        sendJson(res, 200, { ok: result.imap.ok && result.smtp.ok, ...result });
+        return;
+      }
+
+      // POST /v1/accounts/:id/test  (probe a connected account with its vaulted credentials)
+      const accountTestMatch = /^\/v1\/accounts\/([^/]+)\/test$/.exec(pathname);
+      if (method === 'POST' && accountTestMatch) {
+        const accountId = decodeURIComponent(accountTestMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const result = await accountSync.testStoredAccount(ownerId.trim(), accountId);
+        sendJson(res, 200, { ok: result.imap.ok && result.smtp.ok, ...result });
+        return;
+      }
+
+      // POST /v1/accounts/:id/resume  (clear SYNC_ERROR/DISCONNECTED and run one sync pass)
+      const accountResumeMatch = /^\/v1\/accounts\/([^/]+)\/resume$/.exec(pathname);
+      if (method === 'POST' && accountResumeMatch) {
+        const accountId = decodeURIComponent(accountResumeMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const resumed = await accountSync.resumeAccount(ownerId.trim(), accountId);
+        for (const msg of resumed.sync?.messages ?? []) {
+          inbox.ingestEmail({ ownerId: ownerId.trim(), accountId, rawEmail: msg.raw, date: msg.parsed.date });
+        }
+        sendJson(res, 200, {
+          ok: resumed.syncError === undefined,
+          account: resumed.account,
+          ingested: resumed.sync?.messages.length ?? 0,
+          ...(resumed.syncError === undefined ? {} : { syncError: resumed.syncError }),
+        });
+        return;
+      }
+
       // DELETE /v1/accounts/:id
       const singleAccountMatch = /^\/v1\/accounts\/([^/]+)$/.exec(pathname);
       if (method === 'DELETE' && singleAccountMatch) {

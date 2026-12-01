@@ -2261,6 +2261,16 @@ export class MultiAccountSyncEngine {
   }
 
   /**
+   * Probes an already-connected account using its vaulted credentials. Same result shape and
+   * error-code guarantees as `testAccountConnection`; nothing is persisted or returned in clear.
+   */
+  async testStoredAccount(ownerId: string, accountId: string, timeoutMs?: number): Promise<TestAccountConnectionResult> {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    const credentials = this.vault.decrypt(record.encryptedCredentials, accountId, ownerId);
+    return this.testAccountConnection({ credentials, provider: record.provider, timeoutMs });
+  }
+
+  /**
    * Resolves a SmartInboxEngine-compatible sender (`MoxClientPort`) that delivers through the
    * account's own transport (SMTP / Gmail REST / Graph sendMail) via `sendAccountMail`.
    * Returns null for unknown accounts, owner mismatches, and QUANT_MOX accounts (those use

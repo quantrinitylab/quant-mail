@@ -28,6 +28,11 @@ import {
 import { hostname as osHostname } from 'node:os';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 
+import {
+  assertAttachmentsWithinLimit,
+  normalizeBase64,
+  type OutgoingAttachment,
+} from './attachment-limits.js';
 import { buildMimeMessage } from './multi-account-sync.js';
 import {
   MoxAdapterError,
@@ -87,6 +92,92 @@ function dropHeaders(raw: string, namesToDrop: string[]): string {
   const { headers, body } = splitMessage(raw);
   const kept = headers.filter((h) => !drop.has(h.name.toLowerCase())).map((h) => h.raw);
   return `${kept.join('\r\n')}\r\n\r\n${body}`;
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing attachments (multipart/mixed wrapping)
+// ---------------------------------------------------------------------------
+
+/** Send input accepted by the sovereign engine: the mox request plus base64 attachments. */
+export interface SovereignSendRequest extends MoxSendRequest {
+  attachments?: OutgoingAttachment[];
+}
+
+function wrapBase64Lines(value: string): string {
+  return (value.match(/.{1,76}/g) ?? []).join('\r\n');
+}
+
+function isAscii(value: string): boolean {
+  return /^[\x20-\x7e]*$/.test(value);
+}
+
+/** RFC 2231 ext-value: percent-encode everything outside attr-char. */
+function rfc2231Encode(value: string): string {
+  return encodeURIComponent(value).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function quoteParam(value: string): string {
+  return `"${value.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
+}
+
+/** `filename=` parameter; RFC 2231-encoded (`filename*=UTF-8''...`) for non-ASCII names. */
+export function encodeFilenameParam(name: string, param = 'filename'): string {
+  const clean = stripCrLf(name);
+  return isAscii(clean) ? `${param}=${quoteParam(clean)}` : `${param}*=UTF-8''${rfc2231Encode(clean)}`;
+}
+
+function contentTypeName(name: string): string {
+  const clean = stripCrLf(name);
+  return isAscii(clean)
+    ? `name=${quoteParam(clean)}`
+    : `name="=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?="`;
+}
+
+function safeContentType(value: string | undefined): string {
+  const clean = stripCrLf(value ?? '').toLowerCase();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(clean) ? clean : 'application/octet-stream';
+}
+
+/**
+ * Wraps a single-part or multipart/alternative RFC 5322 message into
+ * multipart/mixed with one base64 part per attachment. Returns `raw`
+ * unchanged when there are no attachments.
+ */
+export function applyOutgoingAttachments(raw: string, attachments: OutgoingAttachment[] | undefined): string {
+  if (!attachments || attachments.length === 0) return raw;
+
+  const separator = raw.indexOf('\r\n\r\n');
+  const headerBlock = separator === -1 ? raw : raw.slice(0, separator);
+  const body = separator === -1 ? '' : raw.slice(separator + 4);
+
+  const outer: string[] = [];
+  const inner: string[] = [];
+  let target = outer;
+  for (const line of headerBlock.split('\r\n')) {
+    if (!/^[ \t]/.test(line)) target = /^content-(type|transfer-encoding):/i.test(line) ? inner : outer;
+    target.push(line);
+  }
+  if (inner.length === 0) inner.push('Content-Type: text/plain; charset="utf-8"');
+
+  const boundary = `quant-mixed-${randomUUID()}`;
+  const parts: string[] = [`--${boundary}`, ...inner, '', body];
+
+  for (const att of attachments) {
+    const filename = att.filename;
+    const disposition = att.inline ? 'inline' : 'attachment';
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${safeContentType(att.contentType)}; ${contentTypeName(filename)}`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: ${disposition}; ${encodeFilenameParam(filename)}`,
+    );
+    const cid = att.contentId ? stripCrLf(att.contentId).replace(/^<|>$/g, '') : '';
+    if (att.inline && cid) parts.push(`Content-ID: <${cid}>`);
+    parts.push('', wrapBase64Lines(normalizeBase64(att.content)));
+  }
+  parts.push(`--${boundary}--`, '');
+
+  return [...outer, `Content-Type: multipart/mixed; boundary="${boundary}"`, '', ...parts].join('\r\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -711,7 +802,8 @@ export class SovereignMailEngine implements MoxClientPort {
     return this.pending.size;
   }
 
-  async sendMessage(request: MoxSendRequest): Promise<MoxSendResult> {
+  async sendMessage(request: SovereignSendRequest): Promise<MoxSendResult> {
+    assertAttachmentsWithinLimit(request.attachments);
     const messageId = request.messageId ?? `<${randomUUID()}@${domainOf(request.from) || 'quantmail.in'}>`;
     const submitId = `sub_${randomUUID()}`;
 
@@ -786,7 +878,7 @@ export class SovereignMailEngine implements MoxClientPort {
 
   // -- internals ----------------------------------------------------------
 
-  private buildRawMessage(request: MoxSendRequest, messageId: string): string {
+  private buildRawMessage(request: SovereignSendRequest, messageId: string): string {
     const attachments = (request.attachedFiles ?? request.AttachedFiles ?? []).map((file) => ({
       filename: file.Name ?? 'attachment.bin',
       contentType: file.ContentType,
@@ -810,6 +902,9 @@ export class SovereignMailEngine implements MoxClientPort {
 
     // Bcc must never be transmitted as a header.
     raw = dropHeaders(raw, ['bcc']);
+
+    // Wrap into multipart/mixed before DKIM so the signature covers the final body.
+    raw = applyOutgoingAttachments(raw, request.attachments);
 
     const fromDomain = domainOf(request.from);
     const key = fromDomain ? this.dkimLookup?.(fromDomain) : undefined;

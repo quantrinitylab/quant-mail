@@ -1015,6 +1015,20 @@ export interface SmartInboxEngineOptions {
   ingestPolicy?: IngestPolicy | null;
   /** Optional per-account sender resolver used by immediate and scheduled sends */
   accountSenderResolver?: AccountSenderResolver | null;
+  /**
+   * Write-through hook fired after any thread mutation (ingest, state, snooze, category, labels,
+   * report). `messages` carries the messages whose stored fields changed; omitted when only
+   * thread-level fields changed. Receives deep copies. Errors are logged, never rethrown.
+   */
+  onThreadChanged?: (thread: MailThreadSummary, messages?: StoredMailMessage[]) => void;
+  /** Write-through hook fired after a thread is permanently deleted. Errors are logged, never rethrown. */
+  onThreadDeleted?: (threadId: string, ownerId: string) => void;
+  /** Write-through hook fired after a draft is created or updated. Errors are logged, never rethrown. */
+  onDraftChanged?: (draft: MailDraft) => void;
+  /** Write-through hook fired after a draft is deleted (explicitly or consumed by a send). */
+  onDraftDeleted?: (draftId: string, ownerId: string) => void;
+  /** Write-through hook fired after a scheduled-send job is created or changes status. */
+  onScheduledSendChanged?: (job: ScheduledSendJob) => void;
 }
 
 /**
@@ -1035,9 +1049,19 @@ export class SmartInboxEngine {
   private readonly threadReports: ThreadReport[] = [];
   private ingestPolicy: IngestPolicy | null = null;
   private accountSenderResolver: AccountSenderResolver | null = null;
+  private onThreadChanged?: (thread: MailThreadSummary, messages?: StoredMailMessage[]) => void;
+  private onThreadDeleted?: (threadId: string, ownerId: string) => void;
+  private onDraftChanged?: (draft: MailDraft) => void;
+  private onDraftDeleted?: (draftId: string, ownerId: string) => void;
+  private onScheduledSendChanged?: (job: ScheduledSendJob) => void;
 
   constructor(options: SmartInboxEngineOptions = {}) {
     this.onOverridesChanged = options.onOverridesChanged;
+    this.onThreadChanged = options.onThreadChanged;
+    this.onThreadDeleted = options.onThreadDeleted;
+    this.onDraftChanged = options.onDraftChanged;
+    this.onDraftDeleted = options.onDraftDeleted;
+    this.onScheduledSendChanged = options.onScheduledSendChanged;
     this.now = options.now ?? (() => new Date());
     this.ingestPolicy = options.ingestPolicy ?? null;
     this.accountSenderResolver = options.accountSenderResolver ?? null;
@@ -1482,6 +1506,7 @@ export class SmartInboxEngine {
     }
 
     const thread = this.threads.get(threadId)!;
+    this.emitThreadChanged(thread, [storedMessage]);
     return {
       message: { ...storedMessage },
       thread: this.cloneThread(thread),
@@ -1614,6 +1639,7 @@ export class SmartInboxEngine {
       );
     }
 
+    this.emitThreadChanged(thread, thread.messages);
     return {
       thread: this.cloneThread(thread),
       learnedOverride,
@@ -1641,6 +1667,7 @@ export class SmartInboxEngine {
     thread.folder = 'SNOOZED';
     thread.snoozedUntil = new Date(targetMs).toISOString();
     thread.unread = false;
+    this.emitThreadChanged(thread);
     return this.cloneThread(thread);
   }
 
@@ -1686,6 +1713,8 @@ export class SmartInboxEngine {
       thread.flagged = patch.flagged;
     }
 
+    const messagesChanged = patch.folder !== undefined || typeof patch.unread === 'boolean';
+    this.emitThreadChanged(thread, messagesChanged ? thread.messages : undefined);
     return this.cloneThread(thread);
   }
 
@@ -1703,6 +1732,7 @@ export class SmartInboxEngine {
         thread.snoozedUntil = null;
         thread.unread = true;
         thread.lastMessageAt = now.toISOString();
+        this.emitThreadChanged(thread);
         awakened.push(this.cloneThread(thread));
       }
     }
@@ -1744,6 +1774,7 @@ export class SmartInboxEngine {
     };
 
     this.drafts.set(draft.draftId, draft);
+    this.emitDraftChanged(draft);
     return this.cloneDraft(draft);
   }
 
@@ -1770,7 +1801,7 @@ export class SmartInboxEngine {
     if (draft.ownerId !== ownerId) {
       throw new SmartInboxError('OWNER_MISMATCH', `Draft '${draftId}' does not belong to owner '${ownerId}'`, 403);
     }
-    return this.drafts.delete(draftId);
+    return this.removeDraft(draftId);
   }
 
   /**
@@ -1809,6 +1840,7 @@ export class SmartInboxEngine {
     if (patch.threadId !== undefined) draft.threadId = patch.threadId;
 
     draft.updatedAt = this.now().toISOString();
+    this.emitDraftChanged(draft);
     return this.cloneDraft(draft);
   }
 
@@ -1864,8 +1896,9 @@ export class SmartInboxEngine {
           createdAt: nowDate.toISOString(),
         };
         this.scheduledSends.set(job.jobId, job);
+        this.emitScheduledSendChanged(job);
         if (input.draftId) {
-          this.drafts.delete(input.draftId);
+          this.removeDraft(input.draftId);
         }
         return {
           status: 'SCHEDULED',
@@ -1889,6 +1922,7 @@ export class SmartInboxEngine {
       throw new SmartInboxError('INVALID_JOB_STATE', `Scheduled send '${jobId}' is already '${job.status}'`, 409);
     }
     job.status = 'CANCELLED';
+    this.emitScheduledSendChanged(job);
     return { ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] };
   }
 
@@ -1941,6 +1975,7 @@ export class SmartInboxEngine {
         job.executedAt = now.toISOString();
         job.error = err instanceof Error ? err.message : String(err);
       }
+      this.emitScheduledSendChanged(job);
       processed.push({ ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] });
     }
 
@@ -1976,6 +2011,7 @@ export class SmartInboxEngine {
     const kept = (thread.labels ?? []).filter((l) => !removeKeys.has(l.toLowerCase()));
     const added = normalizeThreadLabels(change.add ?? []).filter((l) => !removeKeys.has(l.toLowerCase()));
     thread.labels = normalizeThreadLabels([...kept, ...added]);
+    this.emitThreadChanged(thread);
     return this.cloneThread(thread);
   }
 
@@ -2027,6 +2063,7 @@ export class SmartInboxEngine {
       createdAt: this.now().toISOString(),
     };
     this.threadReports.push(report);
+    this.emitThreadChanged(thread, thread.messages);
     return { ok: true, threadId, folder: thread.folder, reportId: report.reportId, thread: this.cloneThread(thread) };
   }
 
@@ -2148,6 +2185,7 @@ export class SmartInboxEngine {
     const job = this.scheduledSends.get(jobId);
     if (!job || job.ownerId !== ownerId || job.status !== 'SCHEDULED') return false;
     job.status = 'CANCELLED';
+    this.emitScheduledSendChanged(job);
     return true;
   }
 
@@ -2228,7 +2266,7 @@ export class SmartInboxEngine {
     }
 
     if (input.draftId) {
-      this.drafts.delete(input.draftId);
+      this.removeDraft(input.draftId);
     }
 
     const ingested = this.ingestEmail({
@@ -2321,6 +2359,185 @@ export class SmartInboxEngine {
     }
 
     return resolvedThreadId;
+  }
+
+  /**
+   * Re-installs a persisted thread after a restart without re-ingesting it: thread id, folder,
+   * unread/flagged, snooze, category, and labels are kept exactly as stored, and the RFC 5322
+   * Message-ID index is rebuilt so later replies thread correctly. Does not fire write-through
+   * hooks. Replaces any in-memory copy with the same id.
+   */
+  restoreThread(thread: MailThreadSummary, messages: StoredMailMessage[] = thread.messages ?? []): MailThreadSummary {
+    const ownerId = thread.ownerId?.trim();
+    if (!ownerId || !thread.threadId?.trim()) {
+      throw new SmartInboxError('INVALID_THREAD', 'restoreThread requires threadId and ownerId', 400);
+    }
+    const sorted = messages
+      .filter((m) => m && m.ownerId === ownerId)
+      .map((m) => ({ ...m, threadId: thread.threadId }))
+      .sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+
+    const restored: MailThreadSummary = {
+      ...thread,
+      ownerId,
+      accountIds: [...(thread.accountIds ?? [])],
+      participants: [...(thread.participants ?? [])],
+      labels: normalizeThreadLabels(thread.labels ?? []),
+      snoozedUntil: thread.snoozedUntil ?? null,
+      messageCount: sorted.length > 0 ? sorted.length : thread.messageCount,
+      messages: sorted,
+    };
+    this.threads.set(restored.threadId, restored);
+
+    let ownerIndex = this.ownerMessageIdToThreadId.get(ownerId);
+    if (!ownerIndex) {
+      ownerIndex = new Map<string, string>();
+      this.ownerMessageIdToThreadId.set(ownerId, ownerIndex);
+    }
+    for (const msg of sorted) {
+      if (msg.messageId) ownerIndex.set(msg.messageId, restored.threadId);
+      if (msg.inReplyTo) ownerIndex.set(msg.inReplyTo, restored.threadId);
+      for (const ref of msg.references ?? []) {
+        if (ref) ownerIndex.set(ref, restored.threadId);
+      }
+    }
+    return this.cloneThread(restored);
+  }
+
+  /** Re-installs a persisted draft after a restart. Does not fire write-through hooks. */
+  restoreDraft(draft: MailDraft): MailDraft {
+    if (!draft.draftId?.trim() || !draft.ownerId?.trim()) {
+      throw new SmartInboxError('INVALID_DRAFT', 'restoreDraft requires draftId and ownerId', 400);
+    }
+    const restored: MailDraft = {
+      ...draft,
+      to: [...(draft.to ?? [])],
+      cc: [...(draft.cc ?? [])],
+      bcc: [...(draft.bcc ?? [])],
+      references: draft.references ? [...draft.references] : undefined,
+      attachments: cloneAttachments(draft.attachments),
+    };
+    this.drafts.set(restored.draftId, restored);
+    return this.cloneDraft(restored);
+  }
+
+  /** Re-installs a persisted scheduled-send job after a restart. Does not fire write-through hooks. */
+  restoreScheduledSend(job: ScheduledSendJob): ScheduledSendJob {
+    if (!job.jobId?.trim() || !job.ownerId?.trim()) {
+      throw new SmartInboxError('INVALID_JOB', 'restoreScheduledSend requires jobId and ownerId', 400);
+    }
+    const restored: ScheduledSendJob = {
+      ...job,
+      to: [...(job.to ?? [])],
+      cc: [...(job.cc ?? [])],
+      bcc: [...(job.bcc ?? [])],
+      references: job.references ? [...job.references] : undefined,
+    };
+    this.scheduledSends.set(restored.jobId, restored);
+    return { ...restored, to: [...restored.to], cc: [...restored.cc], bcc: [...restored.bcc] };
+  }
+
+  /** Installs or replaces the write-through persistence hooks after construction. */
+  setThreadPersistenceHooks(hooks: {
+    onThreadChanged?: (thread: MailThreadSummary, messages?: StoredMailMessage[]) => void;
+    onThreadDeleted?: (threadId: string, ownerId: string) => void;
+    onDraftChanged?: (draft: MailDraft) => void;
+    onDraftDeleted?: (draftId: string, ownerId: string) => void;
+    onScheduledSendChanged?: (job: ScheduledSendJob) => void;
+  }): void {
+    this.onThreadChanged = hooks.onThreadChanged;
+    this.onThreadDeleted = hooks.onThreadDeleted;
+    this.onDraftChanged = hooks.onDraftChanged;
+    this.onDraftDeleted = hooks.onDraftDeleted;
+    this.onScheduledSendChanged = hooks.onScheduledSendChanged;
+  }
+
+  /** Permanently removes an owned thread and its Message-ID index entries. */
+  deleteThread(ownerId: string, threadId: string): boolean {
+    const thread = this.requireOwnedThread(ownerId, threadId);
+    this.threads.delete(threadId);
+    const ownerIndex = this.ownerMessageIdToThreadId.get(thread.ownerId);
+    if (ownerIndex) {
+      for (const [mid, tid] of ownerIndex) {
+        if (tid === threadId) ownerIndex.delete(mid);
+      }
+    }
+    this.emitThreadDeleted(threadId, thread.ownerId);
+    return true;
+  }
+
+  private emitThreadChanged(thread: MailThreadSummary, messages?: StoredMailMessage[]): void {
+    if (!this.onThreadChanged) return;
+    try {
+      const snapshot = this.cloneThread(thread);
+      const changedIds = messages ? new Set(messages.map((m) => m.id)) : null;
+      const changed = changedIds ? snapshot.messages.filter((m) => changedIds.has(m.id)) : undefined;
+      this.onThreadChanged(snapshot, changed);
+    } catch (err) {
+      console.error('[smart-inbox] onThreadChanged hook failed', {
+        threadId: thread.threadId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private removeDraft(draftId: string): boolean {
+    const draft = this.drafts.get(draftId);
+    if (!draft) return false;
+    this.drafts.delete(draftId);
+    if (this.onDraftDeleted) {
+      try {
+        this.onDraftDeleted(draftId, draft.ownerId);
+      } catch (err) {
+        console.error('[smart-inbox] onDraftDeleted hook failed', {
+          draftId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return true;
+  }
+
+  private emitDraftChanged(draft: MailDraft): void {
+    if (!this.onDraftChanged) return;
+    try {
+      this.onDraftChanged(this.cloneDraft(draft));
+    } catch (err) {
+      console.error('[smart-inbox] onDraftChanged hook failed', {
+        draftId: draft.draftId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private emitScheduledSendChanged(job: ScheduledSendJob): void {
+    if (!this.onScheduledSendChanged) return;
+    try {
+      this.onScheduledSendChanged({
+        ...job,
+        to: [...job.to],
+        cc: [...job.cc],
+        bcc: [...job.bcc],
+        references: job.references ? [...job.references] : undefined,
+      });
+    } catch (err) {
+      console.error('[smart-inbox] onScheduledSendChanged hook failed', {
+        jobId: job.jobId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private emitThreadDeleted(threadId: string, ownerId: string): void {
+    if (!this.onThreadDeleted) return;
+    try {
+      this.onThreadDeleted(threadId, ownerId);
+    } catch (err) {
+      console.error('[smart-inbox] onThreadDeleted hook failed', {
+        threadId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private cloneDraft(draft: MailDraft): MailDraft {

@@ -138,8 +138,10 @@ export interface RedactedMailAccount {
   email: string;
   displayName: string;
   aliases: MailAlias[];
-  status: 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED';
+  status: AccountStatus;
   hasCredentials: boolean;
+  /** True when the account was restored without credentials and must be reconnected by the user. */
+  needsReauth?: boolean;
   credentialVault: {
     algorithm: 'aes-256-gcm';
     keyId: string;
@@ -199,9 +201,11 @@ interface StoredAccountRecord {
   email: string;
   displayName: string;
   aliases: MailAlias[];
-  status: 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED';
+  status: AccountStatus;
   encryptedCredentials: EncryptedCredentialEnvelope;
   credentialFingerprint: string;
+  /** False for accounts restored from persistence without usable credentials. */
+  hasCredentials: boolean;
   syncCursor: SyncCursor;
   createdAt: string;
   updatedAt: string;
@@ -371,7 +375,20 @@ function validateProviderCredentials(provider: MailProviderType, credentials: Ac
   }
 }
 
-export type AccountStatus = 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED';
+export type AccountStatus = 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED' | 'NEEDS_REAUTH';
+
+/** Persisted account metadata used to re-register an account after a process restart. */
+export interface RestoreAccountRequest {
+  accountId: string;
+  ownerId: string;
+  provider: MailProviderType;
+  email: string;
+  displayName?: string;
+  aliases?: MailAlias[];
+  status?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 // ---------------------------------------------------------------------------
 // Live transport: shared contracts
@@ -1610,6 +1627,7 @@ export class MultiAccountSyncEngine {
       status: 'CONNECTED',
       encryptedCredentials,
       credentialFingerprint,
+      hasCredentials: true,
       syncCursor: {
         historyId: request.initialCursor?.historyId,
         deltaToken: request.initialCursor?.deltaToken,
@@ -1623,6 +1641,72 @@ export class MultiAccountSyncEngine {
       },
       createdAt: now,
       updatedAt: now,
+    };
+
+    this.accounts.set(accountId, record);
+    return this.toRedactedAccount(record);
+  }
+
+  /**
+   * Re-registers a persisted account after a process restart, keeping its accountId.
+   *
+   * - `QUANT_MOX`: platform-managed mailbox; a fresh internal `moxApiKey` is vaulted so the
+   *   account is immediately usable. The user's password is never required.
+   * - External providers: their secrets are not recoverable from persistence, so the account
+   *   is restored with an empty vault entry and status `NEEDS_REAUTH`. Sync and send refuse
+   *   to run until credentials are rotated in.
+   *
+   * Idempotent: an already-registered accountId is returned unchanged.
+   */
+  restoreAccount(request: RestoreAccountRequest): RedactedMailAccount {
+    const existing = this.accounts.get(request.accountId);
+    if (existing) {
+      return this.toRedactedAccount(existing);
+    }
+    const ownerId = request.ownerId?.trim();
+    if (!ownerId) {
+      throw new MultiAccountSyncError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    }
+    if (!(request.provider in MAIL_PROVIDER_CATALOG)) {
+      throw new MultiAccountSyncError('UNSUPPORTED_PROVIDER', `Unsupported mail provider '${String(request.provider)}'`, 400);
+    }
+    const accountId = request.accountId.trim();
+    const email = normalizeEmail(request.email);
+    const isPlatformMailbox = request.provider === 'QUANT_MOX';
+    const credentials: AccountCredentials = isPlatformMailbox ? { moxApiKey: `qm_mox_${randomUUID()}` } : {};
+    const encryptedCredentials = this.vault.encrypt(credentials, accountId, ownerId);
+    const credentialFingerprint = createHash('sha256')
+      .update(`${encryptedCredentials.keyId}:${encryptedCredentials.ivHex}:${encryptedCredentials.authTagHex}`)
+      .digest('hex')
+      .slice(0, 16);
+
+    const persistedStatus = request.status;
+    const status: AccountStatus = !isPlatformMailbox
+      ? 'NEEDS_REAUTH'
+      : persistedStatus === 'DISCONNECTED' || persistedStatus === 'SYNC_ERROR'
+        ? persistedStatus
+        : 'CONNECTED';
+
+    const now = new Date().toISOString();
+    const record: StoredAccountRecord = {
+      accountId,
+      ownerId,
+      provider: request.provider,
+      email,
+      displayName: request.displayName?.trim() || email.split('@')[0] || email,
+      aliases: Array.isArray(request.aliases) ? request.aliases.map((a) => ({ ...a })) : [],
+      status,
+      encryptedCredentials,
+      credentialFingerprint,
+      hasCredentials: isPlatformMailbox,
+      syncCursor: {
+        syncedMessageCount: 0,
+        requiresFullResync: !isPlatformMailbox,
+        syncState: 'IDLE',
+        lastError: isPlatformMailbox ? null : 'Credentials must be re-entered after restart',
+      },
+      createdAt: request.createdAt || now,
+      updatedAt: request.updatedAt || now,
     };
 
     this.accounts.set(accountId, record);
@@ -1681,6 +1765,12 @@ export class MultiAccountSyncEngine {
       .update(`${encryptedCredentials.keyId}:${encryptedCredentials.ivHex}:${encryptedCredentials.authTagHex}`)
       .digest('hex')
       .slice(0, 16);
+    record.hasCredentials = true;
+    if (record.status === 'NEEDS_REAUTH') {
+      record.status = 'CONNECTED';
+      record.syncCursor.syncState = 'IDLE';
+      record.syncCursor.lastError = null;
+    }
     record.updatedAt = new Date().toISOString();
 
     return this.toRedactedAccount(record);
@@ -1737,7 +1827,11 @@ export class MultiAccountSyncEngine {
     cursor.lastError = patch.lastError !== undefined ? patch.lastError : null;
     cursor.lastSyncedAt = patch.syncedAt ?? new Date().toISOString();
 
-    record.status = cursor.syncState === 'ERROR' ? 'SYNC_ERROR' : 'CONNECTED';
+    record.status = !record.hasCredentials
+      ? 'NEEDS_REAUTH'
+      : cursor.syncState === 'ERROR'
+        ? 'SYNC_ERROR'
+        : 'CONNECTED';
     record.updatedAt = new Date().toISOString();
 
     return this.toRedactedAccount(record);
@@ -1904,10 +1998,17 @@ export class MultiAccountSyncEngine {
     status: AccountStatus,
     lastError: string | null = null,
   ): RedactedMailAccount {
-    if (status !== 'CONNECTED' && status !== 'SYNC_ERROR' && status !== 'DISCONNECTED') {
+    if (status !== 'CONNECTED' && status !== 'SYNC_ERROR' && status !== 'DISCONNECTED' && status !== 'NEEDS_REAUTH') {
       throw new MultiAccountSyncError('INVALID_ACCOUNT_STATUS', `Invalid account status '${String(status)}'`, 400);
     }
     const record = this.requireOwnedRecord(accountId, ownerId);
+    if (!record.hasCredentials && (status === 'CONNECTED' || status === 'SYNC_ERROR')) {
+      throw new MultiAccountSyncError(
+        'ACCOUNT_NEEDS_REAUTH',
+        `Account '${accountId}' has no credentials; reconnect it before changing status to ${status}`,
+        409,
+      );
+    }
     record.status = status;
     record.syncCursor.syncState = status === 'SYNC_ERROR' ? 'ERROR' : 'IDLE';
     record.syncCursor.lastError = lastError;
@@ -1963,6 +2064,7 @@ export class MultiAccountSyncEngine {
     options: LiveSyncOptions = {},
   ): Promise<LiveSyncResult> {
     const record = this.requireOwnedRecord(accountId, ownerId);
+    this.assertHasCredentials(record);
     if (record.status === 'DISCONNECTED') {
       throw new MultiAccountSyncError(
         'ACCOUNT_DISCONNECTED',
@@ -2024,6 +2126,7 @@ export class MultiAccountSyncEngine {
     request: SendAccountMailRequest,
   ): Promise<SendAccountMailResult> {
     const record = this.requireOwnedRecord(accountId, ownerId);
+    this.assertHasCredentials(record);
     if (record.status === 'DISCONNECTED') {
       throw new MultiAccountSyncError('ACCOUNT_DISCONNECTED', `Account '${accountId}' is disconnected`, 409);
     }
@@ -2241,7 +2344,7 @@ export class MultiAccountSyncEngine {
     syncOptions: LiveSyncOptions = {},
   ): Promise<ResumeAccountResult> {
     const record = this.requireOwnedRecord(accountId, ownerId);
-    if (record.status === 'SYNC_ERROR' || record.status === 'DISCONNECTED') {
+    if (record.hasCredentials && (record.status === 'SYNC_ERROR' || record.status === 'DISCONNECTED')) {
       record.status = 'CONNECTED';
       record.syncCursor.syncState = 'IDLE';
       record.syncCursor.lastError = null;
@@ -2266,6 +2369,7 @@ export class MultiAccountSyncEngine {
    */
   async testStoredAccount(ownerId: string, accountId: string, timeoutMs?: number): Promise<TestAccountConnectionResult> {
     const record = this.requireOwnedRecord(accountId, ownerId);
+    this.assertHasCredentials(record);
     const credentials = this.vault.decrypt(record.encryptedCredentials, accountId, ownerId);
     return this.testAccountConnection({ credentials, provider: record.provider, timeoutMs });
   }
@@ -3057,6 +3161,16 @@ export class MultiAccountSyncEngine {
     return record;
   }
 
+  private assertHasCredentials(record: StoredAccountRecord): void {
+    if (!record.hasCredentials || record.status === 'NEEDS_REAUTH') {
+      throw new MultiAccountSyncError(
+        'ACCOUNT_NEEDS_REAUTH',
+        `Account '${record.accountId}' must be reconnected: credentials were not restored after restart`,
+        409,
+      );
+    }
+  }
+
   private toRedactedAccount(record: StoredAccountRecord): RedactedMailAccount {
     const meta = MAIL_PROVIDER_CATALOG[record.provider];
     return {
@@ -3069,7 +3183,8 @@ export class MultiAccountSyncEngine {
       displayName: record.displayName,
       aliases: record.aliases.map((a) => ({ ...a })),
       status: record.status,
-      hasCredentials: true,
+      hasCredentials: record.hasCredentials,
+      ...(record.status === 'NEEDS_REAUTH' ? { needsReauth: true } : {}),
       credentialVault: {
         algorithm: record.encryptedCredentials.algorithm,
         keyId: record.encryptedCredentials.keyId,

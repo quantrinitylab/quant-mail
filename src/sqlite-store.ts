@@ -180,6 +180,10 @@ export interface SqliteMessageRecord {
   htmlBody?: string | null;
   attachments: unknown;
   phishingSignals: unknown;
+  /** Full phishing scan report (JSON). When omitted on upsert, the stored value is kept. */
+  phishing?: unknown;
+  /** Classification result (JSON). When omitted on upsert, the stored value is kept. */
+  classification?: unknown;
   folder?: string;
   category?: string;
   focus?: string;
@@ -203,6 +207,8 @@ export interface SqliteDraftRecord {
   inReplyTo?: string | null;
   references: string[];
   threadId?: string | null;
+  /** Attachments (JSON). When omitted on upsert, the stored value is kept. */
+  attachments?: unknown;
   createdAt: string;
   updatedAt: string;
 }
@@ -224,6 +230,8 @@ export interface SqliteScheduledSendRecord {
   references: string[];
   draftId?: string | null;
   approvalGrantId?: string | null;
+  /** Attachments (JSON). When omitted on upsert, the stored value is kept. */
+  attachments?: unknown;
   scheduledAt: string;
   status: SqliteScheduledSendStatus;
   createdAt: string;
@@ -740,6 +748,12 @@ export class SqliteMailStore {
   /** Guarded additive migrations: only ADD COLUMN when PRAGMA table_info lacks it. */
   private applyColumnMigrations(): void {
     this.addColumnIfMissing('threads', 'labels_json', "TEXT NOT NULL DEFAULT '[]'");
+    // Full phishing scan report and classification, so restored messages keep their verdicts.
+    this.addColumnIfMissing('messages', 'phishing_json', 'TEXT');
+    this.addColumnIfMissing('messages', 'classification_json', 'TEXT');
+    // Attachment metadata/content for drafts and scheduled sends, so restored jobs send what the user composed.
+    this.addColumnIfMissing('drafts', 'attachments_json', 'TEXT');
+    this.addColumnIfMissing('scheduled_sends', 'attachments_json', 'TEXT');
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -840,6 +854,12 @@ export class SqliteMailStore {
     return rows.map(rowToAccount);
   }
 
+  /** Every persisted account across all owners (boot hydration; not capped). */
+  listAllAccounts(): SqliteAccountRecord[] {
+    const rows = this.db.prepare('SELECT * FROM accounts ORDER BY created_at ASC').all() as Row[];
+    return rows.map(rowToAccount);
+  }
+
   deleteAccount(accountId: string): boolean {
     const result = this.db.prepare('DELETE FROM accounts WHERE account_id = ?').run(accountId);
     return Number(result.changes) > 0;
@@ -917,6 +937,12 @@ export class SqliteMailStore {
     const offset = clamp(filters.offset, 0, 1_000_000, 0);
     const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_message_at DESC LIMIT ? OFFSET ?`;
     const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
+    return rows.map(rowToThread);
+  }
+
+  /** Every persisted thread across all owners (boot hydration; not capped). */
+  listAllThreads(): SqliteThreadRecord[] {
+    const rows = this.db.prepare('SELECT * FROM threads ORDER BY last_message_at ASC').all() as Row[];
     return rows.map(rowToThread);
   }
 
@@ -1092,9 +1118,11 @@ export class SqliteMailStore {
         `INSERT INTO messages (id, thread_id, owner_id, account_id, rfc_message_id, in_reply_to,
            references_json, from_address, from_name, to_addresses_json, cc_addresses_json, reply_to_json,
            subject, body_text, body_html, attachments_json, phishing_signals_json, folder, category, focus,
-           unread, sent_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           unread, sent_at, created_at, updated_at, phishing_json, classification_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
+           phishing_json = COALESCE(excluded.phishing_json, messages.phishing_json),
+           classification_json = COALESCE(excluded.classification_json, messages.classification_json),
            thread_id = excluded.thread_id,
            owner_id = excluded.owner_id,
            account_id = excluded.account_id,
@@ -1143,6 +1171,8 @@ export class SqliteMailStore {
         message.sentAt,
         createdAt,
         updatedAt,
+        message.phishing === undefined ? null : jsonText(message.phishing, 'null'),
+        message.classification === undefined ? null : jsonText(message.classification, 'null'),
       );
   }
 
@@ -1219,9 +1249,11 @@ export class SqliteMailStore {
     this.db
       .prepare(
         `INSERT INTO drafts (draft_id, owner_id, account_id, from_address, to_addresses_json, cc_addresses_json,
-           bcc_addresses_json, subject, body_text, body_html, in_reply_to, references_json, thread_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           bcc_addresses_json, subject, body_text, body_html, in_reply_to, references_json, thread_id, created_at, updated_at,
+           attachments_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(draft_id) DO UPDATE SET
+           attachments_json = COALESCE(excluded.attachments_json, drafts.attachments_json),
            owner_id = excluded.owner_id,
            account_id = excluded.account_id,
            from_address = excluded.from_address,
@@ -1252,6 +1284,7 @@ export class SqliteMailStore {
         draft.threadId ?? null,
         createdAt,
         updatedAt,
+        draft.attachments === undefined ? null : jsonText(draft.attachments, '[]'),
       );
   }
 
@@ -1264,6 +1297,12 @@ export class SqliteMailStore {
     const rows = this.db
       .prepare('SELECT * FROM drafts WHERE owner_id = ? ORDER BY updated_at DESC')
       .all(ownerId) as Row[];
+    return rows.map(rowToDraft);
+  }
+
+  /** Every persisted draft across all owners (boot hydration; not capped). */
+  listAllDrafts(): SqliteDraftRecord[] {
+    const rows = this.db.prepare('SELECT * FROM drafts ORDER BY updated_at ASC').all() as Row[];
     return rows.map(rowToDraft);
   }
 
@@ -1282,9 +1321,10 @@ export class SqliteMailStore {
       .prepare(
         `INSERT INTO scheduled_sends (job_id, owner_id, account_id, from_address, to_addresses_json, cc_addresses_json,
            bcc_addresses_json, subject, body_text, body_html, in_reply_to, references_json, draft_id,
-           approval_grant_id, scheduled_at, status, created_at, executed_at, message_id, error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           approval_grant_id, scheduled_at, status, created_at, executed_at, message_id, error, attachments_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(job_id) DO UPDATE SET
+           attachments_json = COALESCE(excluded.attachments_json, scheduled_sends.attachments_json),
            owner_id = excluded.owner_id,
            account_id = excluded.account_id,
            from_address = excluded.from_address,
@@ -1325,7 +1365,14 @@ export class SqliteMailStore {
         job.executedAt ?? null,
         job.messageId ?? null,
         job.error ?? null,
+        job.attachments === undefined ? null : jsonText(job.attachments, '[]'),
       );
+  }
+
+  /** Every persisted scheduled-send job across all owners (boot hydration; not capped). */
+  listAllScheduledSends(): SqliteScheduledSendRecord[] {
+    const rows = this.db.prepare('SELECT * FROM scheduled_sends ORDER BY scheduled_at ASC').all() as Row[];
+    return rows.map(rowToScheduledSend);
   }
 
   getScheduledSend(jobId: string): SqliteScheduledSendRecord | null {
@@ -2303,6 +2350,8 @@ function rowToMessage(row: Row): SqliteMessageRecord {
     htmlBody: toOptionalText(row.body_html),
     attachments: parseJson<unknown>(row.attachments_json, []),
     phishingSignals: parseJson<unknown>(row.phishing_signals_json, []),
+    phishing: parseJson<unknown>(row.phishing_json, undefined),
+    classification: parseJson<unknown>(row.classification_json, undefined),
     folder: toText(row.folder),
     category: toText(row.category),
     focus: toText(row.focus),
@@ -2328,6 +2377,7 @@ function rowToDraft(row: Row): SqliteDraftRecord {
     inReplyTo: toOptionalText(row.in_reply_to),
     references: parseJson<string[]>(row.references_json, []),
     threadId: toOptionalText(row.thread_id),
+    attachments: parseJson<unknown>(row.attachments_json, []),
     createdAt: toText(row.created_at),
     updatedAt: toText(row.updated_at),
   };
@@ -2350,6 +2400,7 @@ function rowToScheduledSend(row: Row): SqliteScheduledSendRecord {
     references: parseJson<string[]>(row.references_json, []),
     draftId: toOptionalText(row.draft_id),
     approvalGrantId: toOptionalText(row.approval_grant_id),
+    attachments: parseJson<unknown>(row.attachments_json, []),
     scheduledAt: toText(row.scheduled_at),
     status: (['SCHEDULED', 'SENT', 'CANCELLED', 'FAILED'] as const).includes(
       status as SqliteScheduledSendStatus,

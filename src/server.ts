@@ -25,17 +25,25 @@ import {
   MultiAccountSyncEngine,
   MultiAccountSyncError,
   type ConnectAccountRequest,
+  type MailAlias,
+  type MailProviderType,
+  type RedactedMailAccount,
 } from './multi-account-sync.js';
 import {
   isValidMailCategory,
   isValidMailFolder,
   SmartInboxEngine,
   SmartInboxError,
+  type ClassificationResult,
   type CreateDraftInput,
   type IngestEmailInput,
   type MailCategory,
+  type MailDraft,
   type MailFolder,
+  type MailThreadSummary,
+  type PhishingScanReport,
   type ScheduledSendJob,
+  type StoredMailMessage,
   type SendMailInput,
   type UpdateDraftInput,
 } from './smart-inbox.js';
@@ -47,7 +55,16 @@ import {
   type ApiKeyRecord,
   type ResendEmailInput,
 } from './developer-api.js';
-import { SqliteMailStore, SqliteStoreError, type SqliteUserRecord } from './sqlite-store.js';
+import {
+  SqliteMailStore,
+  SqliteStoreError,
+  type SqliteAccountRecord,
+  type SqliteDraftRecord,
+  type SqliteMessageRecord,
+  type SqliteScheduledSendRecord,
+  type SqliteThreadRecord,
+  type SqliteUserRecord,
+} from './sqlite-store.js';
 import { UserDataError, UserDataStore, type DevicePlatform, type UserPrefs, type ViewFilters } from './user-data-store.js';
 
 export class QuantMailServerError extends Error {
@@ -703,12 +720,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // Called only at send/receive time, after getUserByHandle (declared below) is initialized.
       const user = getUserByHandle(localPart);
       const ownerId = user?.id ?? localPart;
-      const account = accountSync.listAccounts(ownerId)[0];
+      const account = ensureLocalMailbox(ownerId, recipient, user);
       if (!account) {
         console.error(`[quant-mail] no mailbox for ${recipient}`);
         continue;
       }
-      inbox.ingestEmail({ ownerId, accountId: account.accountId, rawEmail: raw });
+      inbox.ingestEmail({ ownerId: account.ownerId, accountId: account.accountId, rawEmail: raw });
       delivered.push(recipient);
     }
     return delivered;
@@ -740,6 +757,459 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     });
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: deps.masterKey });
   const inbox = deps.inbox ?? new SmartInboxEngine();
+
+  // ---------------------------------------------------------------------------
+  // SQLite persistence: engine <-> row mapping, write-through hooks, boot hydration.
+  // Persistence failures are logged and never thrown into the request path.
+  // ---------------------------------------------------------------------------
+  const logPersistError = (what: string, error: unknown): void => {
+    console.error(`[quant-mail] persistence: ${what} failed: ${error instanceof Error ? error.message : String(error)}`);
+  };
+  const PHISHING_VERDICTS: ReadonlyArray<PhishingScanReport['verdict']> = ['SAFE', 'SUSPICIOUS', 'PHISHING'];
+  const toVerdict = (value: unknown): PhishingScanReport['verdict'] =>
+    PHISHING_VERDICTS.includes(value as PhishingScanReport['verdict']) ? (value as PhishingScanReport['verdict']) : 'SAFE';
+  const toFocus = (value: unknown): 'FOCUSED' | 'OTHER' => (value === 'OTHER' ? 'OTHER' : 'FOCUSED');
+  const isPhishingReport = (value: unknown): value is PhishingScanReport =>
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as PhishingScanReport).riskScore === 'number' &&
+    Array.isArray((value as PhishingScanReport).signals);
+  const isClassification = (value: unknown): value is ClassificationResult =>
+    typeof value === 'object' && value !== null && isValidMailCategory((value as ClassificationResult).category);
+
+  const threadToRecord = (thread: MailThreadSummary, createdAt?: string): SqliteThreadRecord => ({
+    threadId: thread.threadId,
+    ownerId: thread.ownerId,
+    accountIds: [...thread.accountIds],
+    subject: thread.subject,
+    snippet: thread.snippet,
+    participants: [...thread.participants],
+    primarySender: thread.primarySender,
+    folder: thread.folder,
+    previousFolder: thread.previousFolder ?? null,
+    category: thread.category,
+    focus: thread.focus,
+    unread: thread.unread,
+    flagged: thread.flagged,
+    snoozedUntil: thread.snoozedUntil ?? null,
+    highestPhishingRisk: thread.highestPhishingRiskScore,
+    phishingVerdict: thread.phishingVerdict,
+    messageCount: thread.messageCount,
+    lastMessageAt: thread.lastMessageAt,
+    createdAt: createdAt ?? thread.messages[0]?.createdAt ?? thread.lastMessageAt,
+    updatedAt: new Date().toISOString(),
+    labels: [...(thread.labels ?? [])],
+  });
+
+  const messageToRecord = (message: StoredMailMessage): SqliteMessageRecord => ({
+    id: message.id,
+    threadId: message.threadId,
+    ownerId: message.ownerId,
+    accountId: message.accountId,
+    messageId: message.messageId,
+    inReplyTo: message.inReplyTo ?? null,
+    references: [...(message.references ?? [])],
+    from: message.from?.address ?? '',
+    fromName: message.from?.name ?? null,
+    to: (message.to ?? []).map((a) => a.address),
+    cc: (message.cc ?? []).map((a) => a.address),
+    replyTo: (message.replyTo ?? []).map((a) => a.address),
+    subject: message.subject,
+    body: message.body,
+    htmlBody: message.htmlBody ?? null,
+    attachments: message.attachments ?? [],
+    phishingSignals: message.phishing?.signals ?? [],
+    phishing: message.phishing,
+    classification: message.classification,
+    folder: message.folder,
+    category: message.category,
+    focus: message.focus,
+    unread: message.unread,
+    sentAt: message.date,
+    createdAt: message.createdAt,
+    updatedAt: new Date().toISOString(),
+  });
+
+  const recordToMessage = (row: SqliteMessageRecord, thread: SqliteThreadRecord): StoredMailMessage => {
+    const category: MailCategory = isValidMailCategory(row.category)
+      ? row.category
+      : isValidMailCategory(thread.category)
+        ? thread.category
+        : 'PRIMARY';
+    const folder: MailFolder = isValidMailFolder(row.folder)
+      ? row.folder
+      : isValidMailFolder(thread.folder)
+        ? thread.folder
+        : 'INBOX';
+    const focus = toFocus(row.focus ?? thread.focus);
+    const signals = Array.isArray(row.phishingSignals) ? (row.phishingSignals as PhishingScanReport['signals']) : [];
+    const phishing: PhishingScanReport = isPhishingReport(row.phishing)
+      ? row.phishing
+      : {
+          riskScore: signals.length > 0 ? thread.highestPhishingRisk : 0,
+          verdict: signals.length > 0 ? toVerdict(thread.phishingVerdict) : 'SAFE',
+          signals,
+          suspiciousLinks: [],
+          scannedAt: row.createdAt,
+        };
+    const classification: ClassificationResult = isClassification(row.classification)
+      ? row.classification
+      : { category, focus, source: 'HEURISTIC', matchedRule: 'restored', confidence: 0.5 };
+    const attachments =
+      Array.isArray(row.attachments) && row.attachments.length > 0
+        ? (row.attachments as StoredMailMessage['attachments'])
+        : undefined;
+    const toAddress = (address: string) => ({ address, raw: address });
+    return {
+      id: row.id,
+      threadId: row.threadId,
+      ownerId: row.ownerId,
+      accountId: row.accountId,
+      messageId: row.messageId,
+      inReplyTo: row.inReplyTo ?? null,
+      references: [...(row.references ?? [])],
+      from: {
+        address: row.from,
+        ...(row.fromName ? { name: row.fromName } : {}),
+        raw: row.fromName ? `${row.fromName} <${row.from}>` : row.from,
+      },
+      to: (row.to ?? []).map(toAddress),
+      cc: (row.cc ?? []).map(toAddress),
+      replyTo: (row.replyTo ?? []).map(toAddress),
+      subject: row.subject,
+      body: row.body,
+      ...(row.htmlBody ? { htmlBody: row.htmlBody } : {}),
+      ...(attachments ? { attachments } : {}),
+      date: row.sentAt,
+      folder,
+      category,
+      focus,
+      classification,
+      phishing,
+      unread: row.unread ?? thread.unread,
+      createdAt: row.createdAt,
+    };
+  };
+
+  const recordToThread = (row: SqliteThreadRecord, messages: StoredMailMessage[]): MailThreadSummary => ({
+    threadId: row.threadId,
+    ownerId: row.ownerId,
+    accountIds: [...(row.accountIds ?? [])],
+    subject: row.subject,
+    snippet: row.snippet,
+    participants: [...(row.participants ?? [])],
+    primarySender: row.primarySender,
+    folder: isValidMailFolder(row.folder) ? row.folder : 'INBOX',
+    ...(isValidMailFolder(row.previousFolder) ? { previousFolder: row.previousFolder } : {}),
+    category: isValidMailCategory(row.category) ? row.category : 'PRIMARY',
+    focus: toFocus(row.focus),
+    unread: Boolean(row.unread),
+    flagged: Boolean(row.flagged),
+    messageCount: row.messageCount,
+    lastMessageAt: row.lastMessageAt,
+    snoozedUntil: row.snoozedUntil ?? null,
+    highestPhishingRiskScore: row.highestPhishingRisk,
+    phishingVerdict: toVerdict(row.phishingVerdict),
+    labels: [...(row.labels ?? [])],
+    messages,
+  });
+
+  const draftToRecord = (draft: MailDraft): SqliteDraftRecord => ({
+    draftId: draft.draftId,
+    ownerId: draft.ownerId,
+    accountId: draft.accountId,
+    from: draft.from,
+    to: [...draft.to],
+    cc: [...draft.cc],
+    bcc: [...draft.bcc],
+    subject: draft.subject,
+    body: draft.body,
+    htmlBody: draft.htmlBody ?? null,
+    inReplyTo: draft.inReplyTo ?? null,
+    references: [...(draft.references ?? [])],
+    threadId: draft.threadId ?? null,
+    attachments: draft.attachments ?? [],
+    createdAt: draft.createdAt,
+    updatedAt: draft.updatedAt,
+  });
+
+  const recordToDraft = (row: SqliteDraftRecord): MailDraft => {
+    const attachments =
+      Array.isArray(row.attachments) && row.attachments.length > 0 ? (row.attachments as MailDraft['attachments']) : undefined;
+    return {
+      draftId: row.draftId,
+      ownerId: row.ownerId,
+      accountId: row.accountId,
+      from: row.from,
+      to: [...row.to],
+      cc: [...row.cc],
+      bcc: [...row.bcc],
+      subject: row.subject,
+      body: row.body,
+      ...(row.htmlBody ? { htmlBody: row.htmlBody } : {}),
+      ...(attachments ? { attachments } : {}),
+      ...(row.inReplyTo ? { inReplyTo: row.inReplyTo } : {}),
+      ...(row.references.length > 0 ? { references: [...row.references] } : {}),
+      ...(row.threadId ? { threadId: row.threadId } : {}),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  };
+
+  const jobToRecord = (job: ScheduledSendJob): SqliteScheduledSendRecord => ({
+    jobId: job.jobId,
+    ownerId: job.ownerId,
+    accountId: job.accountId,
+    from: job.from,
+    to: [...job.to],
+    cc: [...job.cc],
+    bcc: [...job.bcc],
+    subject: job.subject,
+    body: job.body,
+    htmlBody: job.htmlBody ?? null,
+    inReplyTo: job.inReplyTo ?? null,
+    references: [...(job.references ?? [])],
+    draftId: job.draftId ?? null,
+    approvalGrantId: job.approvalGrantId ?? null,
+    attachments: job.attachments ?? [],
+    scheduledAt: job.scheduledAt,
+    status: job.status,
+    createdAt: job.createdAt,
+    executedAt: job.executedAt ?? null,
+    messageId: job.messageId ?? null,
+    error: job.error ?? null,
+  });
+
+  const recordToJob = (row: SqliteScheduledSendRecord): ScheduledSendJob => {
+    const attachments =
+      Array.isArray(row.attachments) && row.attachments.length > 0
+        ? (row.attachments as ScheduledSendJob['attachments'])
+        : undefined;
+    return {
+      jobId: row.jobId,
+      ownerId: row.ownerId,
+      accountId: row.accountId,
+      from: row.from,
+      to: [...row.to],
+      cc: [...row.cc],
+      bcc: [...row.bcc],
+      subject: row.subject,
+      body: row.body,
+      ...(row.htmlBody ? { htmlBody: row.htmlBody } : {}),
+      ...(attachments ? { attachments } : {}),
+      ...(row.inReplyTo ? { inReplyTo: row.inReplyTo } : {}),
+      ...(row.references.length > 0 ? { references: [...row.references] } : {}),
+      ...(row.draftId ? { draftId: row.draftId } : {}),
+      ...(row.approvalGrantId ? { approvalGrantId: row.approvalGrantId } : {}),
+      scheduledAt: row.scheduledAt,
+      status: row.status,
+      createdAt: row.createdAt,
+      ...(row.executedAt ? { executedAt: row.executedAt } : {}),
+      ...(row.messageId ? { messageId: row.messageId } : {}),
+      ...(row.error ? { error: row.error } : {}),
+    };
+  };
+
+  /** Writes redacted account metadata (credential fingerprint only, never secrets). */
+  const persistAccount = (account: RedactedMailAccount): void => {
+    if (!sqliteStore) return;
+    try {
+      sqliteStore.upsertAccount({
+        accountId: account.accountId,
+        ownerId: account.ownerId,
+        provider: account.provider,
+        email: account.email,
+        displayName: account.displayName,
+        encryptedCredentials: account.credentialVault.fingerprint,
+        aliases: account.aliases,
+        status: account.status,
+        syncCursor: account.syncCursor,
+        createdAt: account.createdAt,
+        updatedAt: account.updatedAt,
+      });
+    } catch (error) {
+      logPersistError(`account ${account.accountId}`, error);
+    }
+  };
+
+  /** Re-registers a persisted account row in the sync engine (same accountId). */
+  const restoreAccountFromRecord = (row: SqliteAccountRecord): RedactedMailAccount =>
+    accountSync.restoreAccount({
+      accountId: row.accountId,
+      ownerId: row.ownerId,
+      provider: row.provider as MailProviderType,
+      email: row.email,
+      displayName: row.displayName,
+      aliases: Array.isArray(row.aliases) ? (row.aliases as MailAlias[]) : [],
+      status: row.status,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    });
+
+  /** Loads a sqlite-persisted thread into the inbox engine when it is not in memory yet. */
+  const ensureThreadLoaded = (ownerId: string | undefined, threadId: string): void => {
+    if (!sqliteStore || !ownerId || !threadId) return;
+    if (inbox.getThread(threadId)) return;
+    try {
+      const row = sqliteStore.getThread(threadId);
+      if (!row || row.ownerId !== ownerId) return;
+      const messages = sqliteStore.listMessagesByThread(threadId).map((m) => recordToMessage(m, row));
+      inbox.restoreThread(recordToThread(row, messages));
+    } catch (error) {
+      logPersistError(`load thread ${threadId}`, error);
+    }
+  };
+
+  if (sqliteStore) {
+    const store = sqliteStore;
+    inbox.setThreadPersistenceHooks({
+      onThreadChanged: (thread, messages) => {
+        try {
+          const existing = store.getThread(thread.threadId);
+          store.upsertThread(threadToRecord(thread, existing?.createdAt));
+          // A thread new to sqlite gets all its messages; otherwise only the changed ones.
+          for (const message of existing ? (messages ?? []) : thread.messages) {
+            store.upsertMessage(messageToRecord(message));
+          }
+        } catch (error) {
+          logPersistError(`thread ${thread.threadId}`, error);
+        }
+      },
+      onThreadDeleted: (threadId) => {
+        try {
+          store.deleteThread(threadId);
+        } catch (error) {
+          logPersistError(`delete thread ${threadId}`, error);
+        }
+      },
+      onDraftChanged: (draft) => {
+        try {
+          store.upsertDraft(draftToRecord(draft));
+        } catch (error) {
+          logPersistError(`draft ${draft.draftId}`, error);
+        }
+      },
+      onDraftDeleted: (draftId) => {
+        try {
+          store.deleteDraft(draftId);
+        } catch (error) {
+          logPersistError(`delete draft ${draftId}`, error);
+        }
+      },
+      onScheduledSendChanged: (job) => {
+        try {
+          store.upsertScheduledSend(jobToRecord(job));
+        } catch (error) {
+          logPersistError(`scheduled send ${job.jobId}`, error);
+        }
+      },
+    });
+
+    // Boot hydration: accounts first (mail routing needs them), then threads, drafts, scheduled sends.
+    const counts = { accounts: 0, threads: 0, drafts: 0, scheduledSends: 0, failed: 0 };
+    try {
+      for (const row of store.listAllAccounts()) {
+        try {
+          restoreAccountFromRecord(row);
+          counts.accounts += 1;
+        } catch (error) {
+          counts.failed += 1;
+          logPersistError(`restore account ${row.accountId}`, error);
+        }
+      }
+    } catch (error) {
+      logPersistError('list accounts', error);
+    }
+    try {
+      for (const row of store.listAllThreads()) {
+        if (inbox.getThread(row.threadId)) continue;
+        try {
+          const messages = store.listMessagesByThread(row.threadId).map((m) => recordToMessage(m, row));
+          inbox.restoreThread(recordToThread(row, messages));
+          counts.threads += 1;
+        } catch (error) {
+          counts.failed += 1;
+          logPersistError(`restore thread ${row.threadId}`, error);
+        }
+      }
+    } catch (error) {
+      logPersistError('list threads', error);
+    }
+    try {
+      for (const row of store.listAllDrafts()) {
+        if (inbox.getDraft(row.draftId)) continue;
+        try {
+          inbox.restoreDraft(recordToDraft(row));
+          counts.drafts += 1;
+        } catch (error) {
+          counts.failed += 1;
+          logPersistError(`restore draft ${row.draftId}`, error);
+        }
+      }
+    } catch (error) {
+      logPersistError('list drafts', error);
+    }
+    try {
+      const known = new Set(inbox.listScheduledSends().map((job) => job.jobId));
+      for (const row of store.listAllScheduledSends()) {
+        if (known.has(row.jobId)) continue;
+        try {
+          inbox.restoreScheduledSend(recordToJob(row));
+          counts.scheduledSends += 1;
+        } catch (error) {
+          counts.failed += 1;
+          logPersistError(`restore scheduled send ${row.jobId}`, error);
+        }
+      }
+    } catch (error) {
+      logPersistError('list scheduled sends', error);
+    }
+    if (counts.accounts + counts.threads + counts.drafts + counts.scheduledSends + counts.failed > 0) {
+      console.log(
+        `[quant-mail] restored from sqlite: ${counts.accounts} accounts, ${counts.threads} threads, ${counts.drafts} drafts, ${counts.scheduledSends} scheduled sends (${counts.failed} failed)`,
+      );
+    }
+  }
+
+  /**
+   * Finds the mailbox account for a local recipient. Falls back to the sqlite account rows
+   * (re-registering them) and, for a real user with no account row, provisions their
+   * platform mailbox — so delivery never fails just because the process restarted.
+   */
+  const ensureLocalMailbox = (
+    ownerId: string,
+    recipient: string,
+    user: SqliteUserRecord | null,
+  ): RedactedMailAccount | undefined => {
+    const email = recipient.toLowerCase();
+    const live = accountSync.listAccounts(ownerId);
+    const liveMatch = live.find((a) => a.email.toLowerCase() === email) ?? live[0];
+    if (liveMatch) return liveMatch;
+    if (!sqliteStore) return undefined;
+    try {
+      let rows = sqliteStore.listAccounts(ownerId);
+      if (rows.length === 0) {
+        rows = sqliteStore.listAllAccounts().filter((r) => r.email.toLowerCase() === email);
+      }
+      const row = rows.find((r) => r.email.toLowerCase() === email) ?? rows[0];
+      if (row) return restoreAccountFromRecord(row);
+      if (user && email === `${user.handle.toLowerCase()}@quantmail.in`) {
+        const account = accountSync.connectAccount({
+          ownerId: user.id,
+          provider: 'QUANT_MOX',
+          email,
+          displayName: user.displayName,
+          credentials: { moxApiKey: `qm_mox_${randomUUID()}` },
+        });
+        persistAccount(account);
+        console.log(`[quant-mail] provisioned missing mailbox for ${email}`);
+        return account;
+      }
+    } catch (error) {
+      logPersistError(`mailbox lookup for ${email}`, error);
+    }
+    return undefined;
+  };
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
   const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
   const authSecret = deps.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'];
@@ -1959,6 +2429,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           body.ownerId = authenticatedOwnerId;
         }
         const account = accountSync.connectAccount(body);
+        persistAccount(account);
         sendJson(res, 201, { account });
         return;
       }
@@ -1969,25 +2440,18 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const ownerId = resolveOwnerId(rawOwnerId);
         let accounts = accountSync.listAccounts(ownerId);
         if (accounts.length === 0 && sqliteStore && ownerId) {
+          // Persisted accounts missing from memory are re-registered (same accountId), not faked.
           try {
-            const sqlAccs = sqliteStore.listAccounts(ownerId);
-            if (sqlAccs.length > 0) {
-              accounts = sqlAccs.map((sa) => ({
-                accountId: sa.accountId,
-                ownerId: sa.ownerId,
-                provider: sa.provider as any,
-                email: sa.email,
-                displayName: sa.displayName,
-                status: sa.status as any,
-                aliases: sa.aliases,
-                createdAt: sa.createdAt,
-                updatedAt: sa.updatedAt,
-                syncStats: { totalSynced: 0, lastSyncStatus: 'OK' as const },
-                credentialVault: { fingerprint: sa.encryptedCredentials },
-              })) as any;
+            for (const row of sqliteStore.listAccounts(ownerId)) {
+              try {
+                restoreAccountFromRecord(row);
+              } catch (error) {
+                logPersistError(`restore account ${row.accountId}`, error);
+              }
             }
-          } catch {
-            // Ignore SQLite fallback errors
+            accounts = accountSync.listAccounts(ownerId);
+          } catch (error) {
+            logPersistError('list accounts', error);
           }
         }
         sendJson(res, 200, { accounts, total: accounts.length });
@@ -2088,6 +2552,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId query parameter is required', 400);
         }
         const account = accountSync.disconnectAccount(accountId, ownerId.trim());
+        persistAccount(account);
         sendJson(res, 200, { ok: true, account });
         return;
       }
@@ -2289,58 +2754,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
         const rawOwnerId = parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId;
         const ownerId = resolveOwnerId(rawOwnerId);
-        let thread = inbox.getThread(threadId, ownerId);
-        if (!thread && sqliteStore && ownerId) {
-          try {
-            const st = sqliteStore.getThread(threadId);
-            if (st && st.ownerId === ownerId) {
-              const msgs = sqliteStore.listMessagesByThread(threadId);
-              thread = {
-                threadId: st.threadId,
-                ownerId: st.ownerId,
-                accountIds: st.accountIds,
-                subject: st.subject,
-                snippet: st.snippet,
-                participants: st.participants,
-                primarySender: st.primarySender,
-                folder: st.folder as any,
-                category: st.category as any,
-                focus: st.focus as any,
-                unread: Boolean(st.unread),
-                flagged: Boolean(st.flagged),
-                highestPhishingRiskScore: st.highestPhishingRisk,
-                phishingVerdict: st.phishingVerdict as any,
-                messageCount: st.messageCount,
-                lastMessageAt: st.lastMessageAt,
-                messages: msgs.map((m: any) => ({
-                  id: m.id,
-                  threadId: m.threadId,
-                  ownerId: m.ownerId,
-                  accountId: m.accountId,
-                  messageId: m.messageId,
-                  inReplyTo: m.inReplyTo ?? null,
-                  references: m.references || [],
-                  from: { address: m.from, name: m.fromName ?? undefined, raw: m.from },
-                  to: (m.to || []).map((a: string) => ({ address: a, raw: a })),
-                  cc: (m.cc || []).map((a: string) => ({ address: a, raw: a })),
-                  replyTo: (m.replyTo || []).map((a: string) => ({ address: a, raw: a })),
-                  subject: m.subject,
-                  body: m.body,
-                  htmlBody: m.htmlBody ?? undefined,
-                  date: m.sentAt,
-                  folder: m.folder as any,
-                  category: m.category as any,
-                  focus: m.focus as any,
-                  classification: { category: m.category as any, focus: m.focus as any, confidence: 1, signals: [], source: 'HEURISTIC', matchedRule: 'RESTORE' },
-                  unread: Boolean(m.unread),
-                  phishing: { riskScore: 0, verdict: 'SAFE', signals: m.phishingSignals || [], suspiciousLinks: [], scannedAt: m.createdAt },
-                  attachments: m.attachments,
-                  createdAt: m.createdAt,
-                })),
-              };
-            }
-          } catch {}
-        }
+        if (ownerId) ensureThreadLoaded(ownerId, threadId);
+        const thread = inbox.getThread(threadId, ownerId);
         if (!thread) {
           throw new QuantMailServerError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
         }
@@ -2363,6 +2778,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
+        ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
         const thread = inbox.updateThreadState(ownerId, threadId, {
           unread: body.unread,
           flagged: body.flagged,
@@ -2385,6 +2801,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!body.snoozeUntil?.trim()) {
           throw new QuantMailServerError('INVALID_SNOOZE_TIME', 'snoozeUntil ISO timestamp is required', 400);
         }
+        ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
         const thread = inbox.snoozeThread(ownerId, threadId, body.snoozeUntil.trim());
         sendJson(res, 200, { thread });
         return;
@@ -2405,6 +2822,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_CATEGORY', `Invalid category '${String(body.category)}'`, 400);
         }
 
+        ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
         const updated = inbox.reassignThreadCategory(ownerId, threadId, body.category, {
           learnSenderOverride: body.learnSenderOverride,
         });
@@ -2581,6 +2999,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         let content = body.body ?? '';
 
         if (body.threadId) {
+          ensureThreadLoaded(ownerId, body.threadId);
           const thread = inbox.getThread(body.threadId, ownerId);
           if (thread && thread.messages.length > 0) {
             subject = subject || thread.subject;

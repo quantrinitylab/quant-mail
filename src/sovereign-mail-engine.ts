@@ -728,6 +728,13 @@ export interface SovereignMailEngineOptions {
   mxResolver?: (domain: string) => Promise<string[]>;
   maxAttempts?: number;
   retryBaseMs?: number;
+  /**
+   * Domains this engine hosts. Recipients on these domains are handed to
+   * `localDeliver` instead of being sent over SMTP to our own MX.
+   */
+  localDomains?: string[];
+  /** Stores a message in local mailboxes. Returns the recipients that were accepted. */
+  localDeliver?: (envelope: { from: string; recipients: string[]; raw: string }) => Promise<string[]> | string[];
   onDelivery?: (event: {
     messageId: string;
     domain: string;
@@ -761,6 +768,8 @@ export class SovereignMailEngine implements MoxClientPort {
   private readonly maxAttempts: number;
   private readonly retryBaseMs: number;
   private readonly onDelivery?: SovereignMailEngineOptions['onDelivery'];
+  private readonly localDomains: Set<string>;
+  private readonly localDeliver?: SovereignMailEngineOptions['localDeliver'];
   private readonly suppressions: MoxSuppressionEntry[] = [];
   private readonly retryTimers = new Set<NodeJS.Timeout>();
   private readonly pending = new Map<string, QueuedDelivery>();
@@ -778,6 +787,8 @@ export class SovereignMailEngine implements MoxClientPort {
     this.maxAttempts = options.maxAttempts ?? 5;
     this.retryBaseMs = options.retryBaseMs ?? 2_000;
     this.onDelivery = options.onDelivery;
+    this.localDomains = new Set((options.localDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean));
+    this.localDeliver = options.localDeliver;
   }
 
   getSuppressionList(): Promise<MoxSuppressionEntry[]> {
@@ -839,6 +850,27 @@ export class SovereignMailEngine implements MoxClientPort {
     let lastError: Error | undefined;
 
     for (const [domain, recipients] of byDomain) {
+      if (this.localDeliver && this.localDomains.has(domain.toLowerCase())) {
+        try {
+          const accepted = await this.localDeliver({ from: envelopeFrom, recipients, raw });
+          acceptedTotal += accepted.length;
+          const rejected = recipients.filter((recipient) => !accepted.includes(recipient));
+          this.onDelivery?.({
+            messageId,
+            domain,
+            status: accepted.length > 0 ? 'delivered' : 'failed',
+            attempt: 1,
+            accepted,
+            rejected: rejected.map((recipient) => ({ recipient, code: 'NO_MAILBOX', message: 'No local mailbox' })),
+          });
+          if (accepted.length === 0) {
+            lastError = new MoxAdapterError('NO_LOCAL_MAILBOX', `No mailbox for ${recipients.join(', ')}`, 422);
+          }
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error));
+        }
+        continue;
+      }
       try {
         const result = await this.deliverDomain({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
         acceptedTotal += result.accepted.length;
@@ -856,6 +888,9 @@ export class SovereignMailEngine implements MoxClientPort {
     }
 
     if (acceptedTotal === 0) {
+      if (lastError instanceof MoxAdapterError && lastError.code === 'NO_LOCAL_MAILBOX' && byDomain.size === 1) {
+        throw lastError;
+      }
       const detail = lastError?.message ?? 'every recipient was rejected by the remote MX';
       throw new MoxAdapterError('SMTP_DELIVERY_FAILED', detail, 502);
     }

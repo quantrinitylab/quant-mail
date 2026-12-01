@@ -334,3 +334,90 @@ describe('sovereign MX resolution and error reporting', () => {
     ).rejects.toThrow(/127\.0\.0\.1:1 failed: .*ECONNREFUSED/);
   });
 });
+
+describe('sovereign local delivery', () => {
+  it('hands recipients on hosted domains to localDeliver without resolving MX', async () => {
+    const resolved: string[] = [];
+    const delivered: Array<{ from: string; recipients: string[]; raw: string }> = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'mx.quantmail.in',
+      localDomains: ['QuantMail.in'],
+      localDeliver: (envelope) => {
+        delivered.push(envelope);
+        return envelope.recipients;
+      },
+      mxResolver: async (domain) => {
+        resolved.push(domain);
+        return ['127.0.0.1'];
+      },
+    });
+    const result = await engine.sendMessage({
+      from: 'alice@quantmail.in',
+      to: ['bob@quantmail.in'],
+      subject: 'local',
+      text: 'hello bob',
+    });
+    expect(result.status).toBe('ACCEPTED');
+    expect(resolved).toEqual([]);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.recipients).toEqual(['bob@quantmail.in']);
+    expect(delivered[0]?.raw).toContain('Subject: local');
+    expect(engine.pendingCount).toBe(0);
+    engine.close();
+  });
+
+  it('rejects with NO_LOCAL_MAILBOX (422) when no local recipient has a mailbox', async () => {
+    const engine = new SovereignMailEngine({
+      localDomains: ['quantmail.in'],
+      localDeliver: () => [],
+      mxResolver: async () => {
+        throw new Error('must not resolve MX for a local domain');
+      },
+    });
+    await expect(
+      engine.sendMessage({ from: 'alice@quantmail.in', to: ['ghost@quantmail.in'], subject: 'x', text: 'y' }),
+    ).rejects.toMatchObject({ code: 'NO_LOCAL_MAILBOX', statusCode: 422 });
+    expect(engine.pendingCount).toBe(0);
+    engine.close();
+  });
+
+  it('still delivers to remote domains over SMTP when a local recipient is also present', async () => {
+    const received: InboundEnvelope[] = [];
+    const inbound = new SmtpInboundServer({
+      port: 0,
+      host: '127.0.0.1',
+      heloName: 'mx.test.local',
+      localDomains: ['example.org'],
+      onMessage: (env) => {
+        received.push(env);
+      },
+    });
+    const { port } = await inbound.listen();
+    const local: string[] = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      starttls: 'off',
+      localDomains: ['quantmail.in'],
+      localDeliver: ({ recipients }) => {
+        local.push(...recipients);
+        return recipients;
+      },
+      mxResolver: async () => ['127.0.0.1'],
+      mxPorts: [port],
+    });
+    try {
+      await engine.sendMessage({
+        from: 'alice@quantmail.in',
+        to: ['bob@quantmail.in', 'carol@example.org'],
+        subject: 'mixed',
+        text: 'hi',
+      });
+      expect(local).toEqual(['bob@quantmail.in']);
+      expect(received).toHaveLength(1);
+      expect(received[0]?.recipients).toEqual(['carol@example.org']);
+    } finally {
+      engine.close();
+      await inbound.close();
+    }
+  });
+});

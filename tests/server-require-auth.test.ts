@@ -162,3 +162,37 @@ describe('account test / resume routes', () => {
     }
   });
 });
+
+describe('local @quantmail.in delivery', () => {
+  it('delivers mail between two local users without SMTP and rejects unknown local mailboxes', async () => {
+    const url = await startServer();
+    const alice = await signup(url, 'alicelocal');
+    const bob = await signup(url, 'boblocal');
+
+    const sent = await post(
+      url,
+      '/v1/mail/send',
+      { from: 'alicelocal@quantmail.in', to: ['boblocal@quantmail.in'], subject: 'Local hello', body: 'Hi Bob' },
+      alice.token,
+    );
+    expect(sent.status, await sent.clone().text()).toBe(201);
+
+    const inboxRes = await fetch(`${url}/v1/mail/threads?folder=INBOX`, {
+      headers: { authorization: `Bearer ${bob.token}` },
+    });
+    expect(inboxRes.status).toBe(200);
+    const inbox = (await inboxRes.json()) as { threads: Array<{ subject: string; primarySender?: string }> };
+    const thread = inbox.threads.find((t) => t.subject === 'Local hello');
+    expect(thread, 'bob receives the message').toBeTruthy();
+    expect(thread?.primarySender).toContain('alicelocal@quantmail.in');
+
+    const ghost = await post(
+      url,
+      '/v1/mail/send',
+      { from: 'alicelocal@quantmail.in', to: ['nobody-here@quantmail.in'], subject: 'x', body: 'y' },
+      alice.token,
+    );
+    expect(ghost.status).toBe(422);
+    expect(((await ghost.json()) as { error: { code: string } }).error.code).toBe('NO_LOCAL_MAILBOX');
+  });
+});

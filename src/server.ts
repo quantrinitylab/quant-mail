@@ -689,10 +689,37 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     );
   }
 
+  const localMailDomains = (process.env['QUANTMAIL_LOCAL_DOMAINS'] ?? 'quantmail.in')
+    .split(',')
+    .map((d: string) => d.trim().toLowerCase())
+    .filter(Boolean);
+
+  /** Stores a raw message in the mailbox of each local recipient. Returns the recipients that had a mailbox. */
+  const deliverToLocalMailboxes = (recipients: string[], raw: string): string[] => {
+    const delivered: string[] = [];
+    for (const recipient of recipients) {
+      const [localPart, domain] = recipient.toLowerCase().split('@');
+      if (!localPart || !domain || !localMailDomains.includes(domain)) continue;
+      // Called only at send/receive time, after getUserByHandle (declared below) is initialized.
+      const user = getUserByHandle(localPart);
+      const ownerId = user?.id ?? localPart;
+      const account = accountSync.listAccounts(ownerId)[0];
+      if (!account) {
+        console.error(`[quant-mail] no mailbox for ${recipient}`);
+        continue;
+      }
+      inbox.ingestEmail({ ownerId, accountId: account.accountId, rawEmail: raw });
+      delivered.push(recipient);
+    }
+    return delivered;
+  };
+
   const moxClient: MoxClientPort =
     deps.moxClient ??
     createSovereignMailEngine({
       ...(relayConfig ? { relay: relayConfig, starttls: 'require' as const } : {}),
+      localDomains: localMailDomains,
+      localDeliver: ({ recipients, raw }) => deliverToLocalMailboxes(recipients, raw),
       dkimLookup: (domain) => {
         const developerKey = developerApi.findDomainDkim(domain);
         if (developerKey) return developerKey;
@@ -2966,10 +2993,6 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   });
 
   const inboundSmtpEnabled = deps.smtpInbound?.enabled ?? process.env['QUANTMAIL_SMTP_INBOUND_ENABLED'] === 'true';
-  const localMailDomains = (process.env['QUANTMAIL_LOCAL_DOMAINS'] ?? 'quantmail.in')
-    .split(',')
-    .map((d: string) => d.trim().toLowerCase())
-    .filter(Boolean);
   let inboundServer: SmtpInboundServer | null = null;
 
   const startInboundSmtp = async (): Promise<{ port: number; host: string } | null> => {
@@ -2981,18 +3004,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       localDomains: localMailDomains,
       onError: (error, context) => console.error(`[quant-mail-smtp-in] ${context}: ${error.message}`),
       onMessage: async (envelope) => {
-        for (const recipient of envelope.recipients) {
-          const [localPart, domain] = recipient.toLowerCase().split('@');
-          if (!localPart || !domain || !localMailDomains.includes(domain)) continue;
-          const user = sqliteStore?.getUserByHandle(localPart) ?? null;
-          const ownerId = user?.id ?? localPart;
-          const account = accountSync.listAccounts(ownerId)[0];
-          if (!account) {
-            console.error(`[quant-mail-smtp-in] no mailbox for ${recipient}`);
-            continue;
-          }
-          inbox.ingestEmail({ ownerId, accountId: account.accountId, rawEmail: envelope.raw });
-        }
+        deliverToLocalMailboxes(envelope.recipients, envelope.raw);
       },
     });
     return inboundServer.listen();

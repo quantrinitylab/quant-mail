@@ -4,8 +4,10 @@ import {
   SmtpInboundServer,
   SovereignMailEngine,
   canonicalizeBodyRelaxed,
+  describeSocketError,
   dkimDnsRecord,
   dkimPublicKeyBase64,
+  mxHostsFromRecords,
   signDkimMessage,
   smtpDeliverRaw,
   verifyDkimSignature,
@@ -271,5 +273,64 @@ describe('sovereign SMTP AUTH, submission and DKIM DNS helper', () => {
     expect(record.type).toBe('TXT');
     expect(record.value).toBe(`v=DKIM1; k=rsa; p=${dkimPublicKeyBase64(pem)}`);
     expect(record.value).toMatch(/^v=DKIM1; k=rsa; p=[A-Za-z0-9+/]+=*$/);
+  });
+});
+
+describe('sovereign MX resolution and error reporting', () => {
+  it('orders MX hosts by priority and strips the trailing dot', () => {
+    const hosts = mxHostsFromRecords('example.org', [
+      { exchange: 'mx2.example.org.', priority: 20 },
+      { exchange: 'mx1.example.org.', priority: 10 },
+    ]);
+    expect(hosts).toEqual(['mx1.example.org', 'mx2.example.org']);
+  });
+
+  it('returns null when there are no MX records so the caller can use the implicit MX', () => {
+    expect(mxHostsFromRecords('example.org', [])).toBeNull();
+  });
+
+  it('treats a null MX (RFC 7505) as a permanent failure', () => {
+    for (const exchange of ['.', '']) {
+      expect(() => mxHostsFromRecords('example.com', [{ exchange, priority: 0 }])).toThrowError(
+        expect.objectContaining({ code: 'SMTP_NULL_MX' }),
+      );
+    }
+  });
+
+  it('fails fast for a null-MX domain without scheduling a retry', async () => {
+    const engine = new SovereignMailEngine({
+      heloName: 'mx.quantmail.in',
+      mxResolver: async (domain) => mxHostsFromRecords(domain, [{ exchange: '.', priority: 0 }]) ?? [domain],
+      retryBaseMs: 10,
+    });
+    await expect(
+      engine.sendMessage({ from: 'no-reply@quantmail.in', to: ['someone@example.com'], subject: 'x', text: 'y' }),
+    ).rejects.toThrow(/null MX/);
+    expect(engine.pendingCount).toBe(0);
+    engine.close();
+  });
+
+  it('describes an AggregateError with an empty message using inner error codes', () => {
+    const a = Object.assign(new Error('connect ECONNREFUSED 1.2.3.4:25'), { code: 'ECONNREFUSED' });
+    const b = Object.assign(new Error(''), { code: 'ENETUNREACH' });
+    const aggregate = Object.assign(new AggregateError([a, b], ''), { code: 'ECONNREFUSED' });
+    const text = describeSocketError(aggregate);
+    expect(text).toContain('ECONNREFUSED');
+    expect(text).toContain('connect ECONNREFUSED 1.2.3.4:25');
+    expect(text).toContain('ENETUNREACH');
+  });
+
+  it('reports host and port in connection failures', async () => {
+    await expect(
+      smtpDeliverRaw({
+        host: '127.0.0.1',
+        port: 1,
+        heloName: 'test',
+        envelopeFrom: 'a@quantmail.in',
+        recipients: ['b@example.org'],
+        rawMessage: SAMPLE,
+        timeoutMs: 2_000,
+      }),
+    ).rejects.toThrow(/127\.0\.0\.1:1 failed: .*ECONNREFUSED/);
   });
 });

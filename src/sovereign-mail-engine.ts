@@ -275,17 +275,34 @@ export async function verifyDkimSignature(
 // MX resolution
 // ---------------------------------------------------------------------------
 
+/**
+ * Converts MX records into an ordered host list. Returns null when there are no
+ * usable records (caller falls back to the implicit MX). Throws a permanent
+ * SMTP_NULL_MX error when the domain publishes a null MX (RFC 7505), which
+ * means it accepts no mail at all and must not fall back to its A record.
+ */
+export function mxHostsFromRecords(domain: string, records: Array<{ exchange: string; priority: number }>): string[] | null {
+  if (records.length === 0) return null;
+  const isNullMx = records.length === 1 && records[0]!.exchange.replace(/\.$/, '').trim() === '';
+  if (isNullMx) {
+    throw new MoxAdapterError('SMTP_NULL_MX', `${domain} publishes a null MX (RFC 7505) and does not accept mail`, 422);
+  }
+  const hosts = [...records]
+    .sort((a, b) => a.priority - b.priority)
+    .map((r) => r.exchange.replace(/\.$/, '').trim())
+    .filter(Boolean);
+  return hosts.length > 0 ? hosts : null;
+}
+
 export async function resolveMxHosts(domain: string): Promise<string[]> {
+  let records: Array<{ exchange: string; priority: number }> = [];
   try {
-    const records = await dns.resolveMx(domain);
-    const hosts = records
-      .sort((a, b) => a.priority - b.priority)
-      .map((r) => r.exchange.replace(/\.$/, ''))
-      .filter(Boolean);
-    if (hosts.length > 0) return hosts;
+    records = await dns.resolveMx(domain);
   } catch {
     // fall through to implicit MX
   }
+  const hosts = mxHostsFromRecords(domain, records);
+  if (hosts) return hosts;
   // RFC 5321 §5.1: if no MX, treat the A record of the domain as the host.
   try {
     const addresses = await dns.resolve4(domain);
@@ -383,6 +400,29 @@ function dotStuff(message: string): string {
   return stuffed.endsWith('\r\n') ? stuffed : `${stuffed}\r\n`;
 }
 
+/**
+ * Builds a readable reason from a socket error. Node raises an AggregateError
+ * with an empty message when every resolved address fails (happy-eyeballs),
+ * so fall back to the error code and the inner errors.
+ */
+export function describeSocketError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const code = (error as NodeJS.ErrnoException).code;
+  const parts: string[] = [];
+  if (error.message) parts.push(error.message);
+  else if (code) parts.push(code);
+  const inner = (error as { errors?: unknown }).errors;
+  if (Array.isArray(inner) && inner.length > 0) {
+    const details = inner.map((item) => {
+      if (!(item instanceof Error)) return String(item);
+      const innerCode = (item as NodeJS.ErrnoException).code;
+      return item.message || innerCode || item.name;
+    });
+    parts.push(`[${details.join('; ')}]`);
+  }
+  return parts.length > 0 ? parts.join(' ') : error.name || 'unknown socket error';
+}
+
 function assertAuthenticated(response: SmtpResponse, host: string): void {
   if (response.code === 235) return;
   const detail = response.lines.join(' ');
@@ -425,7 +465,9 @@ export async function smtpDeliverRaw(options: RawSmtpDeliveryOptions): Promise<R
           attempt.destroy();
           reject(new MoxAdapterError('SMTP_CONNECT_TIMEOUT', `Timed out connecting to ${options.host}:${options.port}`, 504));
         });
-        attempt.on('error', (error) => reject(new MoxAdapterError('SMTP_CONNECT_FAILED', `TLS connection failed: ${error.message}`, 502)));
+        attempt.on('error', (error) =>
+          reject(new MoxAdapterError('SMTP_CONNECT_FAILED', `TLS connection to ${options.host}:${options.port} failed: ${describeSocketError(error)}`, 502)),
+        );
       });
       usedTls = true;
     } else {
@@ -435,7 +477,9 @@ export async function smtpDeliverRaw(options: RawSmtpDeliveryOptions): Promise<R
           attempt.destroy();
           reject(new MoxAdapterError('SMTP_CONNECT_TIMEOUT', `Timed out connecting to ${options.host}:${options.port}`, 504));
         });
-        attempt.on('error', (error) => reject(new MoxAdapterError('SMTP_CONNECT_FAILED', `Connection failed: ${error.message}`, 502)));
+        attempt.on('error', (error) =>
+          reject(new MoxAdapterError('SMTP_CONNECT_FAILED', `Connection to ${options.host}:${options.port} failed: ${describeSocketError(error)}`, 502)),
+        );
       });
     }
     reader.attach(socket);
@@ -466,7 +510,7 @@ export async function smtpDeliverRaw(options: RawSmtpDeliveryOptions): Promise<R
             },
             () => resolve(secure),
           );
-          secure.on('error', (error) => reject(new MoxAdapterError('SMTP_STARTTLS_FAILED', `STARTTLS failed: ${error.message}`, 502)));
+          secure.on('error', (error) => reject(new MoxAdapterError('SMTP_STARTTLS_FAILED', `STARTTLS failed: ${describeSocketError(error)}`, 502)));
         });
         usedTls = true;
         reader.attach(socket);
@@ -711,7 +755,11 @@ export class SovereignMailEngine implements MoxClientPort {
         }
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
-        this.scheduleRetry({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+        // A null MX is a permanent "this domain accepts no mail"; retrying cannot succeed.
+        const permanent = error instanceof MoxAdapterError && error.code === 'SMTP_NULL_MX';
+        if (!permanent) {
+          this.scheduleRetry({ messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 });
+        }
       }
     }
 

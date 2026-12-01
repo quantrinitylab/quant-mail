@@ -1751,15 +1751,14 @@ a:hover {
 
 .attach-pill span {
   flex: 1;
-}
-
-.attach-pill .badge {
-  flex: none;
-}
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.attach-pill .badge {
+  flex: none;
 }
 
 .attach-pill button {

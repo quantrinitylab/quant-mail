@@ -171,7 +171,7 @@ a:hover {
 }
 
 ::selection {
-  background: rgba(29, 155, 240, 0.35);
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
   color: #fff;
 }
 
@@ -284,11 +284,11 @@ a:hover {
   border-radius: 10px;
   display: grid;
   place-items: center;
-  background: linear-gradient(150deg, rgba(29, 155, 240, 0.22), rgba(29, 155, 240, 0.04));
-  border: 1px solid rgba(29, 155, 240, 0.4);
+  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 4%, transparent));
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
   color: var(--accent);
   margin-bottom: 6px;
-  box-shadow: inset 0 0 18px rgba(29, 155, 240, 0.12);
+  box-shadow: inset 0 0 18px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .rail-compose {
@@ -299,7 +299,7 @@ a:hover {
   place-items: center;
   background: var(--accent);
   color: #ffffff;
-  box-shadow: 0 6px 18px rgba(29, 155, 240, 0.35);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
   transition: transform 0.14s ease, background 0.14s ease;
   margin-bottom: 8px;
 }
@@ -368,7 +368,7 @@ a:hover {
 
 .avatar.mox {
   color: var(--mox);
-  border-color: rgba(255, 122, 0, 0.4);
+  border-color: color-mix(in srgb, var(--mox) 40%, transparent);
   background: var(--mox-soft);
 }
 
@@ -761,7 +761,7 @@ a:hover {
   height: 7px;
   border-radius: 999px;
   background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(29, 155, 240, 0.14);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .unread-dot.read {
@@ -878,19 +878,19 @@ a:hover {
 .badge.safe {
   color: var(--ok);
   background: var(--ok-soft);
-  border-color: rgba(0, 186, 124, 0.28);
+  border-color: color-mix(in srgb, var(--ok) 28%, transparent);
 }
 
 .badge.warn {
   color: var(--warn);
   background: var(--warn-soft);
-  border-color: rgba(255, 212, 0, 0.28);
+  border-color: color-mix(in srgb, var(--warn) 28%, transparent);
 }
 
 .badge.danger {
   color: var(--danger);
   background: var(--danger-soft);
-  border-color: rgba(244, 33, 46, 0.34);
+  border-color: color-mix(in srgb, var(--danger) 34%, transparent);
 }
 
 .badge.accent {
@@ -902,7 +902,7 @@ a:hover {
 .badge.mox {
   color: var(--mox);
   background: var(--mox-soft);
-  border-color: rgba(255, 122, 0, 0.34);
+  border-color: color-mix(in srgb, var(--mox) 34%, transparent);
 }
 
 .badge.neutral {
@@ -1185,7 +1185,7 @@ a:hover {
   font-weight: 800;
   flex: none;
   color: #ffffff;
-  background: linear-gradient(150deg, #6dc4ff, var(--accent));
+  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 60%, white), var(--accent));
 }
 
 .msg-ident {
@@ -1498,7 +1498,7 @@ a:hover {
 }
 
 .btn.danger {
-  border-color: rgba(244, 33, 46, 0.4);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
   color: var(--danger);
 }
 
@@ -2114,7 +2114,7 @@ a:hover {
   gap: 8px;
   padding: 9px 11px;
   border-radius: 8px;
-  border: 1px dashed rgba(255, 122, 0, 0.45);
+  border: 1px dashed color-mix(in srgb, var(--mox) 45%, transparent);
   background: var(--mox-soft);
   color: var(--mox);
   font-family: var(--font-mono);
@@ -2134,7 +2134,7 @@ a:hover {
   height: 24px;
   padding: 0 8px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 122, 0, 0.4);
+  border: 1px solid color-mix(in srgb, var(--mox) 40%, transparent);
   color: var(--mox);
   font-size: 10.5px;
   font-weight: 700;
@@ -2143,7 +2143,7 @@ a:hover {
 }
 
 .copy-btn:hover {
-  background: rgba(255, 122, 0, 0.16);
+  background: color-mix(in srgb, var(--mox) 16%, transparent);
 }
 
 .table-wrap {
@@ -2293,19 +2293,19 @@ a:hover {
 .grade.ok {
   color: var(--ok);
   background: var(--ok-soft);
-  border: 1px solid rgba(0, 186, 124, 0.35);
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
 }
 
 .grade.warn {
   color: var(--warn);
   background: var(--warn-soft);
-  border: 1px solid rgba(255, 212, 0, 0.32);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
 }
 
 .grade.bad {
   color: var(--danger);
   background: var(--danger-soft);
-  border: 1px solid rgba(244, 33, 46, 0.35);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
 }
 
 .score-bar {
@@ -2482,12 +2482,12 @@ a:hover {
 }
 
 .toast.error {
-  border-color: rgba(244, 33, 46, 0.5);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
   color: var(--danger);
 }
 
 .toast.ok {
-  border-color: rgba(0, 186, 124, 0.45);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
   color: var(--ok);
 }
 
@@ -2545,7 +2545,7 @@ a:hover {
   gap: 8px;
   padding: 9px 11px;
   border-radius: 8px;
-  border: 1px solid rgba(244, 33, 46, 0.4);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 11.5px;
@@ -2738,11 +2738,11 @@ a:hover {
 }
 
 .thread-row.is-selected {
-  background: rgba(29, 155, 240, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .thread-row.is-selected:hover {
-  background: rgba(29, 155, 240, 0.11);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
 /* Selection checkbox ---------------------------------------------- */
@@ -2837,7 +2837,7 @@ a:hover {
   height: 6px;
   border-radius: 999px;
   background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(29, 155, 240, 0.14);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
   flex: none;
 }
 

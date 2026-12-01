@@ -73,6 +73,11 @@ import { OnboardingScreen } from '../screens/OnboardingScreen';
 import { CalendarScreen } from '../screens/CalendarScreen';
 import { ContactsScreen } from '../screens/ContactsScreen';
 import { TemplatesScreen } from '../screens/TemplatesScreen';
+import { InboxScreen } from '../screens/InboxScreen';
+import { ThreadScreen } from '../screens/ThreadScreen';
+import { ComposeScreen as NotionComposeScreen } from '../screens/ComposeScreen';
+import { SearchScreen as NotionSearchScreen } from '../screens/SearchScreen';
+import { SettingsScreen as NotionSettingsScreen } from '../screens/SettingsScreen';
 import * as LucideIcons from 'lucide-react-native';
 
 const Tab = createBottomTabNavigator<RootTabParamList>();
@@ -1499,6 +1504,27 @@ export function AccountConnectScreen() {
 }
 
 // ============================================================================
+// Route adapters for the standalone screens in ../screens
+// ============================================================================
+
+function InboxRoute() {
+  const navigation = useNavigation<any>();
+  return <InboxScreen navigation={navigation} />;
+}
+
+function ThreadRoute() {
+  const navigation = useNavigation<any>();
+  const route = useRoute<any>();
+  return <ThreadScreen navigation={navigation} route={route} />;
+}
+
+function ComposeRoute() {
+  const navigation = useNavigation<any>();
+  const route = useRoute<any>();
+  return <NotionComposeScreen navigation={navigation} route={route} />;
+}
+
+// ============================================================================
 // Main Tab Navigator
 // ============================================================================
 
@@ -1525,7 +1551,7 @@ export function MainTabNavigator() {
     >
       <Tab.Screen
         name="Mail"
-        component={MailScreen}
+        component={InboxRoute}
         options={{
           tabBarLabel: 'Mail',
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
@@ -1535,7 +1561,7 @@ export function MainTabNavigator() {
       />
       <Tab.Screen
         name="Search"
-        component={SearchScreen}
+        component={NotionSearchScreen}
         options={{
           tabBarLabel: 'Search',
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
@@ -1555,7 +1581,7 @@ export function MainTabNavigator() {
       />
       <Tab.Screen
         name="Settings"
-        component={SettingsScreen}
+        component={NotionSettingsScreen}
         options={{
           tabBarLabel: 'Settings',
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
@@ -1624,10 +1650,10 @@ export function RootNavigator() {
       }}
     >
       <Stack.Screen name="MainTabs" component={MainTabNavigator} />
-      <Stack.Screen name="ThreadDetail" component={ThreadDetailScreen} />
+      <Stack.Screen name="ThreadDetail" component={ThreadRoute} />
       <Stack.Screen
         name="Compose"
-        component={ComposeScreen}
+        component={ComposeRoute}
         options={{ presentation: 'modal' }}
       />
       <Stack.Screen

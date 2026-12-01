@@ -1,29 +1,24 @@
-﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
+﻿import React, { useEffect, useMemo, useRef } from 'react';
 import {
   Archive,
-  Circle,
-  CircleCheck,
+  Check,
   Clock,
+  FileText,
   Mail,
-  Shield,
+  Paperclip,
   ShieldAlert,
-  ShieldCheck,
   Star,
   Trash2,
-  Users,
 } from 'lucide-react-native';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Thread, Message, MessageAttachment } from '../types';
+import { Draft, Message, Thread } from '../types';
 import {
-  attachmentSizeOf,
   avatarColor,
-  formatBytes,
   formatMailDate,
   initialsFor,
   phishingKindOf,
-  riskScoreOf,
   rn,
   threadMessages,
   threadSenderAddress,
@@ -32,6 +27,77 @@ import {
 
 export type ThreadAction = 'toggleRead' | 'toggleFlag' | 'archive' | 'trash' | 'snooze';
 
+export interface SwipePrefs {
+  left: ThreadAction | null;
+  right: ThreadAction | null;
+}
+
+export const SWIPE_PREFS_KEY = 'quantmail.swipePrefs';
+
+export const DEFAULT_SWIPE_PREFS: SwipePrefs = { left: 'archive', right: 'toggleRead' };
+
+function normalizeSwipeAction(value: unknown, fallback: ThreadAction | null): ThreadAction | null {
+  if (value === null) return null;
+  if (typeof value !== 'string') return fallback;
+  const key = value.toLowerCase().replace(/[^a-z]/g, '');
+  switch (key) {
+    case 'archive':
+      return 'archive';
+    case 'trash':
+    case 'delete':
+      return 'trash';
+    case 'read':
+    case 'unread':
+    case 'markread':
+    case 'markunread':
+    case 'toggleread':
+    case 'readtoggle':
+      return 'toggleRead';
+    case 'star':
+    case 'starred':
+    case 'flag':
+    case 'toggleflag':
+    case 'togglestar':
+      return 'toggleFlag';
+    case 'snooze':
+      return 'snooze';
+    case 'none':
+    case 'off':
+    case 'disabled':
+      return null;
+    default:
+      return fallback;
+  }
+}
+
+/** Converts the raw stored swipe preference object into canonical actions with safe defaults. */
+export function resolveSwipePrefs(raw: unknown): SwipePrefs {
+  if (!raw || typeof raw !== 'object') return DEFAULT_SWIPE_PREFS;
+  const record = raw as Record<string, unknown>;
+  return {
+    left: normalizeSwipeAction(record.left, DEFAULT_SWIPE_PREFS.left),
+    right: normalizeSwipeAction(record.right, DEFAULT_SWIPE_PREFS.right),
+  };
+}
+
+/** Short verb phrase used in helper copy, e.g. "archive". */
+export function swipeActionVerb(action: ThreadAction | null): string | null {
+  switch (action) {
+    case 'archive':
+      return 'archive';
+    case 'trash':
+      return 'delete';
+    case 'toggleRead':
+      return 'mark read or unread';
+    case 'toggleFlag':
+      return 'star';
+    case 'snooze':
+      return 'snooze';
+    default:
+      return null;
+  }
+}
+
 export interface ThreadCardProps {
   thread: Thread;
   onPress: (thread: Thread) => void;
@@ -39,22 +105,214 @@ export interface ThreadCardProps {
   onLongPress?: (thread: Thread) => void;
   selected?: boolean;
   selectionMode?: boolean;
+  /** Action fired when the row is swiped to the left. `null` disables the gesture. Defaults to archive. */
+  swipeLeft?: ThreadAction | null;
+  /** Action fired when the row is swiped to the right. `null` disables the gesture. Defaults to read toggle. */
+  swipeRight?: ThreadAction | null;
+  /** Called when a horizontal swipe begins; lets the parent refresh swipe preferences. */
+  onSwipeStart?: () => void;
+  /** Show the recipients instead of the sender (Sent view). */
+  recipientMode?: boolean;
 }
 
-const CATEGORY_LABELS: Record<string, string> = {
-  PRIMARY: 'Primary',
-  UPDATES: 'Updates',
-  SOCIAL: 'Social',
-  PROMOTIONS: 'Promotions',
-  FORUMS: 'Forums',
-};
+export interface DraftRowProps {
+  draft: Draft;
+  onPress: (draft: Draft) => void;
+  onDelete: (draft: Draft) => void;
+  onSwipeStart?: () => void;
+}
 
-function getTwoLetterInitials(name: string, address?: string): string {
+interface SwipeActionSpec {
+  key: string;
+  label: string;
+  color: string;
+  Icon: any;
+}
+
+const ORANGE = colors.secondaryAccent;
+const SWIPE_THRESHOLD = 96;
+const SWIPE_MAX = 132;
+const AVATAR_SIZE = 36;
+
+function twoLetterInitials(name: string, address?: string): string {
   const init = initialsFor(name || address || 'QM');
   if (init.length >= 2) return init.slice(0, 2);
   const raw = (name || address || 'QM').replace(/[^a-zA-Z0-9]/g, '');
   if (raw.length >= 2) return raw.slice(0, 2).toUpperCase();
   return (raw + 'M').slice(0, 2).toUpperCase();
+}
+
+function shortParticipant(value: string): string {
+  const trimmed = value.trim();
+  const angle = trimmed.indexOf('<');
+  if (angle > 0) {
+    const name = trimmed.slice(0, angle).replace(/["']/g, '').trim();
+    return name || trimmed;
+  }
+  return trimmed;
+}
+
+function recipientLabel(thread: Thread, senderAddress: string, fallback: string): string {
+  const sender = senderAddress.toLowerCase();
+  const others = (thread.participants ?? [])
+    .filter((entry) => !(sender && entry.toLowerCase().includes(sender)))
+    .map(shortParticipant)
+    .filter((entry) => entry.length > 0);
+  if (others.length === 0) return fallback;
+  const head = others.slice(0, 2).join(', ');
+  return `To: ${head}${others.length > 2 ? ` +${others.length - 2}` : ''}`;
+}
+
+function draftSnippet(body: string): string {
+  return (body ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+function specFor(action: ThreadAction | null, thread: Thread): SwipeActionSpec | null {
+  switch (action) {
+    case 'archive':
+      return { key: 'archive', label: 'Archive', color: colors.success, Icon: Archive };
+    case 'trash':
+      return { key: 'trash', label: 'Trash', color: colors.danger, Icon: Trash2 };
+    case 'toggleRead':
+      return {
+        key: 'toggleRead',
+        label: thread.unread ? 'Read' : 'Unread',
+        color: ORANGE,
+        Icon: Mail,
+      };
+    case 'toggleFlag':
+      return {
+        key: 'toggleFlag',
+        label: thread.flagged ? 'Unstar' : 'Star',
+        color: colors.accent,
+        Icon: Star,
+      };
+    case 'snooze':
+      return { key: 'snooze', label: 'Snooze', color: colors.accent, Icon: Clock };
+    default:
+      return null;
+  }
+}
+
+function settle(value: any): void {
+  rn.Animated.spring(value, {
+    toValue: 0,
+    useNativeDriver: true,
+    bounciness: 0,
+    speed: 18,
+  }).start();
+}
+
+interface SwipeRowProps {
+  /** Spec revealed while the row is dragged to the left. */
+  leftAction: SwipeActionSpec | null;
+  /** Spec revealed while the row is dragged to the right. */
+  rightAction: SwipeActionSpec | null;
+  onTrigger: (key: string) => void;
+  onSwipeStart?: () => void;
+  disabled?: boolean;
+  resetKey: string;
+  children: React.ReactNode;
+}
+
+function SwipeRow({
+  leftAction,
+  rightAction,
+  onTrigger,
+  onSwipeStart,
+  disabled = false,
+  resetKey,
+  children,
+}: SwipeRowProps): React.ReactNode {
+  const translateX = useRef(new rn.Animated.Value(0)).current;
+  const latest = useRef({ leftAction, rightAction, onTrigger, onSwipeStart, disabled });
+  latest.current = { leftAction, rightAction, onTrigger, onSwipeStart, disabled };
+
+  useEffect(() => {
+    translateX.setValue(0);
+  }, [resetKey, translateX]);
+
+  const responder = useMemo(
+    () =>
+      rn.PanResponder.create({
+        onMoveShouldSetPanResponder: (_event: any, gesture: any) => {
+          const state = latest.current;
+          if (state.disabled) return false;
+          if (Math.abs(gesture.dx) < 12 || Math.abs(gesture.dx) <= Math.abs(gesture.dy)) return false;
+          return gesture.dx > 0 ? state.rightAction !== null : state.leftAction !== null;
+        },
+        onPanResponderGrant: () => {
+          const callback = latest.current.onSwipeStart;
+          if (callback) callback();
+        },
+        onPanResponderMove: (_event: any, gesture: any) => {
+          const state = latest.current;
+          let dx: number = gesture.dx;
+          if (dx > 0 && !state.rightAction) dx = 0;
+          if (dx < 0 && !state.leftAction) dx = 0;
+          translateX.setValue(Math.max(-SWIPE_MAX, Math.min(SWIPE_MAX, dx)));
+        },
+        onPanResponderRelease: (_event: any, gesture: any) => {
+          const state = latest.current;
+          if (gesture.dx >= SWIPE_THRESHOLD && state.rightAction) {
+            state.onTrigger(state.rightAction.key);
+          } else if (gesture.dx <= -SWIPE_THRESHOLD && state.leftAction) {
+            state.onTrigger(state.leftAction.key);
+          }
+          settle(translateX);
+        },
+        onPanResponderTerminate: () => settle(translateX),
+      }),
+    [translateX],
+  );
+
+  const rightOpacity = translateX.interpolate({
+    inputRange: [0, 24],
+    outputRange: [0, 1],
+    extrapolate: 'clamp',
+  });
+  const leftOpacity = translateX.interpolate({
+    inputRange: [-24, 0],
+    outputRange: [1, 0],
+    extrapolate: 'clamp',
+  });
+
+  return (
+    <View style={styles.swipeShell}>
+      {rightAction ? (
+        <rn.Animated.View
+          pointerEvents="none"
+          style={[
+            styles.swipeLayer,
+            styles.swipeLayerStart,
+            { backgroundColor: rightAction.color, opacity: rightOpacity },
+          ]}
+        >
+          <rightAction.Icon size={20} color={colors.text} />
+          <Text style={styles.swipeLabel}>{rightAction.label}</Text>
+        </rn.Animated.View>
+      ) : null}
+      {leftAction ? (
+        <rn.Animated.View
+          pointerEvents="none"
+          style={[
+            styles.swipeLayer,
+            styles.swipeLayerEnd,
+            { backgroundColor: leftAction.color, opacity: leftOpacity },
+          ]}
+        >
+          <Text style={styles.swipeLabel}>{leftAction.label}</Text>
+          <leftAction.Icon size={20} color={colors.text} />
+        </rn.Animated.View>
+      ) : null}
+      <rn.Animated.View
+        style={[styles.swipeContent, { transform: [{ translateX }] }]}
+        {...responder.panHandlers}
+      >
+        {children}
+      </rn.Animated.View>
+    </View>
+  );
 }
 
 export function ThreadCard({
@@ -64,458 +322,359 @@ export function ThreadCard({
   onLongPress,
   selected = false,
   selectionMode = false,
+  swipeLeft = 'archive',
+  swipeRight = 'toggleRead',
+  onSwipeStart,
+  recipientMode = false,
 }: ThreadCardProps): React.ReactNode {
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const translateX = useRef(new rn.Animated.Value(0)).current;
-  const actionRef = useRef(onAction);
-
-  useEffect(() => {
-    actionRef.current = onAction;
-  }, [onAction]);
-
-  useEffect(() => {
-    translateX.setValue(0);
-    setActionsOpen(false);
-  }, [thread.threadId, translateX]);
-
-  const settle = () => {
-    rn.Animated.spring(translateX, {
-      toValue: 0,
-      useNativeDriver: true,
-      bounciness: 0,
-      speed: 18,
-    }).start();
-  };
-
-  const responder = useMemo(
-    () =>
-      rn.PanResponder.create({
-        onMoveShouldSetPanResponder: (_event: any, gesture: any) =>
-          !selectionMode && Math.abs(gesture.dx) > 10 && Math.abs(gesture.dx) > Math.abs(gesture.dy),
-        onPanResponderMove: (_event: any, gesture: any) => {
-          if (selectionMode) return;
-          translateX.setValue(Math.max(-150, Math.min(150, gesture.dx)));
-        },
-        onPanResponderRelease: (_event: any, gesture: any) => {
-          if (selectionMode) {
-            settle();
-            return;
-          }
-          if (gesture.dx > 96) {
-            actionRef.current('archive', thread);
-            settle();
-            return;
-          }
-          if (gesture.dx < -96) {
-            actionRef.current('trash', thread);
-            settle();
-            return;
-          }
-          settle();
-        },
-        onPanResponderTerminate: settle,
-      }),
-    [thread, translateX, selectionMode],
-  );
-
   const senderName = threadSenderName(thread);
   const senderAddress = threadSenderAddress(thread);
+  const displayName = recipientMode
+    ? recipientLabel(thread, senderAddress, senderName)
+    : senderName;
   const phishing = phishingKindOf(thread.phishingVerdict);
-  const risk = riskScoreOf(thread);
-  const messages = threadMessages(thread);
-  const attachmentCount = messages.reduce(
-    (total: number, message: Message) => total + (message.attachments?.length ?? 0),
-    0,
+  const risky = phishing === 'phishing' || phishing === 'suspicious';
+  const riskColor = phishing === 'phishing' ? colors.security.phishing : colors.security.suspicious;
+  const hasAttachment = threadMessages(thread).some(
+    (message: Message) => (message.attachments?.length ?? 0) > 0,
   );
-  const attachmentBytes = messages.reduce(
-    (total: number, message: Message) =>
-      total +
-      (message.attachments ?? []).reduce(
-        (sum: number, attachment: MessageAttachment) => sum + attachmentSizeOf(attachment),
-        0,
-      ),
-    0,
+  const snoozedAt = thread.folder === 'SNOOZED' && thread.snoozedUntil ? thread.snoozedUntil : null;
+  const unread = thread.unread;
+
+  const trigger = (key: string) => onAction(key as ThreadAction, thread);
+
+  return (
+    <SwipeRow
+      leftAction={specFor(swipeLeft, thread)}
+      rightAction={specFor(swipeRight, thread)}
+      onTrigger={trigger}
+      onSwipeStart={onSwipeStart}
+      disabled={selectionMode}
+      resetKey={thread.threadId}
+    >
+      <TouchableOpacity
+        activeOpacity={0.85}
+        onPress={() => onPress(thread)}
+        onLongPress={() => {
+          if (onLongPress) onLongPress(thread);
+        }}
+        delayLongPress={260}
+        accessibilityRole="button"
+        accessibilityLabel={`${selected ? 'Selected. ' : ''}${unread ? 'Unread. ' : ''}${displayName}. ${thread.subject}`}
+        accessibilityHint="Tap to open, long press to select, swipe for quick actions"
+        accessibilityActions={[
+          { name: 'archive', label: 'Archive' },
+          { name: 'trash', label: 'Trash' },
+          { name: 'snooze', label: 'Snooze' },
+          { name: 'flag', label: thread.flagged ? 'Unstar' : 'Star' },
+          { name: 'read', label: unread ? 'Mark as read' : 'Mark as unread' },
+        ]}
+        onAccessibilityAction={(event: any) => {
+          const name = event.nativeEvent.actionName;
+          if (name === 'archive') onAction('archive', thread);
+          else if (name === 'trash') onAction('trash', thread);
+          else if (name === 'snooze') onAction('snooze', thread);
+          else if (name === 'flag') onAction('toggleFlag', thread);
+          else if (name === 'read') onAction('toggleRead', thread);
+        }}
+        style={[styles.card, selected && styles.cardSelected]}
+      >
+        <View style={styles.gutter}>{unread ? <View style={styles.unreadDot} /> : null}</View>
+
+        {selectionMode ? (
+          <View
+            style={[
+              styles.avatar,
+              selected ? styles.selectedAvatar : styles.unselectedAvatar,
+            ]}
+          >
+            {selected ? <Check size={18} color={colors.textInverse} /> : null}
+          </View>
+        ) : (
+          <View
+            style={[
+              styles.avatar,
+              { backgroundColor: avatarColor(senderAddress || senderName) },
+            ]}
+          >
+            <Text style={styles.avatarText}>{twoLetterInitials(senderName, senderAddress)}</Text>
+          </View>
+        )}
+
+        <View style={styles.content}>
+          <View style={styles.lineOne}>
+            <Text
+              style={[styles.sender, unread && styles.senderUnread]}
+              numberOfLines={1}
+            >
+              {displayName}
+            </Text>
+            {thread.messageCount > 1 ? (
+              <Text style={styles.count}>{thread.messageCount}</Text>
+            ) : null}
+            <View style={styles.flexSpacer} />
+            {risky ? (
+              <View style={styles.inlineIcon}>
+                <ShieldAlert size={13} color={riskColor} />
+              </View>
+            ) : null}
+            {snoozedAt ? (
+              <View style={styles.inlineIcon}>
+                <Clock size={12} color={ORANGE} />
+              </View>
+            ) : null}
+            <Text
+              style={[
+                styles.time,
+                unread && styles.timeUnread,
+                snoozedAt ? { color: ORANGE } : null,
+              ]}
+              numberOfLines={1}
+            >
+              {formatMailDate(snoozedAt ?? thread.lastMessageAt)}
+            </Text>
+          </View>
+
+          <Text style={[styles.subject, unread && styles.subjectUnread]} numberOfLines={1}>
+            {thread.subject || '(no subject)'}
+          </Text>
+
+          <View style={styles.lineThree}>
+            <Text style={styles.snippet} numberOfLines={1}>
+              {thread.snippet || 'No preview text'}
+            </Text>
+            {hasAttachment ? (
+              <View style={styles.inlineIcon}>
+                <Paperclip size={13} color={colors.muted} />
+              </View>
+            ) : null}
+            <TouchableOpacity
+              onPress={() => onAction('toggleFlag', thread)}
+              disabled={selectionMode}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              style={styles.starToggle}
+              accessibilityRole="button"
+              accessibilityLabel={thread.flagged ? 'Remove star' : 'Star conversation'}
+            >
+              <Star
+                size={15}
+                color={thread.flagged ? ORANGE : colors.textDisabled}
+                fill={thread.flagged ? ORANGE : 'transparent'}
+              />
+            </TouchableOpacity>
+          </View>
+        </View>
+        <View style={styles.separator} />
+      </TouchableOpacity>
+    </SwipeRow>
   );
-  const snoozed = thread.folder === 'SNOOZED' && thread.snoozedUntil ? thread.snoozedUntil : null;
-  const participantCount = Math.max(thread.participants?.length ?? 0, thread.messageCount ?? 1);
+}
 
-  const phishingColor =
-    phishing === 'phishing'
-      ? colors.security.phishing
-      : phishing === 'suspicious'
-        ? colors.security.suspicious
-        : phishing === 'legitimate'
-          ? colors.security.legitimate
-          : colors.security.neutral;
-
-  const ShieldIcon =
-    phishing === 'phishing' || phishing === 'suspicious'
-      ? ShieldAlert
-      : phishing === 'legitimate'
-        ? ShieldCheck
-        : Shield;
-
-  const shieldLabel =
-    phishing === 'legitimate'
-      ? 'SAFE'
-      : phishing === 'suspicious'
-        ? `SUSPICIOUS ${risk}`
-        : phishing === 'phishing'
-          ? 'PHISHING'
-          : 'SECURE';
-
-  const categoryColor = colors.categories[thread.category] ?? colors.accent;
-
-  const runAction = (action: ThreadAction) => {
-    setActionsOpen(false);
-    onAction(action, thread);
-  };
-
-  const handleCardPress = () => {
-    onPress(thread);
-  };
-
-  const handleCardLongPress = () => {
-    if (onLongPress) {
-      onLongPress(thread);
-    } else {
-      setActionsOpen((open) => !open);
-    }
+export function DraftRow({
+  draft,
+  onPress,
+  onDelete,
+  onSwipeStart,
+}: DraftRowProps): React.ReactNode {
+  const recipients = (draft.to ?? []).map(shortParticipant).filter((entry) => entry.length > 0);
+  const recipientText = recipients.length > 0 ? recipients.join(', ') : 'No recipient';
+  const snippet = draftSnippet(draft.body);
+  const deleteSpec: SwipeActionSpec = {
+    key: 'delete',
+    label: 'Delete',
+    color: colors.danger,
+    Icon: Trash2,
   };
 
   return (
-    <View style={styles.shell}>
-      {!selectionMode ? (
-        <>
-          <View style={[styles.swipeHint, styles.swipeArchive]}>
-            <Archive size={16} color={colors.success} />
-            <Text style={[styles.swipeLabel, { color: colors.success }]}>ARCHIVE</Text>
-          </View>
-          <View style={[styles.swipeHint, styles.swipeTrash]}>
-            <Text style={[styles.swipeLabel, { color: colors.danger }]}>TRASH</Text>
-            <Trash2 size={16} color={colors.danger} />
-          </View>
-        </>
-      ) : null}
-
-      <rn.Animated.View
-        style={{ transform: [{ translateX: selectionMode ? 0 : translateX }] }}
-        {...responder.panHandlers}
+    <SwipeRow
+      leftAction={deleteSpec}
+      rightAction={deleteSpec}
+      onTrigger={() => onDelete(draft)}
+      onSwipeStart={onSwipeStart}
+      resetKey={draft.draftId}
+    >
+      <TouchableOpacity
+        activeOpacity={0.85}
+        onPress={() => onPress(draft)}
+        accessibilityRole="button"
+        accessibilityLabel={`Draft to ${recipientText}. ${draft.subject || 'No subject'}`}
+        accessibilityHint="Tap to continue editing, swipe to delete"
+        accessibilityActions={[{ name: 'delete', label: 'Delete draft' }]}
+        onAccessibilityAction={(event: any) => {
+          if (event.nativeEvent.actionName === 'delete') onDelete(draft);
+        }}
+        style={styles.card}
       >
-        <TouchableOpacity
-          activeOpacity={0.82}
-          onPress={handleCardPress}
-          onLongPress={handleCardLongPress}
-          delayLongPress={260}
-          accessibilityRole="button"
-          accessibilityLabel={`${selected ? 'Selected. ' : ''}${thread.unread ? 'Unread. ' : ''}${senderName}. ${thread.subject}`}
-          accessibilityHint="Tap to view or select, swipe right to archive, swipe left to trash, long press to select"
-          accessibilityActions={[
-            { name: 'archive', label: 'Archive' },
-            { name: 'trash', label: 'Trash' },
-            { name: 'snooze', label: 'Snooze' },
-            { name: 'flag', label: thread.flagged ? 'Unstar' : 'Star' },
-          ]}
-          onAccessibilityAction={(event: any) => {
-            const name = event.nativeEvent.actionName;
-            if (name === 'archive') runAction('archive');
-            else if (name === 'trash') runAction('trash');
-            else if (name === 'snooze') runAction('snooze');
-            else if (name === 'flag') runAction('toggleFlag');
-          }}
-          style={[
-            styles.card,
-            thread.unread && styles.cardUnread,
-            selected && styles.cardSelected,
-          ]}
-        >
-          {thread.unread ? <View style={styles.unreadEdge} /> : null}
-
-          <View style={styles.row}>
-            {selectionMode ? (
-              <View style={styles.selectionIndicator}>
-                {selected ? (
-                  <CircleCheck size={22} color={colors.accent} fill={colors.accent} />
-                ) : (
-                  <Circle size={22} color={colors.muted} />
-                )}
-              </View>
-            ) : null}
-
-            <View
-              style={[
-                styles.avatar,
-                { backgroundColor: avatarColor(senderAddress || senderName) },
-              ]}
-            >
-              <Text style={styles.avatarText}>
-                {getTwoLetterInitials(senderName, senderAddress)}
-              </Text>
-            </View>
-
-            <View style={styles.content}>
-              <View style={styles.topRow}>
-                <View style={styles.senderWrap}>
-                  {thread.unread ? <View style={styles.unreadDot} /> : null}
-                  <Text
-                    style={[styles.sender, thread.unread && styles.senderUnread]}
-                    numberOfLines={1}
-                  >
-                    {senderName}
-                  </Text>
-                  {participantCount > 1 ? (
-                    <View style={styles.participantBadge}>
-                      <Users size={10} color={colors.textSecondary} />
-                      <Text style={styles.participantCountText}>{participantCount}</Text>
-                    </View>
-                  ) : null}
-                </View>
-
-                <View style={styles.topRightWrap}>
-                  <View
-                    style={[
-                      styles.shieldBadge,
-                      { borderColor: `${phishingColor}44`, backgroundColor: `${phishingColor}12` },
-                    ]}
-                  >
-                    <ShieldIcon size={10} color={phishingColor} />
-                    <Text style={[styles.shieldLabel, { color: phishingColor }]}>
-                      {shieldLabel}
-                    </Text>
-                  </View>
-                  <Text style={styles.time}>{formatMailDate(thread.lastMessageAt)}</Text>
-                  <TouchableOpacity
-                    onPress={() => runAction('toggleFlag')}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    style={styles.starToggle}
-                    accessibilityRole="button"
-                    accessibilityLabel={thread.flagged ? 'Unstar thread' : 'Star thread'}
-                  >
-                    <Star
-                      size={15}
-                      color={thread.flagged ? colors.warning : colors.muted}
-                      fill={thread.flagged ? colors.warning : 'transparent'}
-                    />
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-              <Text style={[styles.subject, thread.unread && styles.subjectUnread]} numberOfLines={1}>
-                {thread.subject || '(no subject)'}
-              </Text>
-              <Text style={styles.snippet} numberOfLines={2}>
-                {thread.snippet || 'No preview text.'}
-              </Text>
-
-              <View style={styles.metaRow}>
-                <View
-                  style={[
-                    styles.categoryChip,
-                    {
-                      backgroundColor: `${categoryColor}18`,
-                      borderColor: `${categoryColor}44`,
-                    },
-                  ]}
-                >
-                  <View style={[styles.categoryDot, { backgroundColor: categoryColor }]} />
-                  <Text style={[styles.categoryChipText, { color: categoryColor }]}>
-                    {CATEGORY_LABELS[thread.category] ?? thread.category}
-                  </Text>
-                </View>
-
-                {attachmentCount > 0 ? (
-                  <View style={styles.metaChip}>
-                    <Mail size={11} color={colors.textSecondary} />
-                    <Text style={styles.metaChipText}>
-                      {attachmentCount} FILE{attachmentCount > 1 ? 'S' : ''} {formatBytes(attachmentBytes)}
-                    </Text>
-                  </View>
-                ) : null}
-
-                {snoozed ? (
-                  <View style={styles.metaChip}>
-                    <Clock size={11} color={colors.warning} />
-                    <Text style={[styles.metaChipText, { color: colors.warning }]}>
-                      {formatMailDate(snoozed)}
-                    </Text>
-                  </View>
-                ) : null}
-
-                <View style={styles.metaSpacer} />
-
-                {!selectionMode ? (
-                  <TouchableOpacity
-                    onPress={() => setActionsOpen((open) => !open)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityRole="button"
-                    accessibilityLabel={actionsOpen ? 'Hide message actions' : 'Show message actions'}
-                  >
-                    <Text style={styles.actionsToggle}>{actionsOpen ? 'HIDE' : 'ACTIONS'}</Text>
-                  </TouchableOpacity>
-                ) : null}
-              </View>
-
-              {actionsOpen && !selectionMode ? (
-                <View style={styles.actionRail}>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('archive')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Archive thread"
-                  >
-                    <Archive size={14} color={colors.success} />
-                    <Text style={[styles.actionLabel, { color: colors.success }]}>Archive</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('trash')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Move to trash"
-                  >
-                    <Trash2 size={14} color={colors.danger} />
-                    <Text style={[styles.actionLabel, { color: colors.danger }]}>Trash</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('snooze')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Snooze thread"
-                  >
-                    <Clock size={14} color={colors.warning} />
-                    <Text style={[styles.actionLabel, { color: colors.warning }]}>Snooze</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('toggleFlag')}
-                    accessibilityRole="button"
-                    accessibilityLabel={thread.flagged ? 'Remove star' : 'Star thread'}
-                  >
-                    <Star
-                      size={14}
-                      color={colors.warning}
-                      fill={thread.flagged ? colors.warning : 'transparent'}
-                    />
-                    <Text style={[styles.actionLabel, { color: colors.warning }]}>
-                      {thread.flagged ? 'Unstar' : 'Star'}
-                    </Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.actionButton}
-                    onPress={() => runAction('toggleRead')}
-                    accessibilityRole="button"
-                    accessibilityLabel={thread.unread ? 'Mark as read' : 'Mark as unread'}
-                  >
-                    <Mail size={14} color={colors.accent} />
-                    <Text style={[styles.actionLabel, { color: colors.accent }]}>
-                      {thread.unread ? 'Read' : 'Unread'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              ) : null}
-            </View>
+        <View style={styles.gutter} />
+        <View style={[styles.avatar, styles.draftAvatar]}>
+          <FileText size={17} color={colors.muted} />
+        </View>
+        <View style={styles.content}>
+          <View style={styles.lineOne}>
+            <Text style={[styles.sender, styles.senderUnread]} numberOfLines={1}>
+              {recipientText}
+            </Text>
+            <View style={styles.flexSpacer} />
+            <Text style={styles.time} numberOfLines={1}>
+              {formatMailDate(draft.updatedAt)}
+            </Text>
           </View>
-        </TouchableOpacity>
-      </rn.Animated.View>
-    </View>
+          <Text style={styles.subject} numberOfLines={1}>
+            {draft.subject || '(no subject)'}
+          </Text>
+          <View style={styles.lineThree}>
+            <Text style={styles.draftTag}>Draft</Text>
+            <Text style={styles.snippet} numberOfLines={1}>
+              {snippet || 'No content yet'}
+            </Text>
+          </View>
+        </View>
+        <View style={styles.separator} />
+      </TouchableOpacity>
+    </SwipeRow>
+  );
+}
+
+const SKELETON_WIDTHS: Array<[number, string, string]> = [
+  [120, '78%', '92%'],
+  [96, '64%', '84%'],
+  [140, '88%', '70%'],
+];
+
+export function ThreadCardSkeleton({ index = 0 }: { index?: number }): React.ReactNode {
+  const pulse = useRef(new rn.Animated.Value(0.45)).current;
+
+  useEffect(() => {
+    const loop = rn.Animated.loop(
+      rn.Animated.sequence([
+        rn.Animated.timing(pulse, { toValue: 1, duration: 700, useNativeDriver: true }),
+        rn.Animated.timing(pulse, { toValue: 0.45, duration: 700, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulse]);
+
+  const widths = SKELETON_WIDTHS[index % SKELETON_WIDTHS.length] ?? SKELETON_WIDTHS[0]!;
+
+  return (
+    <rn.Animated.View style={[styles.card, { opacity: pulse }]} accessibilityElementsHidden>
+      <View style={styles.gutter} />
+      <View style={[styles.avatar, styles.skeletonBlock]} />
+      <View style={styles.content}>
+        <View style={styles.lineOne}>
+          <View style={[styles.skeletonBar, { width: widths[0] }]} />
+          <View style={styles.flexSpacer} />
+          <View style={[styles.skeletonBar, { width: 36 }]} />
+        </View>
+        <View style={[styles.skeletonBar, { width: widths[1], marginTop: 8 }]} />
+        <View style={[styles.skeletonBar, { width: widths[2], marginTop: 8 }]} />
+      </View>
+    </rn.Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
-  shell: {
+  skeletonBlock: {
+    backgroundColor: colors.surfaceElevated,
+  },
+  skeletonBar: {
+    height: 10,
+    borderRadius: radii.sm,
+    backgroundColor: colors.surfaceElevated,
+  },
+  swipeShell: {
     backgroundColor: colors.background,
   },
-  swipeHint: {
+  swipeLayer: {
     position: 'absolute',
     top: 0,
     bottom: 0,
+    left: 0,
+    right: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.base,
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
   },
-  swipeArchive: {
-    left: 0,
+  swipeLayerStart: {
+    justifyContent: 'flex-start',
   },
-  swipeTrash: {
-    right: 0,
+  swipeLayerEnd: {
+    justifyContent: 'flex-end',
   },
   swipeLabel: {
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wider,
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.bold,
+  },
+  swipeContent: {
+    backgroundColor: colors.background,
   },
   card: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
     backgroundColor: colors.background,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-    paddingVertical: spacing.md,
-    paddingLeft: spacing.base,
-    paddingRight: spacing.md,
-  },
-  cardUnread: {
-    backgroundColor: colors.surface,
+    paddingVertical: 10,
+    paddingRight: 14,
   },
   cardSelected: {
     backgroundColor: colors.surfaceActive,
   },
-  unreadEdge: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: 3,
+  gutter: {
+    width: 16,
+    alignItems: 'center',
+    paddingTop: 6,
+  },
+  unreadDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.full,
     backgroundColor: colors.accent,
   },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: spacing.md,
-  },
-  selectionIndicator: {
-    paddingTop: spacing.xs,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
   avatar: {
-    width: 38,
-    height: 38,
+    width: AVATAR_SIZE,
+    height: AVATAR_SIZE,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 1,
+    marginRight: 10,
   },
   avatarText: {
-    color: '#FFFFFF',
+    color: colors.text,
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.heavy,
     letterSpacing: typography.letterSpacing.wide,
+  },
+  selectedAvatar: {
+    backgroundColor: colors.accent,
+  },
+  unselectedAvatar: {
+    borderWidth: 1.5,
+    borderColor: colors.muted,
+  },
+  draftAvatar: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   content: {
     flex: 1,
     minWidth: 0,
   },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  senderWrap: {
+  lineOne: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-    flex: 1,
-    minWidth: 0,
   },
-  unreadDot: {
-    width: 7,
-    height: 7,
-    borderRadius: radii.full,
-    backgroundColor: colors.accent,
+  flexSpacer: {
+    flex: 1,
   },
   sender: {
     color: colors.textSecondary,
-    fontSize: typography.fontSizes.sm,
+    fontSize: typography.fontSizes.base,
+    lineHeight: 20,
     fontWeight: typography.fontWeights.medium,
     flexShrink: 1,
   },
@@ -523,131 +682,61 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontWeight: typography.fontWeights.bold,
   },
-  participantBadge: {
-    flexDirection: 'row',
+  count: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.medium,
+  },
+  inlineIcon: {
+    justifyContent: 'center',
     alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  participantCountText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-  },
-  topRightWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  shieldBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: radii.full,
-    borderWidth: 1,
-  },
-  shieldLabel: {
-    fontSize: 9,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wide,
   },
   time: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
   },
-  starToggle: {
-    padding: 2,
-    marginLeft: 2,
+  timeUnread: {
+    color: colors.accent,
+    fontWeight: typography.fontWeights.semibold,
   },
   subject: {
     color: colors.textSecondary,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.medium,
-    marginTop: 2,
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: typography.fontWeights.regular,
+    marginTop: 1,
   },
   subjectUnread: {
     color: colors.text,
-    fontWeight: typography.fontWeights.bold,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  lineThree: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    marginTop: 1,
   },
   snippet: {
+    flex: 1,
     color: colors.muted,
     fontSize: typography.fontSizes.sm,
     lineHeight: typography.lineHeights.sm,
-    marginTop: 2,
   },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-    marginTop: spacing.sm,
+  starToggle: {
+    paddingLeft: 2,
   },
-  metaSpacer: {
-    flex: 1,
-  },
-  categoryChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radii.full,
-    borderWidth: 1,
-  },
-  categoryDot: {
-    width: 5,
-    height: 5,
-    borderRadius: radii.full,
-  },
-  categoryChipText: {
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  metaChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  metaChipText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.medium,
-  },
-  actionsToggle: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wider,
-  },
-  actionRail: {
-    flexDirection: 'row',
-    marginTop: spacing.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-    paddingTop: spacing.sm,
-    gap: spacing.xs,
-  },
-  actionButton: {
-    flex: 1,
-    alignItems: 'center',
-    gap: 3,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.sm,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  actionLabel: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.tiny,
+  draftTag: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.sm,
+    lineHeight: typography.lineHeights.sm,
     fontWeight: typography.fontWeights.semibold,
+  },
+  separator: {
+    position: 'absolute',
+    left: 16 + AVATAR_SIZE + 10,
+    right: 0,
+    bottom: 0,
+    height: 1,
+    backgroundColor: colors.borderSubtle,
   },
 });

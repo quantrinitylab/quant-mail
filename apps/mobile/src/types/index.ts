@@ -353,7 +353,10 @@ export type RootStackParamList = {
         inReplyTo?: string;
         subject?: string;
         to?: string[];
+        cc?: string[];
         body?: string;
+        references?: string[];
+        mode?: 'reply' | 'replyAll' | 'forward';
       }
     | undefined;
   AccountConnect: undefined;

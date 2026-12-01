@@ -9,19 +9,25 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   AlertTriangle,
   Archive,
   ArrowLeft,
   Clock,
+  Check as MailOpen,
+  Mail,
+  RefreshCw,
+  Send as Reply,
+  Users as ReplyAll,
+  Mail as Forward,
   ShieldAlert,
   ShieldCheck,
-  Star,
   Trash2,
 } from 'lucide-react-native';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, Message, Thread } from '../types';
+import { Account, Message, Thread, ThreadPatch } from '../types';
 import { apiClient } from '../lib/api-client';
 import {
   attachmentDataUrl,
@@ -69,30 +75,36 @@ export interface ThreadScreenProps {
   route: { params: { threadId: string; subject?: string } };
 }
 
-const QUICK_REPLIES = ['Thanks, got it!', 'Sounds good', 'Will review shortly'];
+interface MenuEntry {
+  id: string;
+  label: string;
+  destructive?: boolean;
+  onPress: () => void;
+}
 
-function participantLabel(messages: Message[], address: string): string {
-  for (const message of messages) {
-    if (senderAddressOf(message).toLowerCase() === address.toLowerCase()) {
-      return senderNameOf(message);
-    }
-  }
-  return address;
+function previewOf(message: Message): string {
+  const line = (message.body ?? '')
+    .split('\n')
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  return line ?? '';
 }
 
 export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.ReactNode {
+  const insets = useSafeAreaInsets();
   const threadId = route.params.threadId;
   const [thread, setThread] = useState<Thread | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [allowRemoteImages, setAllowRemoteImages] = useState(false);
   const [blockedCounts, setBlockedCounts] = useState<Record<string, number>>({});
+  const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
   const [expandedRecipients, setExpandedRecipients] = useState<Record<string, boolean>>({});
+  const [menuOpen, setMenuOpen] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
-  const [snoozing, setSnoozing] = useState(false);
-  const [replyingTo, setReplyingTo] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
@@ -101,16 +113,20 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     let cancelled = false;
     setLoading(true);
     setError(null);
-    Promise.all([apiClient.getThread(threadId), apiClient.getAccounts().catch(() => [])])
+    Promise.all([
+      apiClient.getThread(threadId),
+      apiClient.getAccounts().catch((): Account[] => []),
+    ])
       .then(([result, accountRows]) => {
         if (cancelled) return;
-        const embedded = threadMessages(result.thread);
-        const resolved = result.messages && result.messages.length > 0 ? result.messages : embedded;
+        const resolved =
+          result.messages && result.messages.length > 0 ? result.messages : threadMessages(result.thread);
         setThread(result.thread);
         setMessages(resolved);
         setAccounts(accountRows);
+        setExpandedMessages({});
       })
-      .catch((cause) => {
+      .catch((cause: unknown) => {
         if (!cancelled) setError(errorMessage(cause));
       })
       .finally(() => {
@@ -119,44 +135,70 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     return () => {
       cancelled = true;
     };
-  }, [threadId]);
+  }, [threadId, attempt]);
+
+  const latestIndex = messages.length - 1;
 
   const blockedTotal = useMemo(
     () => Object.values(blockedCounts).reduce((sum, count) => sum + count, 0),
     [blockedCounts],
   );
 
-  const participantChips = useMemo(() => {
+  const hasHtml = messages.some((message) => Boolean(message.htmlBody));
+
+  const labelChips = useMemo(() => {
     if (!thread) return [];
-    const seen = new Set<string>();
-    const chips: Array<{ address: string; label: string }> = [];
-    const candidates = [...thread.participants, ...messages.map(senderAddressOf)];
-    for (const address of candidates) {
-      const normalized = (address ?? '').trim();
-      if (!normalized) continue;
-      const key = normalized.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      chips.push({ address: normalized, label: participantLabel(messages, normalized) });
+    const chips: Array<{ key: string; text: string; color: string }> = [
+      { key: 'folder', text: thread.folder, color: colors.textSecondary },
+    ];
+    if (thread.category) {
+      chips.push({
+        key: 'category',
+        text: thread.category,
+        color: colors.categories[thread.category] ?? colors.accent,
+      });
     }
-    return chips.slice(0, 8);
-  }, [thread, messages]);
+    if (thread.flagged) {
+      chips.push({ key: 'flag', text: 'STARRED', color: colors.warning });
+    }
+    if (thread.snoozedUntil) {
+      chips.push({
+        key: 'snooze',
+        text: `SNOOZED ${formatScheduledAt(thread.snoozedUntil).toUpperCase()}`,
+        color: colors.warning,
+      });
+    }
+    return chips;
+  }, [thread]);
 
   const noteBlocked = (messageId: string, count: number) => {
     setBlockedCounts((current) => (current[messageId] === count ? current : { ...current, [messageId]: count }));
   };
 
-  const patchThread = async (patch: {
-    unread?: boolean;
-    flagged?: boolean;
-    folder?: 'ARCHIVE' | 'TRASH' | 'INBOX';
-  }): Promise<void> => {
-    if (!thread) return;
-    setBusyAction(patch.folder ?? (patch.flagged !== undefined ? 'flag' : 'read'));
+  const isMessageExpanded = (key: string, index: number): boolean =>
+    expandedMessages[key] ?? index === latestIndex;
+
+  const toggleMessage = (key: string, index: number) => {
+    setExpandedMessages((current) => ({
+      ...current,
+      [key]: !(current[key] ?? index === latestIndex),
+    }));
+  };
+
+  const toggleRecipients = (key: string) => {
+    setExpandedRecipients((current) => ({ ...current, [key]: !current[key] }));
+  };
+
+  const applyThreadPatch = async (patch: ThreadPatch, busyKey: string, leaveThread: boolean): Promise<void> => {
+    if (!thread || busyAction !== null) return;
+    setBusyAction(busyKey);
     try {
       const updated = await apiClient.updateThread(thread.threadId, patch);
-      if (patch.folder) navigation.goBack();
-      else setThread(updated);
+      if (leaveThread) {
+        navigation.goBack();
+        return;
+      }
+      setThread((current) => (current ? { ...current, ...updated } : updated));
     } catch (cause) {
       Alert.alert('Action failed', errorMessage(cause));
     } finally {
@@ -165,17 +207,17 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   };
 
   const confirmSnooze = async (preset: SnoozePreset): Promise<void> => {
-    if (!thread || snoozing) return;
-    setSnoozing(true);
+    if (!thread || busyAction !== null) return;
+    setBusyAction('snooze');
     try {
       const updated = await apiClient.snoozeThread(thread.threadId, preset.iso);
-      setThread(updated);
+      setThread((current) => (current ? { ...current, ...updated } : updated));
       setSnoozeOpen(false);
       Alert.alert('Snoozed', `This thread returns ${preset.label.toLowerCase()}.`);
     } catch (cause) {
       Alert.alert('Snooze failed', errorMessage(cause));
     } finally {
-      setSnoozing(false);
+      setBusyAction(null);
     }
   };
 
@@ -188,11 +230,10 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     if (url.startsWith('data:')) {
       try {
         await rn.Linking.openURL(url);
-        return;
       } catch {
         Alert.alert('Preview unavailable', 'The embedded attachment cannot be opened on this device.');
-        return;
       }
+      return;
     }
     const opened = await openExternalUrl(url);
     if (!opened) Alert.alert('Attachment blocked', 'Only http and https attachment links can be opened.');
@@ -219,332 +260,390 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     const sender = last ? senderAddressOf(last) : thread.primarySender;
     if (mode === 'replyAll' && last) {
       const self = accounts.map((account) => account.email.toLowerCase());
-      const cc = Array.from(
-        new Set([
-          ...recipientListOf(last),
-          ...ccListOf(last),
-        ]),
-      ).filter((address) => address && !self.includes(address.toLowerCase()) && address.toLowerCase() !== sender.toLowerCase());
+      const cc = Array.from(new Set([...recipientListOf(last), ...ccListOf(last)])).filter(
+        (address) =>
+          address &&
+          !self.includes(address.toLowerCase()) &&
+          address.toLowerCase() !== sender.toLowerCase(),
+      );
       navigation.navigate('Compose', { ...base, to: sender ? [sender] : [], cc });
       return;
     }
     navigation.navigate('Compose', { ...base, to: sender ? [sender] : [] });
   };
 
-  const quickReply = async (body: string): Promise<void> => {
-    if (!thread || replyingTo) return;
-    const last = messages[messages.length - 1];
-    const account =
-      accounts.find((candidate) => candidate.accountId === thread.accountIds[0]) ?? accounts[0];
-    if (!last || !account) {
-      Alert.alert('Reply unavailable', 'No sender or connected account is available for this thread.');
-      return;
-    }
-    setReplyingTo(body);
-    try {
-      const payload = {
-        accountId: account.accountId,
-        from: account.email,
-        to: [senderAddressOf(last)],
-        subject: subjectWithPrefix(thread.subject, 'Re'),
-        body,
-        inReplyTo: last.messageId,
-        threadId: thread.threadId,
-        references: [...(last.references ?? []), last.messageId].filter(Boolean),
-      };
-      await apiClient.sendEmail(payload);
-      Alert.alert('Reply sent', `Sent to ${senderAddressOf(last)}.`);
-    } catch (cause) {
-      Alert.alert('Send failed', errorMessage(cause));
-    } finally {
-      setReplyingTo(null);
-    }
-  };
+  const topBar = (
+    <View style={[styles.topBar, { paddingTop: insets.top + spacing.xs }]}>
+      <TouchableOpacity
+        style={styles.topIcon}
+        onPress={() => navigation.goBack()}
+        accessibilityRole="button"
+        accessibilityLabel="Back"
+      >
+        <ArrowLeft size={22} color={colors.text} />
+      </TouchableOpacity>
+      <View style={styles.topSpacer} />
+      {thread ? (
+        <>
+          <TouchableOpacity
+            style={styles.topIcon}
+            onPress={() => void applyThreadPatch({ folder: 'ARCHIVE' }, 'archive', true)}
+            disabled={busyAction !== null}
+            accessibilityRole="button"
+            accessibilityLabel="Archive"
+          >
+            <Archive size={20} color={colors.textSecondary} />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.topIcon}
+            onPress={() => void applyThreadPatch({ folder: 'TRASH' }, 'trash', true)}
+            disabled={busyAction !== null}
+            accessibilityRole="button"
+            accessibilityLabel="Delete"
+          >
+            <Trash2 size={20} color={colors.danger} />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.topIcon}
+            onPress={() => void applyThreadPatch({ unread: !thread.unread }, 'read', false)}
+            disabled={busyAction !== null}
+            accessibilityRole="button"
+            accessibilityLabel={thread.unread ? 'Mark as read' : 'Mark as unread'}
+          >
+            {thread.unread ? (
+              <MailOpen size={20} color={colors.textSecondary} />
+            ) : (
+              <Mail size={20} color={colors.textSecondary} />
+            )}
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.topIcon}
+            onPress={() => setMenuOpen(true)}
+            disabled={busyAction !== null}
+            accessibilityRole="button"
+            accessibilityLabel="More actions"
+          >
+            <Text style={styles.moreText}>More</Text>
+          </TouchableOpacity>
+        </>
+      ) : null}
+    </View>
+  );
 
   if (loading) {
     return (
-      <View style={styles.centered}>
-        <ActivityIndicator color={colors.accent} />
-        <Text style={styles.centeredText}>Opening thread</Text>
+      <View style={styles.screen}>
+        {topBar}
+        <View style={styles.centered}>
+          <ActivityIndicator color={colors.accent} />
+          <Text style={styles.centeredText}>Opening thread</Text>
+        </View>
       </View>
     );
   }
 
   if (error || !thread) {
     return (
-      <View style={styles.centered}>
-        <AlertTriangle size={30} color={colors.warning} />
-        <Text style={styles.centeredTitle}>Thread unavailable</Text>
-        <Text style={styles.centeredText}>{error ?? 'This thread could not be found.'}</Text>
-        <TouchableOpacity style={styles.secondaryButton} onPress={navigation.goBack} accessibilityRole="button">
-          <Text style={styles.secondaryButtonText}>Back to inbox</Text>
-        </TouchableOpacity>
+      <View style={styles.screen}>
+        {topBar}
+        <View style={styles.centered}>
+          <AlertTriangle size={30} color={colors.warning} />
+          <Text style={styles.centeredTitle}>Thread unavailable</Text>
+          <Text style={styles.centeredText}>{error ?? 'This thread could not be found.'}</Text>
+          <TouchableOpacity
+            style={styles.retryButton}
+            onPress={() => setAttempt((value) => value + 1)}
+            accessibilityRole="button"
+            accessibilityLabel="Retry loading thread"
+          >
+            <RefreshCw size={14} color={colors.textInverse} />
+            <Text style={styles.retryText}>Retry</Text>
+          </TouchableOpacity>
+        </View>
       </View>
     );
   }
 
-  const phishingColor =
-    thread.phishingVerdict === 'PHISHING'
-      ? colors.security.phishing
-      : thread.phishingVerdict === 'SUSPICIOUS'
-        ? colors.security.suspicious
-        : colors.security.legitimate;
+  const riskVisible = thread.phishingVerdict === 'PHISHING' || thread.phishingVerdict === 'SUSPICIOUS';
+  const riskColor =
+    thread.phishingVerdict === 'PHISHING' ? colors.security.phishing : colors.security.suspicious;
+  const riskText = thread.phishingVerdict === 'PHISHING' ? 'Phishing risk' : 'Suspicious';
+
+  const menuEntries: MenuEntry[] = [
+    {
+      id: 'snooze',
+      label: 'Snooze',
+      onPress: () => setSnoozeOpen(true),
+    },
+    {
+      id: 'star',
+      label: thread.flagged ? 'Remove star' : 'Star',
+      onPress: () => void applyThreadPatch({ flagged: !thread.flagged }, 'flag', false),
+    },
+    {
+      id: 'read',
+      label: thread.unread ? 'Mark as read' : 'Mark as unread',
+      onPress: () => void applyThreadPatch({ unread: !thread.unread }, 'read', false),
+    },
+    ...(thread.folder !== 'INBOX'
+      ? [
+          {
+            id: 'inbox',
+            label: 'Move to inbox',
+            onPress: () => void applyThreadPatch({ folder: 'INBOX' }, 'inbox', true),
+          },
+        ]
+      : []),
+    ...(thread.folder !== 'SPAM'
+      ? [
+          {
+            id: 'spam',
+            label: 'Report spam',
+            onPress: () => void applyThreadPatch({ folder: 'SPAM' }, 'spam', true),
+          },
+        ]
+      : []),
+    {
+      id: 'trash',
+      label: 'Move to trash',
+      destructive: true,
+      onPress: () => void applyThreadPatch({ folder: 'TRASH' }, 'trash', true),
+    },
+  ];
+
+  const renderMessage = (message: Message, index: number) => {
+    const key = message.id || message.messageId || `message-${index}`;
+    const expanded = isMessageExpanded(key, index);
+    const sender = senderNameOf(message);
+    const address = senderAddressOf(message);
+    const date = messageDateOf(message);
+    const to = recipientListOf(message);
+    const cc = ccListOf(message);
+    const recipientTotal = to.length + cc.length;
+    const recipientsOpen = expandedRecipients[key] === true;
+    const badge = authBadgeOf(message);
+    const badgeColor =
+      badge.state === 'verified'
+        ? colors.security.dkimValid
+        : badge.state === 'failed'
+          ? colors.security.phishing
+          : colors.security.neutral;
+
+    return (
+      <View key={key} style={styles.messageItem}>
+        <TouchableOpacity
+          style={styles.messageRow}
+          onPress={() => toggleMessage(key, index)}
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={`${expanded ? 'Collapse' : 'Expand'} message from ${sender}`}
+        >
+          <View style={[styles.avatar, { backgroundColor: avatarColor(address || sender) }]}>
+            <Text style={styles.avatarText}>{initialsFor(sender)}</Text>
+          </View>
+          <View style={styles.identity}>
+            <View style={styles.nameLine}>
+              <Text style={styles.senderName} numberOfLines={1}>
+                {sender}
+              </Text>
+              <Text style={styles.dateText}>{formatMailDate(date)}</Text>
+            </View>
+            {expanded ? (
+              <Text style={styles.addressText} numberOfLines={1}>
+                {address}
+              </Text>
+            ) : (
+              <Text style={styles.previewText} numberOfLines={1}>
+                {previewOf(message)}
+              </Text>
+            )}
+          </View>
+        </TouchableOpacity>
+
+        {expanded ? (
+          <View style={styles.expandedBody}>
+            <TouchableOpacity
+              onPress={() => toggleRecipients(key)}
+              accessibilityRole="button"
+              accessibilityLabel={recipientsOpen ? 'Hide recipients' : 'Show recipients'}
+            >
+              <Text style={styles.recipientsText} numberOfLines={recipientsOpen ? undefined : 1}>
+                {recipientsOpen
+                  ? [
+                      `To: ${to.join(', ') || 'Undisclosed recipients'}`,
+                      cc.length > 0 ? `Cc: ${cc.join(', ')}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join('\n')
+                  : `to ${to[0] ?? 'undisclosed recipients'}${recipientTotal > 1 ? ` +${recipientTotal - 1}` : ''}`}
+              </Text>
+            </TouchableOpacity>
+
+            <View style={styles.metaRow}>
+              <Text style={styles.fullDate}>{formatFullDate(date)}</Text>
+              <View style={[styles.badge, { borderColor: badgeColor }]}>
+                {badge.state === 'failed' ? (
+                  <ShieldAlert size={11} color={badgeColor} />
+                ) : (
+                  <ShieldCheck size={11} color={badgeColor} />
+                )}
+                <Text style={[styles.badgeText, { color: badgeColor }]}>{badge.label}</Text>
+              </View>
+            </View>
+
+            <HtmlMessageView
+              html={message.htmlBody}
+              text={message.body}
+              allowRemoteImages={allowRemoteImages}
+              onBlockedImagesChange={(count) => noteBlocked(key, count)}
+            />
+
+            {message.attachments && message.attachments.length > 0 ? (
+              <View style={styles.attachmentList}>
+                {message.attachments.map((attachment, attachmentIndex) => (
+                  <View key={`${attachment.filename}-${attachmentIndex}`} style={styles.attachmentPill}>
+                    <View style={styles.attachmentInfo}>
+                      <Text style={styles.attachmentName} numberOfLines={1}>
+                        {attachment.filename}
+                      </Text>
+                      <Text style={styles.attachmentSize}>{formatBytes(attachmentSizeOf(attachment))}</Text>
+                    </View>
+                    <TouchableOpacity
+                      style={styles.attachmentAction}
+                      onPress={() => {
+                        void openAttachment(attachment);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${attachment.filename}`}
+                    >
+                      <Text style={styles.attachmentActionText}>OPEN</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
 
   return (
     <View style={styles.screen}>
-      <View style={styles.header}>
-        <TouchableOpacity
-          style={styles.headerAction}
-          onPress={navigation.goBack}
-          accessibilityRole="button"
-          accessibilityLabel="Back to inbox"
-        >
-          <ArrowLeft size={18} color={colors.text} />
-          <Text style={styles.headerLabel}>Back</Text>
-        </TouchableOpacity>
-
-        <View style={styles.headerSpacer} />
-
-        <TouchableOpacity
-          style={styles.headerIcon}
-          onPress={() => void patchThread({ folder: 'ARCHIVE' })}
-          disabled={busyAction !== null}
-          accessibilityRole="button"
-          accessibilityLabel="Archive thread"
-        >
-          <Archive size={17} color={colors.textSecondary} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.headerIcon}
-          onPress={() => void patchThread({ flagged: !thread.flagged })}
-          disabled={busyAction !== null}
-          accessibilityRole="button"
-          accessibilityLabel={thread.flagged ? 'Remove star' : 'Star thread'}
-        >
-          <Star size={17} color={thread.flagged ? colors.warning : colors.textSecondary} fill={thread.flagged ? colors.warning : 'none'} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.headerIcon}
-          onPress={() => setSnoozeOpen(true)}
-          disabled={busyAction !== null}
-          accessibilityRole="button"
-          accessibilityLabel="Snooze thread"
-        >
-          <Clock size={17} color={colors.textSecondary} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.headerIcon}
-          onPress={() => void patchThread({ folder: 'TRASH' })}
-          disabled={busyAction !== null}
-          accessibilityRole="button"
-          accessibilityLabel="Move thread to trash"
-        >
-          <Trash2 size={17} color={colors.danger} />
-        </TouchableOpacity>
-      </View>
+      {topBar}
 
       <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
         <Text style={styles.subject}>{thread.subject || '(no subject)'}</Text>
 
-        <View style={styles.chipRow}>
-          {participantChips.map((chip) => (
-            <View key={chip.address} style={styles.participantChip}>
-              <View style={[styles.chipAvatar, { backgroundColor: avatarColor(chip.address) }]}>
-                <Text style={styles.chipInitials}>{initialsFor(chip.label)}</Text>
+        {labelChips.length > 0 || riskVisible ? (
+          <View style={styles.chipRow}>
+            {labelChips.map((chip) => (
+              <View key={chip.key} style={[styles.chip, { borderColor: chip.color }]}>
+                <Text style={[styles.chipText, { color: chip.color }]} numberOfLines={1}>
+                  {chip.text}
+                </Text>
               </View>
-              <Text style={styles.chipLabel} numberOfLines={1}>
-                {chip.label}
-              </Text>
-            </View>
-          ))}
-          <View style={[styles.participantChip, styles.riskChip, { borderColor: phishingColor }]}>
-            {thread.phishingVerdict === 'PHISHING' || thread.phishingVerdict === 'SUSPICIOUS' ? (
-              <ShieldAlert size={12} color={phishingColor} />
-            ) : (
-              <ShieldCheck size={12} color={phishingColor} />
-            )}
-            <Text style={[styles.riskLabel, { color: phishingColor }]}>
-              {thread.phishingVerdict === 'PHISHING'
-                ? 'PHISHING RISK'
-                : thread.phishingVerdict === 'SUSPICIOUS'
-                  ? 'SUSPICIOUS'
-                  : 'CLEAN'}
-            </Text>
+            ))}
+            {riskVisible ? (
+              <View style={[styles.chip, { borderColor: riskColor }]}>
+                <ShieldAlert size={11} color={riskColor} />
+                <Text style={[styles.chipText, { color: riskColor }]}>{riskText}</Text>
+              </View>
+            ) : null}
           </View>
-        </View>
+        ) : null}
 
-        <View style={styles.trackerBanner}>
-          <View style={styles.trackerTop}>
-            <ShieldCheck size={18} color={colors.success} />
-            <Text style={styles.trackerTitle}>Tracker Shield</Text>
+        {hasHtml && (blockedTotal > 0 || allowRemoteImages) ? (
+          <View style={styles.imageRow}>
+            <Text style={styles.imageText}>
+              {allowRemoteImages
+                ? 'Remote images are loaded'
+                : `${blockedTotal} remote ${blockedTotal === 1 ? 'image' : 'images'} hidden`}
+            </Text>
+            <TouchableOpacity
+              onPress={() => setAllowRemoteImages((value) => !value)}
+              accessibilityRole="button"
+              accessibilityLabel={allowRemoteImages ? 'Hide remote images' : 'Load remote images'}
+            >
+              <Text style={styles.imageButtonText}>{allowRemoteImages ? 'Hide' : 'Load images'}</Text>
+            </TouchableOpacity>
           </View>
-          <Text style={styles.trackerBody}>
-            {blockedTotal === 0
-              ? 'No tracking pixels detected in this thread.'
-              : blockedTotal === 1
-                ? 'Tracker blocked: 1x1 pixel tracking stripped'
-                : `Tracker blocked: ${blockedTotal} tracking elements stripped`}
-          </Text>
-          <View style={styles.trackerToggleRow}>
-            <Text style={styles.trackerToggleLabel}>Show remote images</Text>
-            <rn.Switch
-              value={allowRemoteImages}
-              onValueChange={setAllowRemoteImages}
-              trackColor={{ false: colors.border, true: colors.accentSubtle }}
-              thumbColor={allowRemoteImages ? colors.accent : colors.muted}
-              accessibilityLabel="Show remote images"
-            />
-          </View>
-        </View>
+        ) : null}
 
         {messages.length === 0 ? (
           <Text style={styles.noMessages}>This thread has no message bodies.</Text>
         ) : (
-          messages.map((message) => {
-            const messageKey = message.id || message.messageId;
-            const badge = authBadgeOf(message);
-            const badgeColor =
-              badge.state === 'verified'
-                ? colors.security.dkimValid
-                : badge.state === 'failed'
-                  ? colors.security.phishing
-                  : colors.security.neutral;
-            const expanded = expandedRecipients[messageKey] === true;
-            const to = recipientListOf(message);
-            const cc = ccListOf(message);
-            const recipients = [...to, ...cc];
-            return (
-              <View key={messageKey} style={styles.messageCard}>
-                <View style={styles.messageHeader}>
-                  <View style={[styles.messageAvatar, { backgroundColor: avatarColor(senderAddressOf(message)) }]}>
-                    <Text style={styles.messageInitials}>{initialsFor(senderNameOf(message))}</Text>
-                  </View>
-                  <View style={styles.messageIdentity}>
-                    <Text style={styles.messageSender} numberOfLines={1}>
-                      {senderNameOf(message)}
-                    </Text>
-                    <Text style={styles.messageAddress} numberOfLines={1}>
-                      {senderAddressOf(message)}
-                    </Text>
-                  </View>
-                  <Text style={styles.messageDate}>{formatMailDate(messageDateOf(message))}</Text>
-                </View>
-
-                <View style={styles.messageMeta}>
-                  <TouchableOpacity
-                    onPress={() =>
-                      setExpandedRecipients((current) => ({
-                        ...current,
-                        [messageKey]: !expanded,
-                      }))
-                    }
-                    accessibilityRole="button"
-                    accessibilityLabel={expanded ? 'Hide recipients' : 'Show recipients'}
-                  >
-                    <Text style={styles.recipients} numberOfLines={expanded ? undefined : 1}>
-                      {expanded
-                        ? `To: ${recipients.join(', ') || 'Undisclosed recipients'}`
-                        : `to ${to[0] ?? 'me'}${recipients.length > 1 ? ` +${recipients.length - 1}` : ''}`}
-                    </Text>
-                  </TouchableOpacity>
-
-                  <View style={[styles.authBadge, { borderColor: badgeColor }]}>
-                    {badge.state === 'failed' ? (
-                      <ShieldAlert size={11} color={badgeColor} />
-                    ) : (
-                      <ShieldCheck size={11} color={badgeColor} />
-                    )}
-                    <Text style={[styles.authText, { color: badgeColor }]}>{badge.label}</Text>
-                  </View>
-                </View>
-
-                <Text style={styles.fullDate}>{formatFullDate(messageDateOf(message))}</Text>
-
-                <HtmlMessageView
-                  html={message.htmlBody}
-                  text={message.body}
-                  allowRemoteImages={allowRemoteImages}
-                  onBlockedImagesChange={(count) => noteBlocked(messageKey, count)}
-                />
-
-                {message.attachments && message.attachments.length > 0 ? (
-                  <View style={styles.attachmentList}>
-                    {message.attachments.map((attachment, index) => (
-                      <View key={`${attachment.filename}-${index}`} style={styles.attachmentPill}>
-                        <View style={styles.attachmentInfo}>
-                          <Text style={styles.attachmentName} numberOfLines={1}>
-                            {attachment.filename}
-                          </Text>
-                          <Text style={styles.attachmentSize}>{formatBytes(attachmentSizeOf(attachment))}</Text>
-                        </View>
-                        <TouchableOpacity
-                          style={styles.attachmentAction}
-                          onPress={() => {
-                            void openAttachment(attachment);
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Open ${attachment.filename}`}
-                        >
-                          <Text style={styles.attachmentActionText}>VIEW</Text>
-                        </TouchableOpacity>
-                      </View>
-                    ))}
-                  </View>
-                ) : null}
-              </View>
-            );
-          })
+          messages.map((message, index) => renderMessage(message, index))
         )}
       </ScrollView>
 
-      <View style={styles.actionBar}>
-        <View style={styles.replyRow}>
-          <TouchableOpacity
-            style={styles.replyButton}
-            onPress={() => composeFromThread('reply')}
-            accessibilityRole="button"
-            accessibilityLabel="Reply"
-          >
-            <Text style={styles.replyLabel}>Reply</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.replyButton}
-            onPress={() => composeFromThread('replyAll')}
-            accessibilityRole="button"
-            accessibilityLabel="Reply all"
-          >
-            <Text style={styles.replyLabel}>Reply All</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.replyButton}
-            onPress={() => composeFromThread('forward')}
-            accessibilityRole="button"
-            accessibilityLabel="Forward"
-          >
-            <Text style={styles.replyLabel}>Forward</Text>
-          </TouchableOpacity>
-        </View>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.quickRow}>
-          {QUICK_REPLIES.map((reply) => (
-            <TouchableOpacity
-              key={reply}
-              style={[styles.quickPill, replyingTo === reply && styles.quickPillBusy]}
-              onPress={() => {
-                void quickReply(reply);
-              }}
-              disabled={replyingTo !== null}
-              accessibilityRole="button"
-              accessibilityLabel={`Send quick reply: ${reply}`}
-            >
-              {replyingTo === reply ? (
-                <ActivityIndicator size="small" color={colors.accent} />
-              ) : (
-                <Text style={styles.quickLabel}>{reply}</Text>
-              )}
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
+      <View style={[styles.actionBar, { paddingBottom: insets.bottom + spacing.sm }]}>
+        <TouchableOpacity
+          style={styles.actionButton}
+          onPress={() => composeFromThread('reply')}
+          accessibilityRole="button"
+          accessibilityLabel="Reply"
+        >
+          <Reply size={18} color={colors.text} />
+          <Text style={styles.actionLabel}>Reply</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.actionButton}
+          onPress={() => composeFromThread('replyAll')}
+          accessibilityRole="button"
+          accessibilityLabel="Reply all"
+        >
+          <ReplyAll size={18} color={colors.text} />
+          <Text style={styles.actionLabel}>Reply all</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.actionButton}
+          onPress={() => composeFromThread('forward')}
+          accessibilityRole="button"
+          accessibilityLabel="Forward"
+        >
+          <Forward size={18} color={colors.text} />
+          <Text style={styles.actionLabel}>Forward</Text>
+        </TouchableOpacity>
       </View>
+
+      <Modal visible={menuOpen} transparent animationType="slide" onRequestClose={() => setMenuOpen(false)}>
+        <View style={styles.sheetOverlay}>
+          <TouchableOpacity
+            style={styles.sheetBackdrop}
+            activeOpacity={1}
+            onPress={() => setMenuOpen(false)}
+            accessibilityLabel="Dismiss actions"
+          />
+          <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.base }]}>
+            <View style={styles.sheetHandle} />
+            {menuEntries.map((entry) => (
+              <TouchableOpacity
+                key={entry.id}
+                style={styles.sheetRow}
+                onPress={() => {
+                  setMenuOpen(false);
+                  entry.onPress();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={entry.label}
+              >
+                <Text style={[styles.sheetRowText, entry.destructive && styles.sheetRowDanger]}>
+                  {entry.label}
+                </Text>
+              </TouchableOpacity>
+            ))}
+            <TouchableOpacity
+              style={styles.sheetRow}
+              onPress={() => setMenuOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel"
+            >
+              <Text style={styles.sheetCancelText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       <Modal visible={snoozeOpen} transparent animationType="slide" onRequestClose={() => setSnoozeOpen(false)}>
         <View style={styles.sheetOverlay}>
@@ -554,7 +653,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             onPress={() => setSnoozeOpen(false)}
             accessibilityLabel="Dismiss snooze options"
           />
-          <View style={styles.sheet}>
+          <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.base }]}>
             <View style={styles.sheetHandle} />
             <View style={styles.sheetHeader}>
               <Clock size={18} color={colors.warning} />
@@ -567,7 +666,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 onPress={() => {
                   void confirmSnooze(preset);
                 }}
-                disabled={snoozing}
+                disabled={busyAction === 'snooze'}
                 accessibilityRole="button"
                 accessibilityLabel={`Snooze until ${preset.label}`}
               >
@@ -575,7 +674,9 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 <Text style={styles.presetTime}>{formatScheduledAt(preset.iso)}</Text>
               </TouchableOpacity>
             ))}
-            {snoozing ? <ActivityIndicator color={colors.accent} style={{ marginTop: spacing.sm }} /> : null}
+            {busyAction === 'snooze' ? (
+              <ActivityIndicator color={colors.accent} style={{ marginTop: spacing.sm }} />
+            ) : null}
           </View>
         </View>
       </Modal>
@@ -593,7 +694,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.background,
     padding: spacing.xl,
   },
   centeredTitle: {
@@ -606,59 +706,54 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.sm,
     textAlign: 'center',
   },
-  secondaryButton: {
+  retryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
     marginTop: spacing.sm,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
   },
-  secondaryButtonText: {
-    color: colors.text,
+  retryText: {
+    color: colors.textInverse,
     fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
-  header: {
+  topBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingTop: spacing.quad,
-    paddingBottom: spacing.sm,
+    paddingHorizontal: spacing.xs,
+    paddingBottom: spacing.xs,
     borderBottomWidth: 1,
     borderBottomColor: colors.borderSubtle,
   },
-  headerAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  headerLabel: {
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  headerSpacer: {
-    flex: 1,
-  },
-  headerIcon: {
-    width: 36,
-    height: 36,
+  topIcon: {
+    width: 40,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: radii.sm,
+    borderRadius: radii.full,
+  },
+  topSpacer: {
+    flex: 1,
+  },
+  moreText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
   scroll: {
-    padding: spacing.base,
+    paddingHorizontal: spacing.base,
+    paddingTop: spacing.base,
     paddingBottom: spacing.huge,
     gap: spacing.md,
   },
   subject: {
     color: colors.text,
     fontSize: typography.fontSizes.lg,
-    fontWeight: typography.fontWeights.heavy,
+    fontWeight: typography.fontWeights.bold,
     letterSpacing: typography.letterSpacing.tight,
     lineHeight: typography.lineHeights.lg,
   },
@@ -667,78 +762,38 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: spacing.xs,
   },
-  participantChip: {
+  chip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
+    gap: spacing.xxs + 2,
+    maxWidth: 240,
     paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
+    paddingVertical: spacing.xxs,
     borderRadius: radii.full,
-    backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    maxWidth: 190,
   },
-  chipAvatar: {
-    width: 18,
-    height: 18,
-    borderRadius: radii.full,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  chipInitials: {
-    color: colors.textInverse,
-    fontSize: 8,
-    fontWeight: typography.fontWeights.heavy,
-  },
-  chipLabel: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.xs,
-    flexShrink: 1,
-  },
-  riskChip: {
-    backgroundColor: colors.background,
-  },
-  riskLabel: {
+  chipText: {
     fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.heavy,
+    fontWeight: typography.fontWeights.semibold,
     letterSpacing: typography.letterSpacing.wide,
   },
-  trackerBanner: {
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.success,
-    backgroundColor: colors.successSubtle,
-    padding: spacing.md,
-    gap: spacing.xs,
-  },
-  trackerTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  trackerTitle: {
-    color: colors.success,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  trackerBody: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.sm,
-  },
-  trackerToggleRow: {
+  imageRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: spacing.xs,
-    paddingTop: spacing.xs,
+    paddingVertical: spacing.xs,
     borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
+    borderBottomWidth: 1,
+    borderColor: colors.borderSubtle,
   },
-  trackerToggleLabel: {
-    color: colors.text,
+  imageText: {
+    color: colors.textSecondary,
     fontSize: typography.fontSizes.sm,
+  },
+  imageButtonText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
   noMessages: {
     color: colors.muted,
@@ -746,60 +801,79 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingVertical: spacing.xl,
   },
-  messageCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.lg,
-    padding: spacing.md,
-    gap: spacing.sm,
+  messageItem: {
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+    paddingVertical: spacing.sm,
   },
-  messageHeader: {
+  messageRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
   },
-  messageAvatar: {
+  avatar: {
     width: 36,
     height: 36,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  messageInitials: {
+  avatarText: {
     color: colors.textInverse,
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.heavy,
   },
-  messageIdentity: {
+  identity: {
     flex: 1,
     minWidth: 0,
+    gap: 2,
   },
-  messageSender: {
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  messageAddress: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-  },
-  messageDate: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-  },
-  messageMeta: {
+  nameLine: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
-  recipients: {
+  senderName: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  dateText: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
-    flex: 1,
   },
-  authBadge: {
+  addressText: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+  },
+  previewText: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+  },
+  expandedBody: {
+    marginTop: spacing.sm,
+    marginLeft: 44,
+    gap: spacing.sm,
+  },
+  recipientsText: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+    lineHeight: typography.lineHeights.xs,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  fullDate: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
+  },
+  badge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
@@ -808,26 +882,22 @@ const styles = StyleSheet.create({
     borderRadius: radii.full,
     borderWidth: 1,
   },
-  authText: {
+  badgeText: {
     fontSize: typography.fontSizes.tiny,
     fontWeight: typography.fontWeights.bold,
     letterSpacing: typography.letterSpacing.wide,
   },
-  fullDate: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-  },
   attachmentList: {
     gap: spacing.xs,
+    paddingTop: spacing.sm,
     borderTopWidth: 1,
     borderTopColor: colors.borderSubtle,
-    paddingTop: spacing.sm,
   },
   attachmentPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: colors.surface,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.border,
@@ -862,53 +932,30 @@ const styles = StyleSheet.create({
     letterSpacing: typography.letterSpacing.wide,
   },
   actionBar: {
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-    backgroundColor: colors.surface,
-    paddingHorizontal: spacing.base,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.base,
-    gap: spacing.sm,
-  },
-  replyRow: {
     flexDirection: 'row',
     gap: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSubtle,
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.base,
+    paddingTop: spacing.sm,
   },
-  replyButton: {
+  actionButton: {
     flex: 1,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: spacing.xs,
     paddingVertical: spacing.sm,
-    borderRadius: radii.md,
+    borderRadius: radii.full,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: colors.surface,
   },
-  replyLabel: {
+  actionLabel: {
     color: colors.text,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.semibold,
-  },
-  quickRow: {
-    gap: spacing.sm,
-  },
-  quickPill: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSubtle,
-    minWidth: 96,
-    alignItems: 'center',
-  },
-  quickPillBusy: {
-    opacity: 0.6,
-  },
-  quickLabel: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
   },
   sheetOverlay: {
     flex: 1,
@@ -928,8 +975,8 @@ const styles = StyleSheet.create({
     borderTopRightRadius: radii.xl,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: spacing.lg,
-    paddingBottom: spacing.xxxl,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
   },
   sheetHandle: {
     alignSelf: 'center',
@@ -950,6 +997,23 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.bold,
   },
+  sheetRow: {
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  sheetRowText: {
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+  },
+  sheetRowDanger: {
+    color: colors.danger,
+  },
+  sheetCancelText: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.base,
+    textAlign: 'center',
+  },
   presetRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -967,4 +1031,3 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.xs,
   },
 });
-

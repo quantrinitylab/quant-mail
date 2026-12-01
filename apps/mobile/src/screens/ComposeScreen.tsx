@@ -1,8 +1,8 @@
-﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -10,32 +10,47 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { Clock, Sparkles, XCircle } from 'lucide-react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import { Calendar, ChevronDown, Paperclip, Sparkles, X, XCircle } from 'lucide-react-native';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
-import {
-  Account,
-  AiAssistRequest,
-  DraftSaveInput,
-  SendEmailInput,
-} from '../types';
+import { Account, AiAssistRequest } from '../types';
 import { apiClient } from '../lib/api-client';
+import { storage } from '../lib/storage';
 import {
-
+  ccListOf,
   errorMessage,
-  formatBytes,
   formatScheduledAt,
   isValidEmail,
-
-  parseIsoOrNull,
   quoteMessage,
   recipientListOf,
-  ccListOf,
   rn,
   senderAddressOf,
   subjectWithPrefix,
   threadMessages,
 } from '../lib/mail-utils';
+import { AttachmentChips } from '../components/compose/AttachmentChips';
+import { ComposeSheet } from '../components/compose/ComposeSheet';
+import { FormattingToolbar } from '../components/compose/FormattingToolbar';
+import { RecipientField, splitAddresses, uniqueAddresses } from '../components/compose/RecipientField';
+import { ScheduleSheet } from '../components/compose/ScheduleSheet';
+import {
+  MAX_ATTACHMENT_BYTES,
+  StagedAttachment,
+  readUriAsBase64,
+} from '../components/compose/attachments';
+import {
+  EditResult,
+  InlineKind,
+  ListKind,
+  activeFormats,
+  continueList,
+  insertLink,
+  markdownToHtml,
+  markdownToPlain,
+  toggleInline,
+  toggleList,
+} from '../components/compose/markdown';
 
 export interface ComposeParams {
   threadId?: string;
@@ -53,28 +68,6 @@ export interface ComposeScreenProps {
   route?: { params?: ComposeParams };
 }
 
-interface StageAttachment {
-  id: string;
-  filename: string;
-  contentType: string;
-  sizeBytes: number;
-}
-
-interface PickedAsset {
-  name: string;
-  size?: number;
-  mimeType?: string;
-  uri: string;
-}
-
-interface DocumentPickerModule {
-  getDocumentAsync: (options: {
-    multiple?: boolean;
-    copyToCacheDirectory?: boolean;
-    type?: string | string[];
-  }) => Promise<{ canceled: boolean; assets?: PickedAsset[] }>;
-}
-
 type WireAction = 'reply_suggestions' | 'summary' | 'rewrite';
 
 interface WireAssistResult {
@@ -86,139 +79,115 @@ interface WireAssistResult {
   result?: string;
 }
 
-interface AddressFieldProps {
-  label: string;
-  values: string[];
-  onChange: (values: string[]) => void;
-  placeholder: string;
-  autoFocus?: boolean;
+interface ComposeSnapshot {
+  accounts: Account[];
+  account: Account | null;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  staged: StagedAttachment[];
 }
 
-function uniqueAddresses(values: string[]): string[] {
-  const seen = new Set<string>();
-  const next: string[] = [];
-  for (const value of values) {
-    const key = value.trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    next.push(value.trim());
-  }
-  return next;
+interface ToastState {
+  message: string;
+  jobId?: string;
 }
 
-function AddressField({ label, values, onChange, placeholder, autoFocus }: AddressFieldProps): React.ReactNode {
-  const [input, setInput] = useState('');
+type DraftStatus = 'idle' | 'saving' | 'saved' | 'error';
 
-  const commit = (raw: string, keepRemainder: boolean): void => {
-    const parts = raw.split(/[,;\s]+/).filter(Boolean);
-    const complete = parts.filter(isValidEmail);
-    if (complete.length > 0) onChange(uniqueAddresses([...values, ...complete]));
-    if (keepRemainder) {
-      const remainder = parts.filter((part) => !isValidEmail(part)).join(' ');
-      setInput(remainder);
-    } else {
-      setInput('');
-    }
-  };
-
-  return (
-    <View style={styles.field}>
-      <Text style={styles.fieldLabel}>{label}</Text>
-      <View style={styles.fieldBody}>
-        {values.length > 0 ? (
-          <View style={styles.chipWrap}>
-            {values.map((value) => (
-              <View key={value} style={styles.recipientChip}>
-                <Text style={styles.recipientChipText} numberOfLines={1}>
-                  {value}
-                </Text>
-                <TouchableOpacity
-                  onPress={() => onChange(values.filter((candidate) => candidate !== value))}
-                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Remove ${value}`}
-                >
-                  <Text style={styles.chipRemove}>x</Text>
-                </TouchableOpacity>
-              </View>
-            ))}
-          </View>
-        ) : null}
-        <TextInput
-          value={input}
-          onChangeText={(text: string) => {
-            setInput(text);
-            if (/[,;\s]$/.test(text)) commit(text, true);
-          }}
-          onBlur={() => commit(input, false)}
-          onSubmitEditing={() => commit(input, false)}
-          placeholder={placeholder}
-          placeholderTextColor={colors.muted}
-          style={styles.fieldInput}
-          keyboardType="email-address"
-          autoCapitalize="none"
-          autoCorrect={false}
-          autoFocus={autoFocus}
-          accessibilityLabel={label}
-        />
-      </View>
-    </View>
-  );
-}
-
-function loadDocumentPicker(): DocumentPickerModule | null {
-  try {
-    const loaded = eval('require')('expo-document-picker') as
-      | (Partial<DocumentPickerModule> & { default?: Partial<DocumentPickerModule> })
-      | undefined;
-    const candidate = (loaded?.default ?? loaded) as DocumentPickerModule | undefined;
-    return candidate && typeof candidate.getDocumentAsync === 'function' ? candidate : null;
-  } catch {
-    return null;
-  }
-}
+const AUTOSAVE_DELAY_MS = 1500;
+const KeyboardAvoidingView: any = (rn as any).KeyboardAvoidingView;
 
 export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.ReactNode {
   const params = route?.params ?? {};
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [accountId, setAccountId] = useState<string>('');
   const [to, setTo] = useState<string[]>(params.to ?? []);
   const [cc, setCc] = useState<string[]>(params.cc ?? []);
   const [bcc, setBcc] = useState<string[]>([]);
+  const [toInput, setToInput] = useState('');
+  const [ccInput, setCcInput] = useState('');
+  const [bccInput, setBccInput] = useState('');
   const [showCcBcc, setShowCcBcc] = useState<boolean>((params.cc?.length ?? 0) > 0);
   const [subject, setSubject] = useState<string>(params.subject ?? '');
   const [body, setBody] = useState<string>(params.body ?? '');
-  const [bodyHeight, setBodyHeight] = useState(150);
-  const [staged, setStaged] = useState<StageAttachment[]>([]);
+  const [selection, setSelection] = useState({ start: 0, end: 0 });
+  const [staged, setStaged] = useState<StagedAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
   const [scheduledAt, setScheduledAt] = useState<string | null>(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
-  const [customSchedule, setCustomSchedule] = useState('');
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiBusy, setAiBusy] = useState<WireAction | null>(null);
   const [aiResult, setAiResult] = useState<WireAssistResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [savingDraft, setSavingDraft] = useState(false);
-  const [draftId, setDraftId] = useState<string | null>(null);
-  const flight = useRef(new rn.Animated.Value(0)).current;
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [draftStatus, setDraftStatus] = useState<DraftStatus>('idle');
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const bodyInputRef = useRef<any>(null);
+  const draftIdRef = useRef<string | null>(null);
+  const dirty = useRef(false);
+  const closed = useRef(false);
+  const mounted = useRef(true);
+  const attachmentVersion = useRef(0);
+  const savedAttachmentVersion = useRef(0);
+  const saveChain = useRef<Promise<unknown>>(Promise.resolve());
+  const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedThread = useRef<string | null>(null);
+  const replyMeta = useRef<{ inReplyTo?: string; references: string[] }>({
+    inReplyTo: params.inReplyTo,
+    references: params.references ?? [],
+  });
 
   const activeAccount = useMemo(
     () => accounts.find((account) => account.accountId === accountId) ?? accounts[0] ?? null,
     [accounts, accountId],
   );
 
+  const latest = useRef<ComposeSnapshot>({
+    accounts,
+    account: activeAccount,
+    to,
+    cc,
+    bcc,
+    subject,
+    body,
+    staged,
+  });
+  latest.current = { accounts, account: activeAccount, to, cc, bcc, subject, body, staged };
+
+  const formats = useMemo(() => activeFormats(body, selection), [body, selection]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
-    apiClient
-      .getAccounts()
-      .then((rows) => {
+    Promise.all([apiClient.getAccounts(), storage.getActiveAccountId().catch(() => null)])
+      .then(([rows, activeId]) => {
         if (cancelled) return;
         setAccounts(rows);
-        setAccountId((current) => current || rows[0]?.accountId || '');
+        const preferred = rows.find((row) => row.accountId === activeId) ?? rows[0];
+        setAccountId((current) => current || preferred?.accountId || '');
+        setAccountsLoaded(true);
       })
       .catch((cause) => {
-        if (!cancelled) Alert.alert('Accounts unavailable', errorMessage(cause));
+        if (cancelled) return;
+        setAccountsLoaded(true);
+        setSendError(`Accounts unavailable: ${errorMessage(cause)}`);
       });
     return () => {
       cancelled = true;
@@ -227,188 +196,406 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
   useEffect(() => {
     const threadId = params.threadId;
-    if (!threadId || hydratedThread.current === threadId) return;
-    if (to.length > 0 && body.trim().length > 0) {
-      hydratedThread.current = threadId;
-      return;
-    }
-    let cancelled = false;
+    if (!threadId || !accountsLoaded || hydratedThread.current === threadId) return;
+    hydratedThread.current = threadId;
     apiClient
       .getThread(threadId)
       .then((result) => {
-        if (cancelled) return;
-        const messages = result.messages && result.messages.length > 0
-          ? result.messages
-          : threadMessages(result.thread);
+        if (!mounted.current) return;
+        const current = latest.current;
+        const messages = result.messages && result.messages.length > 0 ? result.messages : threadMessages(result.thread);
         const last = messages[messages.length - 1];
-        hydratedThread.current = threadId;
         if (!last) return;
-        if (to.length === 0 && params.mode !== 'forward') {
+        const forward = params.mode === 'forward';
+        if (current.to.length === 0 && !forward) {
           const sender = senderAddressOf(last);
-          setTo(sender ? [sender] : []);
+          if (sender) setTo([sender]);
         }
-        if (!subject) {
-          setSubject(subjectWithPrefix(result.thread.subject || params.subject || '', params.mode === 'forward' ? 'Fwd' : 'Re'));
+        if (!current.subject) {
+          setSubject(subjectWithPrefix(result.thread.subject || params.subject || '', forward ? 'Fwd' : 'Re'));
         }
-        if (!body) {
-          setBody(params.mode === 'forward' ? quoteMessage(last) : `\n\n${quoteMessage(last)}`);
+        if (!current.body.trim()) {
+          const quoted = forward ? quoteMessage(last) : `\n${quoteMessage(last)}`;
+          setBody(quoted);
+          setSelection({ start: 0, end: 0 });
+        }
+        if (!forward) {
+          const priorRefs = Array.isArray(last.references) ? last.references : [];
+          replyMeta.current = {
+            inReplyTo: replyMeta.current.inReplyTo ?? last.messageId,
+            references:
+              replyMeta.current.references.length > 0
+                ? replyMeta.current.references
+                : uniqueAddresses([...priorRefs, last.messageId].filter(Boolean)),
+          };
         }
         if (params.mode === 'replyAll') {
-          const self = accounts.map((account) => account.email.toLowerCase());
+          const self = current.accounts.map((account) => account.email.toLowerCase());
+          const sender = senderAddressOf(last).toLowerCase();
           const extras = [...recipientListOf(last), ...ccListOf(last)].filter(
-            (address) =>
-              address &&
-              !self.includes(address.toLowerCase()) &&
-              address.toLowerCase() !== senderAddressOf(last).toLowerCase(),
+            (address) => address && !self.includes(address.toLowerCase()) && address.toLowerCase() !== sender,
           );
-          setCc((current) => uniqueAddresses([...current, ...extras]));
+          if (extras.length > 0) {
+            setCc((existing) => uniqueAddresses([...existing, ...extras]));
+            setShowCcBcc(true);
+          }
         }
       })
       .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [params.threadId, params.mode, params.subject, to.length, body, subject, accounts]);
+  }, [params.threadId, params.mode, params.subject, accountsLoaded]);
 
-  const flightStyle = {
-    opacity: flight.interpolate({ inputRange: [0, 0.15, 0.75, 1], outputRange: [0, 1, 1, 0] }),
-    transform: [
-      { translateX: flight.interpolate({ inputRange: [0, 1], outputRange: [0, 150] }) },
-      { translateY: flight.interpolate({ inputRange: [0, 1], outputRange: [0, -230] }) },
-      { rotate: '-20deg' },
-    ],
-  };
+  // ---------------------------------------------------------------------------
+  // Draft persistence (POST/PATCH /v1/mail/drafts)
+  // ---------------------------------------------------------------------------
 
-  const launchFlight = (): void => {
-    flight.setValue(0);
-    rn.Animated.timing(flight, {
-      toValue: 1,
-      duration: 460,
-      easing: rn.Easing.out(rn.Easing.cubic),
-      useNativeDriver: true,
-    }).start();
-  };
+  const enqueue = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = saveChain.current.then(task);
+    saveChain.current = run.catch(() => undefined);
+    return run;
+  }, []);
 
-  const stageAttachments = async (): Promise<void> => {
-    const picker = loadDocumentPicker();
-    if (!picker) {
-      Alert.alert('Attachment picker unavailable', 'Install expo-document-picker to attach files from this device.');
-      return;
-    }
-    try {
-      const result = await picker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
-      if (result.canceled) return;
-      const assets = result.assets ?? [];
-      setStaged((current) => [
-        ...current,
-        ...assets.map((asset, index) => ({
-          id: `${Date.now()}-${index}-${asset.name}`,
-          filename: asset.name,
-          contentType: asset.mimeType ?? 'application/octet-stream',
-          sizeBytes: typeof asset.size === 'number' ? asset.size : 0,
-        })),
-      ]);
-    } catch (cause) {
-      Alert.alert('Attachment failed', errorMessage(cause));
-    }
-  };
-
-  const draftPayload = (): DraftSaveInput & {
-    attachments: Array<{ filename: string; contentType: string; sizeBytes: number }>;
-    references: string[];
-  } => ({
-    accountId: activeAccount?.accountId ?? '',
-    from: activeAccount?.email ?? '',
-    to,
-    cc,
-    bcc,
-    subject,
-    body,
-    inReplyTo: params.inReplyTo ?? null,
-    threadId: params.threadId ?? null,
-    attachments: staged.map((item) => ({
-      filename: item.filename,
-      contentType: item.contentType,
-      sizeBytes: item.sizeBytes,
-    })),
-    references: params.references ?? [],
-  });
-
-  const saveDraftAndClose = async (): Promise<void> => {
-    if (savingDraft) return;
-    const empty = !subject.trim() && !body.trim() && to.length === 0 && staged.length === 0;
-    if (empty) {
-      navigation.goBack();
-      return;
-    }
-    if (!activeAccount) {
-      Alert.alert('Draft not saved', 'No connected account is available. Your message stays open.');
-      return;
-    }
-    setSavingDraft(true);
-    let saved = false;
-    try {
-      const previousDraftId = draftId;
-      const draft = await apiClient.saveDraft(draftPayload());
-      setDraftId(draft.draftId);
-      saved = true;
-      if (previousDraftId && previousDraftId !== draft.draftId) {
-        try {
-          await apiClient.deleteDraft(previousDraftId);
-        } catch {
-          undefined;
-        }
-      }
-    } catch (cause) {
-      Alert.alert('Draft not saved', errorMessage(cause));
-    } finally {
-      setSavingDraft(false);
-      if (saved) navigation.goBack();
-    }
-  };
-
-  const send = async (): Promise<void> => {
-    if (sending) return;
-    if (to.length === 0) {
-      Alert.alert('Recipient required', 'Add at least one recipient before sending.');
-      return;
-    }
-    if (!activeAccount) {
-      Alert.alert('Account required', 'Connect an account before sending.');
-      return;
-    }
-    setSending(true);
-    launchFlight();
-    try {
-      const payload = {
-        accountId: activeAccount.accountId,
-        from: activeAccount.email,
-        to,
-        cc,
-        bcc,
-        subject,
-        body,
-        inReplyTo: params.inReplyTo ?? null,
-        threadId: params.threadId ?? null,
-        scheduledAt,
-        references: params.references ?? [],
-        attachments: staged.map((item) => ({
+  const persistDraft = useCallback(
+    (): Promise<string | null> =>
+      enqueue(async () => {
+        const snapshot = latest.current;
+        const account = snapshot.account;
+        if (!account) return draftIdRef.current;
+        const fields = {
+          from: account.email,
+          to: snapshot.to,
+          cc: snapshot.cc,
+          bcc: snapshot.bcc,
+          subject: snapshot.subject,
+          body: markdownToPlain(snapshot.body),
+          htmlBody: markdownToHtml(snapshot.body),
+          inReplyTo: replyMeta.current.inReplyTo,
+          references: replyMeta.current.references,
+          threadId: params.threadId,
+        };
+        const versionAtStart = attachmentVersion.current;
+        let needAttachments = versionAtStart !== savedAttachmentVersion.current;
+        const attachments = snapshot.staged.map((item) => ({
           filename: item.filename,
           contentType: item.contentType,
           sizeBytes: item.sizeBytes,
-        })),
-      };
-      await apiClient.sendEmail(payload as SendEmailInput);
-      if (scheduledAt) {
-        Alert.alert('Scheduled', `This message will send ${formatScheduledAt(scheduledAt)}.`);
-      }
-      navigation.goBack();
-    } catch (cause) {
-      Alert.alert('Send failed', errorMessage(cause));
-    } finally {
-      setSending(false);
+          contentBase64: item.contentBase64,
+        }));
+
+        let id = draftIdRef.current;
+        let created = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            if (!id) {
+              const draft = await apiClient.createComposeDraft({ accountId: account.accountId, ...fields });
+              id = draft.draftId;
+              created = true;
+              draftIdRef.current = id;
+            }
+            if (!created || needAttachments) {
+              await apiClient.updateComposeDraft(id, needAttachments ? { ...fields, attachments } : fields);
+            }
+            if (needAttachments) savedAttachmentVersion.current = versionAtStart;
+            return id;
+          } catch (cause) {
+            if (id && !created && attempt === 0 && /not found/i.test(errorMessage(cause))) {
+              id = null;
+              draftIdRef.current = null;
+              needAttachments = attachments.length > 0;
+              continue;
+            }
+            throw cause;
+          }
+        }
+        return id;
+      }),
+    [enqueue, params.threadId],
+  );
+
+  const deleteServerDraft = useCallback(async (): Promise<void> => {
+    await saveChain.current;
+    const id = draftIdRef.current;
+    if (!id) return;
+    draftIdRef.current = null;
+    try {
+      await apiClient.deleteDraft(id);
+    } catch {
+      // The draft may already be gone; nothing else to clean up.
+    }
+  }, []);
+
+  const hasContent =
+    to.length > 0 ||
+    cc.length > 0 ||
+    bcc.length > 0 ||
+    subject.trim().length > 0 ||
+    body.trim().length > 0 ||
+    staged.length > 0;
+
+  useEffect(() => {
+    if (!dirty.current || closed.current || sending || !activeAccount || !hasContent) return;
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    autosaveTimer.current = setTimeout(() => {
+      if (closed.current || !mounted.current) return;
+      setDraftStatus('saving');
+      persistDraft()
+        .then(() => {
+          if (mounted.current) setDraftStatus('saved');
+        })
+        .catch(() => {
+          if (mounted.current) setDraftStatus('error');
+        });
+    }, AUTOSAVE_DELAY_MS);
+    return () => {
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    };
+  }, [to, cc, bcc, subject, body, staged, activeAccount, hasContent, sending, persistDraft]);
+
+  // ---------------------------------------------------------------------------
+  // Editing helpers
+  // ---------------------------------------------------------------------------
+
+  const touch = (): void => {
+    dirty.current = true;
+  };
+
+  const applyEdit = (result: EditResult): void => {
+    touch();
+    setBody(result.text);
+    setSelection(result.selection);
+    bodyInputRef.current?.focus();
+  };
+
+  const handleBodyChange = (next: string): void => {
+    touch();
+    const continued = continueList(body, next);
+    if (continued) {
+      setBody(continued.text);
+      setSelection(continued.selection);
+    } else {
+      setBody(next);
     }
   };
+
+  const handleInline = (kind: InlineKind): void => applyEdit(toggleInline(body, selection, kind));
+  const handleList = (kind: ListKind): void => applyEdit(toggleList(body, selection, kind));
+
+  const handleLinkSubmit = (url: string): boolean => {
+    const result = insertLink(body, selection, url);
+    if (!result) return false;
+    applyEdit(result);
+    setLinkOpen(false);
+    return true;
+  };
+
+  const pickFiles = async (): Promise<void> => {
+    setAttachMenuOpen(false);
+    if (attaching) return;
+    setAttaching(true);
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
+      if (result.canceled) return;
+      let total = latest.current.staged.reduce((sum, item) => sum + item.sizeBytes, 0);
+      const next: StagedAttachment[] = [];
+      const rejected: string[] = [];
+      for (const asset of result.assets ?? []) {
+        const declared = typeof asset.size === 'number' ? asset.size : 0;
+        if (total + declared > MAX_ATTACHMENT_BYTES) {
+          rejected.push(asset.name);
+          continue;
+        }
+        const contentBase64 = await readUriAsBase64(asset.uri);
+        const actual = declared > 0 ? declared : Math.floor((contentBase64.length * 3) / 4);
+        if (total + actual > MAX_ATTACHMENT_BYTES) {
+          rejected.push(asset.name);
+          continue;
+        }
+        total += actual;
+        next.push({
+          id: `${Date.now()}-${next.length}-${asset.name}`,
+          filename: asset.name,
+          contentType: asset.mimeType ?? 'application/octet-stream',
+          sizeBytes: actual,
+          contentBase64,
+        });
+      }
+      if (next.length > 0) {
+        touch();
+        attachmentVersion.current += 1;
+        setStaged((current) => [...current, ...next]);
+      }
+      if (rejected.length > 0) {
+        Alert.alert(
+          'Attachment too large',
+          `The server accepts requests up to 2 MiB, so attachments are limited to about 1.1 MB in total. Not added: ${rejected.join(', ')}`,
+        );
+      }
+    } catch (cause) {
+      Alert.alert('Attachment failed', errorMessage(cause));
+    } finally {
+      if (mounted.current) setAttaching(false);
+    }
+  };
+
+  const removeAttachment = (id: string): void => {
+    touch();
+    attachmentVersion.current += 1;
+    setStaged((current) => current.filter((item) => item.id !== id));
+  };
+
+  // ---------------------------------------------------------------------------
+  // Send, close, discard
+  // ---------------------------------------------------------------------------
+
+  const finish = (): void => {
+    closed.current = true;
+    navigation.goBack();
+  };
+
+  const send = async (override?: { skipSubjectCheck?: boolean }): Promise<void> => {
+    if (sending) return;
+    const finalTo = uniqueAddresses([...to, ...splitAddresses(toInput)]);
+    const finalCc = uniqueAddresses([...cc, ...splitAddresses(ccInput)]);
+    const finalBcc = uniqueAddresses([...bcc, ...splitAddresses(bccInput)]);
+    const invalid = [...finalTo, ...finalCc, ...finalBcc].filter((address) => !isValidEmail(address));
+
+    if (!activeAccount) {
+      setSendError('Connect an account before sending.');
+      return;
+    }
+    if (finalTo.length === 0) {
+      setSendError('Add at least one recipient.');
+      return;
+    }
+    if (invalid.length > 0) {
+      setSendError(`Fix or remove invalid addresses: ${invalid.join(', ')}`);
+      return;
+    }
+    if (!override?.skipSubjectCheck && subject.trim().length === 0) {
+      Alert.alert('Send without a subject?', 'This message has no subject.', [
+        { text: 'Go back', style: 'cancel' },
+        {
+          text: 'Send anyway',
+          onPress: () => {
+            void send({ skipSubjectCheck: true });
+          },
+        },
+      ]);
+      return;
+    }
+
+    setTo(finalTo);
+    setCc(finalCc);
+    setBcc(finalBcc);
+    setToInput('');
+    setCcInput('');
+    setBccInput('');
+    latest.current = { ...latest.current, to: finalTo, cc: finalCc, bcc: finalBcc };
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    setSending(true);
+    setSendError(null);
+
+    try {
+      let draftId: string | undefined;
+      if (latest.current.staged.length > 0) {
+        draftId = (await persistDraft()) ?? undefined;
+      } else {
+        await saveChain.current;
+        draftId = draftIdRef.current ?? undefined;
+      }
+
+      const result = await apiClient.sendComposeEmail({
+        accountId: activeAccount.accountId,
+        from: activeAccount.email,
+        to: finalTo,
+        cc: finalCc.length > 0 ? finalCc : undefined,
+        bcc: finalBcc.length > 0 ? finalBcc : undefined,
+        subject,
+        body: markdownToPlain(body),
+        htmlBody: markdownToHtml(body),
+        inReplyTo: replyMeta.current.inReplyTo,
+        references: replyMeta.current.references.length > 0 ? replyMeta.current.references : undefined,
+        draftId,
+        scheduledAt: scheduledAt ?? undefined,
+      });
+
+      draftIdRef.current = null;
+      closed.current = true;
+      if (!mounted.current) return;
+      setSending(false);
+      if (result.status === 'SCHEDULED') {
+        setToast({
+          message: `Email scheduled for ${formatScheduledAt(result.job?.scheduledAt ?? scheduledAt ?? '')}`,
+          jobId: result.job?.jobId,
+        });
+        setTimeout(() => {
+          if (mounted.current && closed.current) navigation.goBack();
+        }, 3500);
+      } else {
+        setToast({ message: 'Email sent' });
+        setTimeout(() => {
+          if (mounted.current && closed.current) navigation.goBack();
+        }, 900);
+      }
+    } catch (cause) {
+      if (!mounted.current) return;
+      setSending(false);
+      setSendError(errorMessage(cause));
+    }
+  };
+
+  const undoScheduled = async (): Promise<void> => {
+    const jobId = toast?.jobId;
+    if (!jobId) return;
+    try {
+      await apiClient.cancelScheduledSend(jobId);
+      closed.current = false;
+      dirty.current = true;
+      attachmentVersion.current += 1;
+      setToast(null);
+      setScheduledAt(null);
+    } catch (cause) {
+      setToast({ message: `Could not undo: ${errorMessage(cause)}` });
+    }
+  };
+
+  const requestClose = (): void => {
+    if (sending) return;
+    Keyboard_dismiss();
+    if (!dirty.current) {
+      finish();
+      return;
+    }
+    if (!hasContent) {
+      void deleteServerDraft().then(finish);
+      return;
+    }
+    Alert.alert('Discard this email?', 'You can save it as a draft or discard it.', [
+      {
+        text: 'Save draft',
+        onPress: () => {
+          setDraftStatus('saving');
+          persistDraft()
+            .then(finish)
+            .catch((cause) => {
+              setDraftStatus('error');
+              setSendError(`Draft not saved: ${errorMessage(cause)}`);
+            });
+        },
+      },
+      {
+        text: 'Discard',
+        style: 'destructive',
+        onPress: () => {
+          void deleteServerDraft().then(finish);
+        },
+      },
+      { text: 'Keep editing', style: 'cancel' },
+    ]);
+  };
+
+  // ---------------------------------------------------------------------------
+  // AI assistant (POST /v1/mail/ai/assist)
+  // ---------------------------------------------------------------------------
 
   const assist = async (action: WireAction, extra: Record<string, unknown> = {}): Promise<void> => {
     if (aiBusy) return;
@@ -432,28 +619,12 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     }
   };
 
-  const insertText = (value: string): void => {
-    setBody((current) => (current.trim() ? `${current}\n\n${value}` : value));
+  const insertAiText = (value: string): void => {
+    touch();
+    const next = body.trim() ? `${body}\n\n${value}` : value;
+    setBody(next);
+    setSelection({ start: next.length, end: next.length });
     setAiOpen(false);
-  };
-
-  const tomorrowMorning = (): string => {
-    const date = new Date();
-    date.setDate(date.getDate() + 1);
-    date.setHours(9, 0, 0, 0);
-    return date.toISOString();
-  };
-
-  const inOneHour = (): string => new Date(Date.now() + 60 * 60 * 1000).toISOString();
-
-  const applyCustomSchedule = (): void => {
-    const iso = parseIsoOrNull(customSchedule);
-    if (!iso) {
-      Alert.alert('Invalid date', 'Enter an ISO date such as 2026-11-30T09:00.');
-      return;
-    }
-    setScheduledAt(iso);
-    setScheduleOpen(false);
   };
 
   const aiResults: string[] = aiResult
@@ -468,353 +639,420 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
             : []
     : [];
 
+  // ---------------------------------------------------------------------------
+  // Render
+  // ---------------------------------------------------------------------------
+
+  const canSend = !sending && (to.length > 0 || toInput.trim().length > 0);
+  const multipleAccounts = accounts.length > 1;
+  const statusLabel =
+    draftStatus === 'saving'
+      ? 'Saving draft'
+      : draftStatus === 'saved'
+        ? 'Draft saved'
+        : draftStatus === 'error'
+          ? 'Draft not saved'
+          : '';
+
   return (
-    <View style={styles.screen}>
+    <KeyboardAvoidingView
+      style={styles.screen}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
       <View style={styles.header}>
         <TouchableOpacity
-          style={styles.cancel}
-          onPress={() => {
-            void saveDraftAndClose();
-          }}
-          disabled={savingDraft || sending}
+          style={styles.iconButton}
+          onPress={requestClose}
+          disabled={sending}
           accessibilityRole="button"
-          accessibilityLabel="Cancel and save draft"
+          accessibilityLabel="Close"
         >
-          {savingDraft ? (
+          <X size={22} color={colors.text} />
+        </TouchableOpacity>
+        <View style={styles.headerStatus}>
+          <Text
+            style={[styles.statusText, draftStatus === 'error' && styles.statusError]}
+            numberOfLines={1}
+          >
+            {statusLabel}
+          </Text>
+        </View>
+        <TouchableOpacity
+          style={styles.iconButton}
+          onPress={() => setAttachMenuOpen(true)}
+          disabled={sending || attaching}
+          accessibilityRole="button"
+          accessibilityLabel="Attach"
+        >
+          {attaching ? (
             <ActivityIndicator size="small" color={colors.textSecondary} />
           ) : (
-            <Text style={styles.cancelLabel}>Cancel</Text>
+            <Paperclip size={20} color={staged.length > 0 ? colors.accent : colors.textSecondary} />
           )}
         </TouchableOpacity>
-
-        <View style={styles.headerSpacer} />
-
         <TouchableOpacity
-          style={styles.scheduleButton}
+          style={styles.iconButton}
           onPress={() => setScheduleOpen(true)}
           disabled={sending}
           accessibilityRole="button"
-          accessibilityLabel="Schedule send"
+          accessibilityLabel={scheduledAt ? `Scheduled for ${formatScheduledAt(scheduledAt)}` : 'Schedule send'}
         >
-          <Clock size={14} color={scheduledAt ? colors.warning : colors.textSecondary} />
-          <Text style={[styles.scheduleLabel, scheduledAt && { color: colors.warning }]}>
-            {scheduledAt ? formatScheduledAt(scheduledAt) : 'Schedule'}
-          </Text>
+          <Calendar size={20} color={scheduledAt ? colors.secondaryAccent : colors.textSecondary} />
         </TouchableOpacity>
-
         <TouchableOpacity
-          style={[styles.sendPill, sending && styles.sendPillBusy]}
+          style={[styles.sendPill, !canSend && styles.sendPillDisabled]}
           onPress={() => {
             void send();
           }}
-          disabled={sending || to.length === 0}
+          disabled={!canSend}
           accessibilityRole="button"
           accessibilityLabel={scheduledAt ? 'Schedule message' : 'Send message'}
-          accessibilityState={{ disabled: sending || to.length === 0, busy: sending }}
+          accessibilityState={{ disabled: !canSend, busy: sending }}
         >
           {sending ? (
             <ActivityIndicator size="small" color={colors.textInverse} />
           ) : (
-            <Text style={styles.sendLabel}>{scheduledAt ? 'SCHEDULE' : 'SEND'}</Text>
+            <Text style={styles.sendLabel}>{scheduledAt ? 'Schedule' : 'Send'}</Text>
           )}
         </TouchableOpacity>
-
-        <rn.Animated.View pointerEvents="none" style={[styles.flight, flightStyle]} />
       </View>
 
-      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
-        <Text style={styles.sectionLabel}>FROM</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.accountRow}>
-          {accounts.length === 0 ? (
-            <Text style={styles.noAccounts}>No connected accounts.</Text>
-          ) : (
-            accounts.map((account) => {
-              const active = account.accountId === (activeAccount?.accountId ?? '');
-              return (
-                <TouchableOpacity
-                  key={account.accountId}
-                  style={[styles.accountChip, active && styles.accountChipActive]}
-                  onPress={() => setAccountId(account.accountId)}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  accessibilityLabel={`Send from ${account.email}`}
-                >
-                  <Text style={[styles.accountChipText, active && styles.accountChipTextActive]} numberOfLines={1}>
-                    {account.email}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })
-          )}
-        </ScrollView>
-
-        <AddressField label="TO" values={to} onChange={setTo} placeholder="recipient@example.com" autoFocus={to.length === 0} />
-
+      <ScrollView
+        style={styles.scrollView}
+        contentContainerStyle={styles.scroll}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+      >
         <TouchableOpacity
-          style={styles.ccToggle}
-          onPress={() => setShowCcBcc((current) => !current)}
-          accessibilityRole="button"
-          accessibilityLabel={showCcBcc ? 'Hide Cc and Bcc' : 'Show Cc and Bcc'}
+          style={styles.fromRow}
+          onPress={() => setAccountMenuOpen(true)}
+          disabled={!multipleAccounts || sending}
+          accessibilityRole={multipleAccounts ? 'button' : 'text'}
+          accessibilityLabel={`From ${activeAccount?.email ?? 'no account'}`}
         >
-          <Text style={styles.ccToggleText}>{showCcBcc ? 'Hide Cc/Bcc' : 'Cc/Bcc'}</Text>
+          <Text style={styles.fromLabel}>From</Text>
+          <Text style={styles.fromValue} numberOfLines={1}>
+            {activeAccount?.email ?? (accountsLoaded ? 'No connected account' : 'Loading')}
+          </Text>
+          {multipleAccounts ? <ChevronDown size={14} color={colors.muted} /> : null}
         </TouchableOpacity>
 
+        <View style={styles.toRow}>
+          <View style={styles.toField}>
+            <RecipientField
+              label="To"
+              values={to}
+              onChange={(values) => {
+                touch();
+                setTo(values);
+              }}
+              input={toInput}
+              onInputChange={setToInput}
+              autoFocus={to.length === 0 && !params.threadId}
+              disabled={sending}
+            />
+          </View>
+          <TouchableOpacity
+            style={styles.ccToggle}
+            onPress={() => setShowCcBcc((current) => !current)}
+            accessibilityRole="button"
+            accessibilityLabel={showCcBcc ? 'Hide Cc and Bcc' : 'Show Cc and Bcc'}
+          >
+            <Text style={styles.ccToggleText}>{showCcBcc ? 'Hide' : 'Cc/Bcc'}</Text>
+          </TouchableOpacity>
+        </View>
+
         {showCcBcc ? (
-          <View style={styles.ccBlock}>
-            <AddressField label="CC" values={cc} onChange={setCc} placeholder="cc@example.com" />
-            <AddressField label="BCC" values={bcc} onChange={setBcc} placeholder="bcc@example.com" />
+          <View>
+            <RecipientField
+              label="Cc"
+              values={cc}
+              onChange={(values) => {
+                touch();
+                setCc(values);
+              }}
+              input={ccInput}
+              onInputChange={setCcInput}
+              disabled={sending}
+            />
+            <RecipientField
+              label="Bcc"
+              values={bcc}
+              onChange={(values) => {
+                touch();
+                setBcc(values);
+              }}
+              input={bccInput}
+              onInputChange={setBccInput}
+              disabled={sending}
+            />
           </View>
         ) : null}
 
-        <View style={styles.field}>
-          <Text style={styles.fieldLabel}>SUBJECT</Text>
-          <View style={styles.fieldBody}>
-            <TextInput
-              value={subject}
-              onChangeText={setSubject}
-              placeholder="Subject"
-              placeholderTextColor={colors.muted}
-              style={styles.subjectInput}
-              accessibilityLabel="Subject"
-            />
-          </View>
-        </View>
-
-        <View style={styles.bodyBox}>
+        <View style={styles.subjectRow}>
           <TextInput
-            value={body}
-            onChangeText={setBody}
-            placeholder="Write your message"
-            placeholderTextColor={colors.muted}
-            style={[styles.bodyInput, { height: bodyHeight }]}
-            multiline
-            textAlignVertical="top"
-            onContentSizeChange={(event: any) => {
-              const next = Math.max(150, Math.min(380, event.nativeEvent.contentSize.height + 24));
-              setBodyHeight(next);
+            value={subject}
+            onChangeText={(text: string) => {
+              touch();
+              setSubject(text);
             }}
-            accessibilityLabel="Message body"
+            placeholder="Subject"
+            placeholderTextColor={colors.muted}
+            style={styles.subjectInput}
+            returnKeyType="next"
+            onSubmitEditing={() => bodyInputRef.current?.focus()}
+            editable={!sending}
+            accessibilityLabel="Subject"
           />
         </View>
 
-        {staged.length > 0 ? (
-          <View style={styles.stagedList}>
-            {staged.map((attachment) => (
-              <View key={attachment.id} style={styles.stagedPill}>
-                <View style={styles.stagedInfo}>
-                  <Text style={styles.stagedName} numberOfLines={1}>
-                    {attachment.filename}
-                  </Text>
-                  <Text style={styles.stagedSize}>{formatBytes(attachment.sizeBytes)}</Text>
-                </View>
-                <TouchableOpacity
-                  onPress={() => setStaged((current) => current.filter((item) => item.id !== attachment.id))}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Remove ${attachment.filename}`}
-                >
-                  <Text style={styles.stagedRemove}>x</Text>
-                </TouchableOpacity>
-              </View>
-            ))}
-          </View>
-        ) : null}
+        <TextInput
+          ref={bodyInputRef}
+          value={body}
+          onChangeText={handleBodyChange}
+          selection={selection}
+          onSelectionChange={(event: any) => {
+            const next = event?.nativeEvent?.selection;
+            if (next) setSelection({ start: next.start, end: next.end });
+          }}
+          placeholder="Write your message"
+          placeholderTextColor={colors.muted}
+          style={styles.bodyInput}
+          multiline
+          scrollEnabled={false}
+          textAlignVertical="top"
+          editable={!sending}
+          accessibilityLabel="Message body"
+        />
 
-        <View style={styles.toolRow}>
-          <TouchableOpacity
-            style={styles.toolButton}
-            onPress={() => {
-              void stageAttachments();
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Attach files"
-          >
-            <Text style={styles.toolLabel}>ATTACH FILE</Text>
-          </TouchableOpacity>
-          {scheduledAt ? (
+        <AttachmentChips
+          items={staged}
+          onRemove={removeAttachment}
+          disabled={sending}
+        />
+
+        {scheduledAt ? (
+          <View style={styles.scheduledPill}>
+            <Calendar size={14} color={colors.secondaryAccent} />
+            <Text style={styles.scheduledText}>Scheduled for {formatScheduledAt(scheduledAt)}</Text>
             <TouchableOpacity
-              style={styles.toolButton}
               onPress={() => setScheduledAt(null)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="Clear scheduled send"
             >
-              <Text style={[styles.toolLabel, { color: colors.warning }]}>CLEAR SCHEDULE</Text>
+              <X size={14} color={colors.muted} />
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        <TouchableOpacity
+          style={styles.aiButton}
+          onPress={() => {
+            setAiOpen(true);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Open Quanty AI assistant"
+        >
+          <Sparkles size={14} color={colors.secondaryAccent} />
+          <Text style={styles.aiButtonText}>Quanty AI</Text>
+        </TouchableOpacity>
+      </ScrollView>
+
+      {sendError ? (
+        <View style={styles.errorBar}>
+          <XCircle size={15} color={colors.danger} />
+          <Text style={styles.errorText}>{sendError}</Text>
+          <TouchableOpacity
+            onPress={() => setSendError(null)}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss error"
+          >
+            <X size={14} color={colors.muted} />
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      <FormattingToolbar
+        formats={formats}
+        expanded={formatOpen}
+        linkOpen={linkOpen}
+        onToggleExpanded={() => setFormatOpen((current) => !current)}
+        onInline={handleInline}
+        onList={handleList}
+        onOpenLink={() => setLinkOpen(true)}
+        onCloseLink={() => setLinkOpen(false)}
+        onSubmitLink={handleLinkSubmit}
+        onAttach={() => setAttachMenuOpen(true)}
+        onDone={() => Keyboard_dismiss()}
+      />
+
+      {sending || toast ? (
+        <View style={styles.toast} pointerEvents="box-none">
+          <Text style={styles.toastText}>{toast ? toast.message : scheduledAt ? 'Scheduling email' : 'Email sending'}</Text>
+          {toast?.jobId ? (
+            <TouchableOpacity
+              onPress={() => {
+                void undoScheduled();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Undo scheduled send"
+            >
+              <Text style={styles.toastAction}>Undo</Text>
             </TouchableOpacity>
           ) : null}
         </View>
+      ) : null}
 
-        <View style={styles.quantyBar}>
-          <View style={styles.quantyHeader}>
-            <Sparkles size={16} color={colors.secondaryAccent} />
-            <Text style={styles.quantyTitle}>Quanty AI Assistant</Text>
-          </View>
-          <View style={styles.quantyActions}>
+      <ScheduleSheet
+        visible={scheduleOpen}
+        onClose={() => setScheduleOpen(false)}
+        onSchedule={(iso) => {
+          touch();
+          setScheduledAt(iso);
+          setScheduleOpen(false);
+        }}
+      />
+
+      <ComposeSheet visible={attachMenuOpen} onClose={() => setAttachMenuOpen(false)} dismissLabel="Dismiss attach menu">
+        <TouchableOpacity
+          style={[styles.menuRow, styles.menuRowDisabled]}
+          disabled
+          accessibilityRole="button"
+          accessibilityLabel="Choose photo or video, unavailable"
+          accessibilityState={{ disabled: true }}
+        >
+          <Text style={styles.menuLabelDisabled}>Choose Photo or Video</Text>
+          <Text style={styles.menuSub}>Unavailable: needs expo-image-picker, which is not installed</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.menuRow}
+          onPress={() => {
+            void pickFiles();
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Attach file"
+        >
+          <Text style={styles.menuLabel}>Attach file</Text>
+        </TouchableOpacity>
+      </ComposeSheet>
+
+      <ComposeSheet visible={accountMenuOpen} onClose={() => setAccountMenuOpen(false)} dismissLabel="Dismiss account menu">
+        <Text style={styles.sheetTitle}>Send from</Text>
+        {accounts.map((account) => {
+          const selected = account.accountId === activeAccount?.accountId;
+          return (
             <TouchableOpacity
-              style={styles.quantyButton}
+              key={account.accountId}
+              style={styles.menuRow}
               onPress={() => {
-                setAiOpen(true);
-                void assist(params.threadId ? 'reply_suggestions' : 'rewrite', {
-                  prompt: body.trim() || subject,
-                  style: 'friendly',
-                });
+                touch();
+                setAccountId(account.accountId);
+                setAccountMenuOpen(false);
               }}
-              disabled={aiBusy !== null}
               accessibilityRole="button"
-              accessibilityLabel="Draft with AI"
+              accessibilityState={{ selected }}
+              accessibilityLabel={`Send from ${account.email}`}
             >
-              <Text style={styles.quantyButtonText}>Draft with AI</Text>
+              <Text style={[styles.menuLabel, selected && styles.menuLabelSelected]}>{account.email}</Text>
+              {account.displayName ? <Text style={styles.menuSub}>{account.displayName}</Text> : null}
             </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.quantyButton}
-              onPress={() => {
-                setAiOpen(true);
-                void assist('rewrite', { prompt: body, style: 'concise' });
-              }}
-              disabled={aiBusy !== null || body.trim().length === 0}
-              accessibilityRole="button"
-              accessibilityLabel="Improve writing"
-            >
-              <Text style={styles.quantyButtonText}>Improve writing</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.quantyButton}
-              onPress={() => {
-                setAiOpen(true);
-                void assist('summary', { body: body || subject });
-              }}
-              disabled={aiBusy !== null}
-              accessibilityRole="button"
-              accessibilityLabel="Summarize reply"
-            >
-              <Text style={styles.quantyButtonText}>Summarize reply</Text>
-            </TouchableOpacity>
-          </View>
+          );
+        })}
+      </ComposeSheet>
+
+      <ComposeSheet visible={aiOpen} onClose={() => setAiOpen(false)} dismissLabel="Dismiss AI assistant">
+        <View style={styles.aiHeader}>
+          <Sparkles size={18} color={colors.secondaryAccent} />
+          <Text style={styles.sheetTitleInline}>Quanty AI</Text>
         </View>
-      </ScrollView>
-
-      <Modal visible={scheduleOpen} transparent animationType="slide" onRequestClose={() => setScheduleOpen(false)}>
-        <View style={styles.sheetOverlay}>
+        <View style={styles.aiActions}>
           <TouchableOpacity
-            style={styles.sheetBackdrop}
-            activeOpacity={1}
-            onPress={() => setScheduleOpen(false)}
-            accessibilityLabel="Dismiss schedule options"
-          />
-          <View style={styles.sheet}>
-            <View style={styles.sheetHandle} />
-            <View style={styles.sheetHeader}>
-              <Clock size={18} color={colors.warning} />
-              <Text style={styles.sheetTitle}>Schedule send</Text>
-            </View>
-
-            <TouchableOpacity
-              style={styles.presetRow}
-              onPress={() => {
-                setScheduledAt(inOneHour());
-                setScheduleOpen(false);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Schedule in one hour"
-            >
-              <Text style={styles.presetLabel}>In 1 hour</Text>
-              <Text style={styles.presetTime}>{formatScheduledAt(inOneHour())}</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.presetRow}
-              onPress={() => {
-                setScheduledAt(tomorrowMorning());
-                setScheduleOpen(false);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Schedule tomorrow at nine AM"
-            >
-              <Text style={styles.presetLabel}>Tomorrow morning (9 AM)</Text>
-              <Text style={styles.presetTime}>{formatScheduledAt(tomorrowMorning())}</Text>
-            </TouchableOpacity>
-
-            <Text style={styles.customLabel}>CUSTOM (ISO DATE)</Text>
-            <TextInput
-              value={customSchedule}
-              onChangeText={setCustomSchedule}
-              placeholder="2026-11-30T09:00"
-              placeholderTextColor={colors.muted}
-              style={styles.customInput}
-              autoCapitalize="none"
-              accessibilityLabel="Custom schedule date"
-            />
-            <TouchableOpacity
-              style={styles.customApply}
-              onPress={applyCustomSchedule}
-              accessibilityRole="button"
-              accessibilityLabel="Apply custom schedule"
-            >
-              <Text style={styles.customApplyText}>SET CUSTOM TIME</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-
-      <Modal visible={aiOpen} transparent animationType="slide" onRequestClose={() => setAiOpen(false)}>
-        <View style={styles.sheetOverlay}>
+            style={styles.aiAction}
+            onPress={() => {
+              void assist(params.threadId ? 'reply_suggestions' : 'rewrite', {
+                prompt: body.trim() || subject,
+                style: 'friendly',
+              });
+            }}
+            disabled={aiBusy !== null}
+            accessibilityRole="button"
+            accessibilityLabel="Draft with AI"
+          >
+            <Text style={styles.aiActionText}>Draft with AI</Text>
+          </TouchableOpacity>
           <TouchableOpacity
-            style={styles.sheetBackdrop}
-            activeOpacity={1}
-            onPress={() => setAiOpen(false)}
-            accessibilityLabel="Dismiss AI assistant"
-          />
-          <View style={styles.sheet}>
-            <View style={styles.sheetHandle} />
-            <View style={styles.sheetHeader}>
-              <Sparkles size={18} color={colors.secondaryAccent} />
-              <Text style={styles.sheetTitle}>Quanty AI</Text>
-            </View>
-
-            {aiBusy ? (
-              <View style={styles.aiBusyRow}>
-                <ActivityIndicator color={colors.secondaryAccent} />
-                <Text style={styles.aiBusyText}>Thinking</Text>
-              </View>
-            ) : null}
-
-            {aiError ? (
-              <View style={styles.aiErrorRow}>
-                <XCircle size={15} color={colors.danger} />
-                <Text style={styles.aiErrorText}>{aiError}</Text>
-              </View>
-            ) : null}
-
-            {aiResult && aiResult.keyPoints && aiResult.keyPoints.length > 0 ? (
-              <View style={styles.aiKeyPoints}>
-                {aiResult.keyPoints.map((point, index) => (
-                  <Text key={`${index}-${point.slice(0, 10)}`} style={styles.aiKeyPoint}>
-                    - {point}
-                  </Text>
-                ))}
-              </View>
-            ) : null}
-
-            {aiResults.map((value, index) => (
-              <TouchableOpacity
-                key={`${index}-${value.slice(0, 12)}`}
-                style={styles.aiSuggestion}
-                onPress={() => insertText(value)}
-                accessibilityRole="button"
-                accessibilityLabel="Insert AI suggestion"
-              >
-                <Text style={styles.aiSuggestionText}>{value}</Text>
-                <Text style={styles.aiInsert}>INSERT</Text>
-              </TouchableOpacity>
-            ))}
-
-            {!aiBusy && !aiError && aiResults.length === 0 ? (
-              <Text style={styles.aiEmpty}>No suggestion returned. Try again with more message context.</Text>
-            ) : null}
-          </View>
+            style={styles.aiAction}
+            onPress={() => {
+              void assist('rewrite', { prompt: body, style: 'concise' });
+            }}
+            disabled={aiBusy !== null || body.trim().length === 0}
+            accessibilityRole="button"
+            accessibilityLabel="Improve writing"
+          >
+            <Text style={styles.aiActionText}>Improve writing</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.aiAction}
+            onPress={() => {
+              void assist('summary', { body: body || subject });
+            }}
+            disabled={aiBusy !== null}
+            accessibilityRole="button"
+            accessibilityLabel="Summarize"
+          >
+            <Text style={styles.aiActionText}>Summarize</Text>
+          </TouchableOpacity>
         </View>
-      </Modal>
-    </View>
+
+        <ScrollView keyboardShouldPersistTaps="handled">
+          {aiBusy ? (
+            <View style={styles.aiStatusRow}>
+              <ActivityIndicator color={colors.secondaryAccent} />
+              <Text style={styles.aiStatusText}>Thinking</Text>
+            </View>
+          ) : null}
+          {aiError ? (
+            <View style={styles.aiStatusRow}>
+              <XCircle size={15} color={colors.danger} />
+              <Text style={styles.aiErrorText}>{aiError}</Text>
+            </View>
+          ) : null}
+          {aiResult && aiResult.keyPoints && aiResult.keyPoints.length > 0
+            ? aiResult.keyPoints.map((point, index) => (
+                <Text key={`${index}-${point.slice(0, 10)}`} style={styles.aiKeyPoint}>
+                  - {point}
+                </Text>
+              ))
+            : null}
+          {aiResults.map((value, index) => (
+            <TouchableOpacity
+              key={`${index}-${value.slice(0, 12)}`}
+              style={styles.aiSuggestion}
+              onPress={() => insertAiText(value)}
+              accessibilityRole="button"
+              accessibilityLabel="Insert AI suggestion"
+            >
+              <Text style={styles.aiSuggestionText}>{value}</Text>
+              <Text style={styles.aiInsert}>Insert</Text>
+            </TouchableOpacity>
+          ))}
+          {aiResult && !aiBusy && !aiError && aiResults.length === 0 ? (
+            <Text style={styles.aiStatusText}>No suggestion returned. Try again with more message context.</Text>
+          ) : null}
+        </ScrollView>
+      </ComposeSheet>
+    </KeyboardAvoidingView>
   );
+}
+
+function Keyboard_dismiss(): void {
+  try {
+    rn.Keyboard.dismiss();
+  } catch {
+    // Keyboard module unavailable on this platform.
+  }
 }
 
 const styles = StyleSheet.create({
@@ -825,386 +1063,259 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.base,
-    paddingTop: spacing.quad,
-    paddingBottom: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  headerSpacer: {
-    flex: 1,
-  },
-  cancel: {
-    paddingVertical: spacing.xs,
-    paddingRight: spacing.sm,
-    minWidth: 56,
-  },
-  cancelLabel: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  scheduleButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
     gap: spacing.xs,
     paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.border,
-    maxWidth: 160,
+    paddingTop: spacing.quad,
+    paddingBottom: spacing.sm,
   },
-  scheduleLabel: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.semibold,
+  iconButton: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerStatus: {
+    flex: 1,
+    paddingHorizontal: spacing.xs,
+  },
+  statusText: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+  },
+  statusError: {
+    color: colors.danger,
   },
   sendPill: {
-    minWidth: 82,
+    minWidth: 68,
+    height: 36,
+    marginLeft: spacing.xs,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
     borderRadius: radii.full,
     backgroundColor: colors.accent,
   },
-  sendPillBusy: {
-    opacity: 0.7,
+  sendPillDisabled: {
+    opacity: 0.45,
   },
   sendLabel: {
     color: colors.textInverse,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wider,
-  },
-  flight: {
-    position: 'absolute',
-    right: spacing.lg,
-    top: spacing.quad,
-    width: 14,
-    height: 3,
-    borderRadius: 2,
-    backgroundColor: colors.accent,
-  },
-  scroll: {
-    padding: spacing.base,
-    paddingBottom: spacing.huge,
-    gap: spacing.md,
-  },
-  sectionLabel: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wider,
-  },
-  accountRow: {
-    gap: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  noAccounts: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-  },
-  accountChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-    maxWidth: 240,
-  },
-  accountChipActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSubtle,
-  },
-  accountChipText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.xs,
-  },
-  accountChipTextActive: {
-    color: colors.accent,
+    fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.semibold,
   },
-  field: {
-    gap: spacing.xs,
+  scrollView: {
+    flex: 1,
   },
-  fieldLabel: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wider,
+  scroll: {
+    paddingHorizontal: spacing.base,
+    paddingBottom: spacing.xl,
   },
-  fieldBody: {
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    paddingBottom: spacing.xs,
-    gap: spacing.xs,
-  },
-  fieldInput: {
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    paddingVertical: spacing.xs,
-  },
-  chipWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  recipientChip: {
+  fromRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    maxWidth: 240,
+    gap: spacing.sm,
+    paddingVertical: spacing.sm,
   },
-  recipientChipText: {
-    color: colors.text,
-    fontSize: typography.fontSizes.xs,
-    flexShrink: 1,
-  },
-  chipRemove: {
+  fromLabel: {
+    width: 40,
     color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.bold,
+    fontSize: typography.fontSizes.base,
+  },
+  fromValue: {
+    flexShrink: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+  },
+  toRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  toField: {
+    flex: 1,
   },
   ccToggle: {
-    alignSelf: 'flex-start',
+    paddingHorizontal: spacing.sm,
+    paddingTop: spacing.md,
   },
   ccToggleText: {
     color: colors.accent,
-    fontSize: typography.fontSizes.xs,
+    fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.semibold,
   },
-  ccBlock: {
-    gap: spacing.md,
+  subjectRow: {
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: colors.borderSubtle,
+    marginTop: spacing.xs,
   },
   subjectInput: {
     color: colors.text,
-    fontSize: typography.fontSizes.md,
+    fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.semibold,
-    paddingVertical: spacing.xs,
-  },
-  bodyBox: {
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.lg,
-    backgroundColor: colors.surface,
-    padding: spacing.md,
+    paddingVertical: spacing.md,
   },
   bodyInput: {
+    minHeight: 220,
     color: colors.text,
     fontSize: typography.fontSizes.base,
     lineHeight: typography.lineHeights.base,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.md,
   },
-  stagedList: {
+  scheduledPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: spacing.sm,
+    marginTop: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.secondaryAccent,
+    backgroundColor: colors.secondaryAccentSubtle,
+  },
+  scheduledText: {
+    color: colors.secondaryAccent,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.medium,
+  },
+  aiButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
     gap: spacing.xs,
+    marginTop: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
-  stagedPill: {
+  aiButtonText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
+  },
+  errorBar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.md,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.dangerSubtle,
+    borderTopWidth: 1,
+    borderTopColor: colors.danger,
+  },
+  errorText: {
+    flex: 1,
+    color: colors.danger,
+    fontSize: typography.fontSizes.sm,
+  },
+  toast: {
+    position: 'absolute',
+    left: spacing.base,
+    right: spacing.base,
+    bottom: 76,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.md,
+    borderRadius: radii.lg,
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.surfaceElevated,
   },
-  stagedInfo: {
+  toastText: {
     flex: 1,
-    minWidth: 0,
-  },
-  stagedName: {
     color: colors.text,
-    fontSize: typography.fontSizes.xs,
-  },
-  stagedSize: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-  },
-  stagedRemove: {
-    color: colors.danger,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.bold,
-  },
-  toolRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  toolButton: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  toolLabel: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  quantyBar: {
-    marginTop: spacing.sm,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.secondaryAccent,
-    backgroundColor: colors.secondaryAccentSubtle,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  quantyHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  quantyTitle: {
-    color: colors.secondaryAccent,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.bold,
-  },
-  quantyActions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  quantyButton: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.full,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.secondaryAccent,
-  },
-  quantyButtonText: {
-    color: colors.text,
-    fontSize: typography.fontSizes.xs,
+    fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.medium,
   },
-  sheetOverlay: {
-    flex: 1,
-    justifyContent: 'flex-end',
-    backgroundColor: colors.overlay,
+  toastAction: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.semibold,
+    paddingLeft: spacing.base,
   },
-  sheetBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
+  menuRow: {
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.xs,
   },
-  sheet: {
-    backgroundColor: colors.modalBackground,
-    borderTopLeftRadius: radii.xl,
-    borderTopRightRadius: radii.xl,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.lg,
-    paddingBottom: spacing.xxxl,
-    maxHeight: '78%',
+  menuRowDisabled: {
+    opacity: 0.6,
   },
-  sheetHandle: {
-    alignSelf: 'center',
-    width: 40,
-    height: 4,
-    borderRadius: radii.full,
-    backgroundColor: colors.border,
-    marginBottom: spacing.md,
+  menuLabel: {
+    color: colors.text,
+    fontSize: typography.fontSizes.md,
   },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginBottom: spacing.sm,
+  menuLabelSelected: {
+    color: colors.accent,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  menuLabelDisabled: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.md,
+  },
+  menuSub: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.sm,
+    marginTop: 2,
   },
   sheetTitle: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+    marginBottom: spacing.xs,
+  },
+  sheetTitleInline: {
     color: colors.text,
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.bold,
   },
-  presetRow: {
+  aiHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
+    gap: spacing.sm,
+    marginBottom: spacing.md,
   },
-  presetLabel: {
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
+  aiActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+    marginBottom: spacing.md,
   },
-  presetTime: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-  },
-  customLabel: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wider,
-    marginTop: spacing.md,
-  },
-  customInput: {
-    marginTop: spacing.xs,
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.md,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.sm,
-  },
-  customApply: {
-    marginTop: spacing.sm,
-    alignSelf: 'flex-start',
+  aiAction: {
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs,
     borderRadius: radii.full,
-    backgroundColor: colors.accent,
+    borderWidth: 1,
+    borderColor: colors.secondaryAccent,
+    backgroundColor: colors.surface,
   },
-  customApplyText: {
-    color: colors.textInverse,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  aiBusyRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.sm,
-  },
-  aiBusyText: {
-    color: colors.textSecondary,
+  aiActionText: {
+    color: colors.text,
     fontSize: typography.fontSizes.sm,
   },
-  aiErrorRow: {
+  aiStatusRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
     paddingVertical: spacing.sm,
+  },
+  aiStatusText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
   },
   aiErrorText: {
     flex: 1,
     color: colors.danger,
     fontSize: typography.fontSizes.sm,
   },
-  aiKeyPoints: {
-    gap: spacing.xs,
-    marginBottom: spacing.sm,
-  },
   aiKeyPoint: {
     color: colors.textSecondary,
     fontSize: typography.fontSizes.sm,
+    marginBottom: spacing.xs,
   },
   aiSuggestion: {
     borderWidth: 1,
@@ -1222,14 +1333,7 @@ const styles = StyleSheet.create({
   },
   aiInsert: {
     color: colors.secondaryAccent,
-    fontSize: typography.fontSizes.tiny,
+    fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  aiEmpty: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    paddingVertical: spacing.md,
   },
 });
-

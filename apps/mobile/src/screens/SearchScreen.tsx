@@ -1,13 +1,14 @@
 /**
- * QuantMail Sovereign Mobile Client - SearchScreen
- * FTS5 Full-Text Search and Metadata Filter Matrix:
- *  - FTS5 Full-text input ("Search subject, sender, body...")
- *  - Filter Chips (Has attachments, Unread only, Flagged only, Last 30 days)
- *  - Live search results list with instant highlighting and category badges
- * Strict zero-emoji UI with Obsidian high-contrast theme.
+ * QuantMail Mobile - SearchScreen
+ * Search flow modeled on the Notion Mail iOS "searching" reference:
+ *  - Autofocused search field with clear and cancel
+ *  - 300 ms debounced query against the real threads API (q param)
+ *  - Recent searches persisted through the generic storage helpers
+ *  - Results grouped into People (derived from thread participants) and Messages
+ *  - Highlighted match text, empty / loading / error / no-results states
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -16,445 +17,410 @@ import {
   TextInput,
   StyleSheet,
   ActivityIndicator,
-  RefreshControl,
-  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as Haptics from 'expo-haptics';
-import {
-  Search,
-  XCircle,
-  Paperclip,
-  Mail,
-  Star,
-  Clock,
-  Filter,
-  ShieldCheck,
-  ChevronRight,
-  User,
-  Inbox,
-} from 'lucide-react-native';
+import { useNavigation } from '@react-navigation/native';
+import { Search, XCircle, Clock, User, Mail } from 'lucide-react-native';
 import { colors } from '../theme/colors';
-import { spacing, radii, typography, cardStyles } from '../theme/spacing';
-import { Thread, Category } from '../types';
+import { spacing, radii, typography } from '../theme/spacing';
+import { Thread } from '../types';
 import { apiClient } from '../lib/api-client';
+import { storage } from '../lib/storage';
 
-interface FilterOption {
-  id: string;
-  label: string;
-  active: boolean;
+const RECENTS_KEY = 'quantmail:search:recents';
+const RECENTS_MAX = 8;
+const DEBOUNCE_MS = 300;
+const RESULT_LIMIT = 40;
+const PEOPLE_MAX = 5;
+
+type SearchStatus = 'idle' | 'loading' | 'done' | 'error';
+
+interface PersonRow {
+  address: string;
+  messageCount: number;
 }
 
-const SEED_SEARCH_THREADS: Thread[] = [
-  {
-    threadId: 'th-search-01',
-    ownerId: 'default-owner',
-    accountIds: ['acc-mox-01'],
-    subject: 'QuantOS v3.0 Mainnet Hardfork Specification & Deployment Schedule',
-    snippet:
-      'Attached is the final Ed25519 signature payload and consensus parameters for the upcoming network cutover...',
-    participants: ['core-team@quantmail.in', 'alice@quantmail.in'],
-    primarySender: 'Core Engineering',
-    folder: 'INBOX',
-    category: 'PRIMARY',
-    focus: 'FOCUSED',
-    unread: true,
-    flagged: true,
-    highestPhishingRisk: 0,
-    phishingVerdict: 'LEGITIMATE',
-    messageCount: 4,
-    lastMessageAt: '10 min ago',
-    createdAt: new Date(Date.now() - 3600000).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    threadId: 'th-search-02',
-    ownerId: 'default-owner',
-    accountIds: ['acc-mox-01'],
-    subject: 'Cloudflare Zero Trust Tunnel Audit & DNS Route Verification',
-    snippet:
-      'All MX and DMARC 2048-bit DKIM records have propagated cleanly across root authority nameservers.',
-    participants: ['cloudflare@alerts.cloudflare.com', 'alice@quantmail.in'],
-    primarySender: 'Cloudflare Infrastructure',
-    folder: 'INBOX',
-    category: 'UPDATES',
-    focus: 'FOCUSED',
-    unread: false,
-    flagged: false,
-    highestPhishingRisk: 0,
-    phishingVerdict: 'LEGITIMATE',
-    messageCount: 2,
-    lastMessageAt: '2 hours ago',
-    createdAt: new Date(Date.now() - 7200000).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    threadId: 'th-search-03',
-    ownerId: 'default-owner',
-    accountIds: ['acc-gmail-02'],
-    subject: 'GitHub Security Advisory: Dependency Vulnerability Alert',
-    snippet:
-      'A critical advisory was detected in upstream crypto primitives. Review patch diff attached in repository PR.',
-    participants: ['notifications@github.com', 'alice.work@gmail.com'],
-    primarySender: 'GitHub Security',
-    folder: 'INBOX',
-    category: 'PRIMARY',
-    focus: 'FOCUSED',
-    unread: true,
-    flagged: false,
-    highestPhishingRisk: 10,
-    phishingVerdict: 'LEGITIMATE',
-    messageCount: 1,
-    lastMessageAt: 'Yesterday',
-    createdAt: new Date(Date.now() - 86400000).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    threadId: 'th-search-04',
-    ownerId: 'default-owner',
-    accountIds: ['acc-mox-01'],
-    subject: 'Stripe Settlement Statement & Monthly Invoice Breakdown',
-    snippet:
-      'Your monthly payout of $48,250.00 USD has cleared settlement to designated sovereign custody account.',
-    participants: ['invoicing@stripe.com', 'alice@quantmail.in'],
-    primarySender: 'Stripe Billing',
-    folder: 'INBOX',
-    category: 'UPDATES',
-    focus: 'OTHER',
-    unread: false,
-    flagged: true,
-    highestPhishingRisk: 0,
-    phishingVerdict: 'LEGITIMATE',
-    messageCount: 3,
-    lastMessageAt: '3 days ago',
-    createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    threadId: 'th-search-05',
-    ownerId: 'default-owner',
-    accountIds: ['acc-outlook-03'],
-    subject: 'Enterprise Procurement Review: Sovereign Node Licenses',
-    snippet:
-      'Please find contract addendum attached with redline comments regarding indemnification terms.',
-    participants: ['legal@enterprise.com', 'alice@enterprise.outlook.com'],
-    primarySender: 'Enterprise Counsel',
-    folder: 'ARCHIVE',
-    category: 'PRIMARY',
-    focus: 'FOCUSED',
-    unread: false,
-    flagged: false,
-    highestPhishingRisk: 5,
-    phishingVerdict: 'LEGITIMATE',
-    messageCount: 8,
-    lastMessageAt: '1 week ago',
-    createdAt: new Date(Date.now() - 86400000 * 7).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-];
+type ListRow =
+  | { key: string; kind: 'header'; title: string }
+  | { key: string; kind: 'person'; person: PersonRow }
+  | { key: string; kind: 'thread'; thread: Thread };
+
+/** Renders text with every case-insensitive occurrence of `needle` highlighted. */
+function renderHighlighted(
+  text: string,
+  needle: string,
+  baseStyle: object,
+  numberOfLines?: number
+): React.ReactElement {
+  const target = needle.trim().toLowerCase();
+  if (!target || !text) {
+    return (
+      <Text style={baseStyle} numberOfLines={numberOfLines}>
+        {text}
+      </Text>
+    );
+  }
+
+  const lower = text.toLowerCase();
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  let idx = lower.indexOf(target, cursor);
+
+  while (idx !== -1) {
+    if (idx > cursor) {
+      parts.push(<Text key={`p-${cursor}`}>{text.slice(cursor, idx)}</Text>);
+    }
+    parts.push(
+      <Text key={`h-${idx}`} style={styles.highlight}>
+        {text.slice(idx, idx + target.length)}
+      </Text>
+    );
+    cursor = idx + target.length;
+    idx = lower.indexOf(target, cursor);
+  }
+
+  if (cursor < text.length) {
+    parts.push(<Text key={`p-${cursor}`}>{text.slice(cursor)}</Text>);
+  }
+
+  return (
+    <Text style={baseStyle} numberOfLines={numberOfLines}>
+      {parts}
+    </Text>
+  );
+}
+
+function parseRecents(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 export const SearchScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
-  const [searchQuery, setSearchQuery] = useState('');
-  const [isSearching, setIsSearching] = useState(false);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [rawThreads, setRawThreads] = useState<Thread[]>(SEED_SEARCH_THREADS);
+  const navigation = useNavigation<any>();
+  const inputRef = useRef<any>(null);
+  const requestSeq = useRef(0);
 
-  // Filters State
-  const [filterAttachments, setFilterAttachments] = useState(false);
-  const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
-  const [filterFlaggedOnly, setFilterFlaggedOnly] = useState(false);
-  const [filterLast30Days, setFilterLast30Days] = useState(false);
+  const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [focused, setFocused] = useState(false);
+  const [recents, setRecents] = useState<string[]>([]);
+  const [results, setResults] = useState<Thread[]>([]);
+  const [status, setStatus] = useState<SearchStatus>('idle');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
 
-  const fetchRemoteSearchResults = useCallback(async (query: string) => {
-    if (!query.trim()) {
+  // Autofocus the field on mount.
+  useEffect(() => {
+    const timer = setTimeout(() => inputRef.current?.focus(), 50);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // Load persisted recent searches.
+  useEffect(() => {
+    let active = true;
+    storage
+      .getItem(RECENTS_KEY)
+      .then((raw) => {
+        if (active) setRecents(parseRecents(raw));
+      })
+      .catch(() => {
+        // Recents are optional; ignore storage read failures.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Debounce the raw query.
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query.trim()), DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  // Run the search for the debounced query against the real API.
+  useEffect(() => {
+    const seq = ++requestSeq.current;
+    if (!debouncedQuery) {
+      setResults([]);
+      setErrorMessage(null);
+      setStatus('idle');
       return;
     }
-    setIsSearching(true);
-    try {
-      const results = await apiClient.getThreads({
-        q: query.trim(),
-        unreadOnly: filterUnreadOnly,
-        flaggedOnly: filterFlaggedOnly,
+
+    setStatus('loading');
+    setErrorMessage(null);
+    apiClient
+      .getThreads({ q: debouncedQuery, limit: RESULT_LIMIT })
+      .then((rows) => {
+        if (seq !== requestSeq.current) return;
+        setResults(rows ?? []);
+        setStatus('done');
+      })
+      .catch((err: any) => {
+        if (seq !== requestSeq.current) return;
+        setResults([]);
+        setErrorMessage(err?.message || 'Search request failed.');
+        setStatus('error');
       });
-      if (results && results.length > 0) {
-        setRawThreads(results);
+  }, [debouncedQuery, retryToken]);
+
+  const persistRecent = (term: string) => {
+    const value = term.trim();
+    if (!value) return;
+    setRecents((prev) => {
+      const next = [value, ...prev.filter((r) => r.toLowerCase() !== value.toLowerCase())].slice(
+        0,
+        RECENTS_MAX
+      );
+      storage.setItem(RECENTS_KEY, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  };
+
+  const clearRecents = () => {
+    setRecents([]);
+    storage.removeItem(RECENTS_KEY).catch(() => {});
+  };
+
+  const clearQuery = () => {
+    setQuery('');
+    inputRef.current?.focus();
+  };
+
+  const cancelSearch = () => {
+    setQuery('');
+    inputRef.current?.blur();
+    if (navigation.canGoBack && navigation.canGoBack()) {
+      navigation.goBack();
+    }
+  };
+
+  const openThread = (thread: Thread) => {
+    persistRecent(debouncedQuery || query);
+    navigation.navigate('ThreadDetail', {
+      threadId: thread.threadId,
+      subject: thread.subject,
+    });
+  };
+
+  // People are derived from thread participants, since no contacts search endpoint is wired up.
+  const people = useMemo<PersonRow[]>(() => {
+    const q = debouncedQuery.toLowerCase();
+    if (!q) return [];
+    const counts = new Map<string, number>();
+    for (const thread of results) {
+      for (const address of thread.participants ?? []) {
+        if (!address.toLowerCase().includes(q)) continue;
+        counts.set(address, (counts.get(address) ?? 0) + 1);
       }
-    } catch {
-      // Retain local client-side FTS search
-    } finally {
-      setIsSearching(false);
     }
-  }, [filterUnreadOnly, filterFlaggedOnly]);
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, PEOPLE_MAX)
+      .map(([address, messageCount]) => ({ address, messageCount }));
+  }, [results, debouncedQuery]);
 
-  const onRefresh = async () => {
-    setIsRefreshing(true);
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    if (searchQuery.trim()) {
-      await fetchRemoteSearchResults(searchQuery);
+  // Flatten grouped results into one list so a single FlatList renders headers and rows.
+  const rows = useMemo<ListRow[]>(() => {
+    const out: ListRow[] = [];
+    if (people.length > 0) {
+      out.push({ key: 'h-people', kind: 'header', title: 'People' });
+      people.forEach((person) =>
+        out.push({ key: `p-${person.address}`, kind: 'person', person })
+      );
     }
-    setIsRefreshing(false);
-  };
-
-  const handleQueryChange = (text: string) => {
-    setSearchQuery(text);
-    if (text.length > 2) {
-      fetchRemoteSearchResults(text);
+    if (results.length > 0) {
+      out.push({ key: 'h-messages', kind: 'header', title: 'Messages' });
+      results.forEach((thread) =>
+        out.push({ key: `t-${thread.threadId}`, kind: 'thread', thread })
+      );
     }
-  };
+    return out;
+  }, [people, results]);
 
-  const clearSearch = async () => {
-    await Haptics.selectionAsync();
-    setSearchQuery('');
-  };
+  const renderPerson = (person: PersonRow) => (
+    <TouchableOpacity
+      style={styles.row}
+      activeOpacity={0.7}
+      onPress={() => {
+        persistRecent(debouncedQuery || query);
+        setQuery(person.address);
+      }}
+    >
+      <View style={styles.avatar}>
+        <User size={16} color={colors.muted} />
+      </View>
+      <View style={styles.rowBody}>
+        {renderHighlighted(person.address, debouncedQuery, styles.personAddress, 1)}
+        <Text style={styles.metaText}>
+          {person.messageCount} {person.messageCount === 1 ? 'thread' : 'threads'}
+        </Text>
+      </View>
+    </TouchableOpacity>
+  );
 
-  // Client-side FTS filtering logic
-  const filteredResults = useMemo(() => {
-    let list = rawThreads;
+  const renderThread = (thread: Thread) => (
+    <TouchableOpacity style={styles.row} activeOpacity={0.7} onPress={() => openThread(thread)}>
+      <View style={styles.rowBody}>
+        <View style={styles.threadHeaderRow}>
+          <Text style={[styles.senderText, thread.unread && styles.unreadText]} numberOfLines={1}>
+            {thread.primarySender || 'Unknown sender'}
+          </Text>
+          <Text style={styles.metaText}>{thread.lastMessageAt}</Text>
+        </View>
+        {renderHighlighted(thread.subject, debouncedQuery, styles.subjectText, 1)}
+        {renderHighlighted(thread.snippet, debouncedQuery, styles.snippetText, 2)}
+      </View>
+    </TouchableOpacity>
+  );
 
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      list = list.filter(
-        (t) =>
-          t.subject.toLowerCase().includes(q) ||
-          t.snippet.toLowerCase().includes(q) ||
-          t.primarySender.toLowerCase().includes(q) ||
-          t.participants.some((p) => p.toLowerCase().includes(q))
+  const trimmedQuery = query.trim();
+  const awaitingDebounce = trimmedQuery.length > 0 && trimmedQuery !== debouncedQuery;
+
+  const renderBody = () => {
+    // No query: show recents or the idle prompt.
+    if (!trimmedQuery) {
+      if (recents.length === 0) {
+        return (
+          <View style={styles.centerBox}>
+            <Search size={36} color={colors.border} />
+            <Text style={styles.emptyTitle}>Search your email</Text>
+            <Text style={styles.emptySubtitle}>
+              Search by sender, subject, or message content across connected accounts.
+            </Text>
+          </View>
+        );
+      }
+      return (
+        <FlatList
+          data={recents}
+          keyExtractor={(item: string) => item}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          contentContainerStyle={{ paddingBottom: insets.bottom + 80 }}
+          ListHeaderComponent={
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionHeaderText}>Recent searches</Text>
+              <TouchableOpacity onPress={clearRecents} hitSlop={8}>
+                <Text style={styles.clearRecentsText}>Clear</Text>
+              </TouchableOpacity>
+            </View>
+          }
+          renderItem={({ item }: { item: string }) => (
+            <TouchableOpacity style={styles.row} activeOpacity={0.7} onPress={() => setQuery(item)}>
+              <Clock size={16} color={colors.muted} />
+              <Text style={styles.recentText} numberOfLines={1}>
+                {item}
+              </Text>
+            </TouchableOpacity>
+          )}
+        />
       );
     }
 
-    if (filterUnreadOnly) {
-      list = list.filter((t) => t.unread);
-    }
-
-    if (filterFlaggedOnly) {
-      list = list.filter((t) => t.flagged);
-    }
-
-    if (filterAttachments) {
-      // Match threads with attachment mentions or attachment flags
-      list = list.filter(
-        (t) =>
-          t.subject.toLowerCase().includes('payload') ||
-          t.subject.toLowerCase().includes('contract') ||
-          t.snippet.toLowerCase().includes('attached')
+    if (awaitingDebounce || status === 'loading') {
+      return (
+        <View style={styles.centerBox}>
+          <ActivityIndicator size="small" color={colors.accent} />
+          <Text style={styles.metaText}>Searching...</Text>
+        </View>
       );
     }
 
-    if (filterLast30Days) {
-      const thirtyDaysAgo = Date.now() - 86400000 * 30;
-      list = list.filter((t) => new Date(t.createdAt).getTime() >= thirtyDaysAgo);
+    if (status === 'error') {
+      return (
+        <View style={styles.centerBox}>
+          <Text style={styles.emptyTitle}>Search failed</Text>
+          <Text style={styles.emptySubtitle}>{errorMessage}</Text>
+          <TouchableOpacity
+            style={styles.retryButton}
+            onPress={() => setRetryToken((n) => n + 1)}
+            activeOpacity={0.7}
+          >
+            <Text style={styles.retryText}>Try again</Text>
+          </TouchableOpacity>
+        </View>
+      );
     }
 
-    return list;
-  }, [
-    rawThreads,
-    searchQuery,
-    filterUnreadOnly,
-    filterFlaggedOnly,
-    filterAttachments,
-    filterLast30Days,
-  ]);
-
-  const renderThreadItem = ({ item }: { item: Thread }) => {
-    const categoryColor = colors.categories[item.category] || colors.accent;
+    if (status === 'done' && rows.length === 0) {
+      return (
+        <View style={styles.centerBox}>
+          <Mail size={36} color={colors.border} />
+          <Text style={styles.emptyTitle}>No results</Text>
+          <Text style={styles.emptySubtitle}>
+            Nothing matched "{debouncedQuery}". Try a different sender, subject, or keyword.
+          </Text>
+        </View>
+      );
+    }
 
     return (
-      <TouchableOpacity
-        style={[
-          cardStyles.obsidian,
-          styles.threadCard,
-          item.unread && styles.unreadThreadCard,
-        ]}
-        onPress={() => Haptics.selectionAsync()}
-        activeOpacity={0.7}
-      >
-        <View style={styles.cardHeaderRow}>
-          <View style={styles.senderGroup}>
-            {item.unread && <View style={styles.unreadDot} />}
-            <Text style={[styles.senderName, item.unread && styles.unreadBold]} numberOfLines={1}>
-              {item.primarySender}
-            </Text>
-            {item.messageCount > 1 && (
-              <View style={styles.countBadge}>
-                <Text style={styles.countBadgeText}>{item.messageCount}</Text>
+      <FlatList
+        data={rows}
+        keyExtractor={(item: ListRow) => item.key}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        contentContainerStyle={{ paddingBottom: insets.bottom + 80 }}
+        renderItem={({ item }: { item: ListRow }) => {
+          if (item.kind === 'header') {
+            return (
+              <View style={styles.sectionHeader}>
+                <Text style={styles.sectionHeaderText}>{item.title}</Text>
               </View>
-            )}
-          </View>
-
-          <View style={styles.headerRight}>
-            {item.flagged && <Star size={13} color={colors.warning} fill={colors.warning} />}
-            <Text style={styles.timestamp}>{item.lastMessageAt}</Text>
-          </View>
-        </View>
-
-        <Text style={[styles.subjectText, item.unread && styles.unreadBold]} numberOfLines={1}>
-          {item.subject}
-        </Text>
-
-        <Text style={styles.snippetText} numberOfLines={2}>
-          {item.snippet}
-        </Text>
-
-        <View style={styles.cardFooterRow}>
-          <View style={[styles.categoryPill, { backgroundColor: categoryColor + '1A', borderColor: categoryColor + '55' }]}>
-            <Text style={[styles.categoryPillText, { color: categoryColor }]}>
-              {item.category}
-            </Text>
-          </View>
-
-          <View style={styles.footerTags}>
-            {item.phishingVerdict === 'LEGITIMATE' && (
-              <View style={styles.securityTag}>
-                <ShieldCheck size={12} color={colors.success} />
-                <Text style={styles.securityTagText}>DKIM Valid</Text>
-              </View>
-            )}
-            <View style={styles.folderTag}>
-              <Inbox size={11} color={colors.muted} />
-              <Text style={styles.folderTagText}>{item.folder}</Text>
-            </View>
-          </View>
-        </View>
-      </TouchableOpacity>
+            );
+          }
+          if (item.kind === 'person') return renderPerson(item.person);
+          return renderThread(item.thread);
+        }}
+      />
     );
   };
 
+  const showCancel = focused || query.length > 0;
+
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      {/* Search Header Input */}
-      <View style={styles.headerArea}>
-        <View style={styles.searchInputContainer}>
+      <View style={styles.headerRow}>
+        <View style={styles.inputWrapper}>
           <Search size={18} color={colors.muted} style={styles.searchIcon} />
           <TextInput
-            style={styles.searchInput}
-            placeholder="Search subject, sender, body (FTS5)..."
+            ref={inputRef}
+            style={styles.input}
+            placeholder="Search emails"
             placeholderTextColor={colors.muted}
-            value={searchQuery}
-            onChangeText={handleQueryChange}
+            value={query}
+            onChangeText={setQuery}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            onSubmitEditing={() => persistRecent(query)}
             returnKeyType="search"
             autoCorrect={false}
             autoCapitalize="none"
+            autoFocus
+            clearButtonMode="never"
+            accessibilityLabel="Search emails"
           />
-          {isSearching ? (
-            <ActivityIndicator size="small" color={colors.accent} style={styles.clearIcon} />
-          ) : searchQuery.length > 0 ? (
-            <TouchableOpacity onPress={clearSearch} style={styles.clearIcon}>
+          {query.length > 0 && (
+            <TouchableOpacity onPress={clearQuery} style={styles.clearButton} hitSlop={8}>
               <XCircle size={18} color={colors.muted} />
             </TouchableOpacity>
-          ) : null}
+          )}
         </View>
-
-        {/* Filter Chips Carousel */}
-        <View style={styles.filtersScroll}>
-          <TouchableOpacity
-            style={[styles.filterChip, filterAttachments && styles.filterChipActive]}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setFilterAttachments(!filterAttachments);
-            }}
-          >
-            <Paperclip
-              size={12}
-              color={filterAttachments ? colors.accent : colors.muted}
-            />
-            <Text
-              style={[
-                styles.filterChipText,
-                filterAttachments && styles.filterChipTextActive,
-              ]}
-            >
-              Has attachments
-            </Text>
+        {showCancel && (
+          <TouchableOpacity onPress={cancelSearch} style={styles.cancelButton} hitSlop={8}>
+            <Text style={styles.cancelText}>Cancel</Text>
           </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.filterChip, filterUnreadOnly && styles.filterChipActive]}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setFilterUnreadOnly(!filterUnreadOnly);
-            }}
-          >
-            <Mail size={12} color={filterUnreadOnly ? colors.accent : colors.muted} />
-            <Text
-              style={[
-                styles.filterChipText,
-                filterUnreadOnly && styles.filterChipTextActive,
-              ]}
-            >
-              Unread only
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.filterChip, filterFlaggedOnly && styles.filterChipActive]}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setFilterFlaggedOnly(!filterFlaggedOnly);
-            }}
-          >
-            <Star size={12} color={filterFlaggedOnly ? colors.warning : colors.muted} />
-            <Text
-              style={[
-                styles.filterChipText,
-                filterFlaggedOnly && { color: colors.warning, fontWeight: '700' },
-              ]}
-            >
-              Flagged only
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.filterChip, filterLast30Days && styles.filterChipActive]}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setFilterLast30Days(!filterLast30Days);
-            }}
-          >
-            <Clock size={12} color={filterLast30Days ? colors.accent : colors.muted} />
-            <Text
-              style={[
-                styles.filterChipText,
-                filterLast30Days && styles.filterChipTextActive,
-              ]}
-            >
-              Last 30 days
-            </Text>
-          </TouchableOpacity>
-        </View>
+        )}
       </View>
 
-      {/* Results Header Status */}
-      <View style={styles.resultStatsRow}>
-        <Text style={styles.resultStatsText}>
-          {filteredResults.length} {filteredResults.length === 1 ? 'match' : 'matches'} found
-        </Text>
-        <Text style={styles.indexerText}>SQLite FTS5 Indexed</Text>
-      </View>
-
-      {/* Live Search Results List */}
-      <FlatList<Thread>
-        data={filteredResults}
-        keyExtractor={(item: Thread) => item.threadId}
-        renderItem={renderThreadItem}
-        contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + 80 }]}
-        refreshControl={
-          <RefreshControl
-            refreshing={isRefreshing}
-            onRefresh={onRefresh}
-            tintColor={colors.accent}
-          />
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyContainer}>
-            <Search size={36} color={colors.muted} />
-            <Text style={styles.emptyTitle}>No Matching Messages</Text>
-            <Text style={styles.emptySubtitle}>
-              Try refining your full-text search keywords or resetting active filter chips.
-            </Text>
-          </View>
-        }
-      />
+      <View style={styles.bodyArea}>{renderBody()}</View>
     </View>
   );
 };
@@ -464,15 +430,17 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
-  headerArea: {
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: spacing.base,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.sm,
     borderBottomWidth: 1,
     borderBottomColor: colors.borderSubtle,
-    gap: spacing.sm,
   },
-  searchInputContainer: {
+  inputWrapper: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: colors.surface,
@@ -480,184 +448,37 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: radii.md,
     paddingHorizontal: spacing.md,
-    height: 42,
+    height: 40,
   },
   searchIcon: {
     marginRight: spacing.sm,
   },
-  searchInput: {
+  input: {
     flex: 1,
     color: colors.text,
     fontSize: typography.fontSizes.sm,
     paddingVertical: 0,
   },
-  clearIcon: {
+  clearButton: {
     padding: spacing.xxs,
   },
-  filtersScroll: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  filterChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.surfaceElevated,
-    borderColor: colors.border,
-    borderWidth: 1,
-    paddingHorizontal: spacing.sm,
+  cancelButton: {
     paddingVertical: spacing.xs,
-    borderRadius: radii.full,
   },
-  filterChipActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSubtle,
-  },
-  filterChipText: {
-    fontSize: 11,
-    color: colors.muted,
-  },
-  filterChipTextActive: {
+  cancelText: {
     color: colors.accent,
-    fontWeight: '700',
-  },
-  resultStatsRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: spacing.base,
-    paddingVertical: spacing.xs,
-    backgroundColor: colors.surfaceElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  resultStatsText: {
-    fontSize: 11,
-    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
     fontWeight: '600',
   },
-  indexerText: {
-    fontSize: 10,
-    color: colors.muted,
-    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
-  },
-  listContent: {
-    padding: spacing.base,
-    gap: spacing.sm,
-  },
-  threadCard: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: radii.lg,
-    padding: spacing.base,
-    gap: spacing.xs,
-  },
-  unreadThreadCard: {
-    borderColor: colors.accent + '66',
-    backgroundColor: '#0A121E',
-  },
-  cardHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  senderGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
+  bodyArea: {
     flex: 1,
   },
-  unreadDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: colors.accent,
-  },
-  senderName: {
-    fontSize: typography.fontSizes.sm,
-    color: colors.text,
-    fontWeight: '500',
-  },
-  unreadBold: {
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  countBadge: {
-    backgroundColor: colors.surfaceElevated,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: radii.xs,
-  },
-  countBadgeText: {
-    fontSize: 10,
-    color: colors.muted,
-    fontWeight: '700',
-  },
-  headerRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  timestamp: {
-    fontSize: 11,
-    color: colors.muted,
-  },
-  subjectText: {
-    fontSize: typography.fontSizes.sm,
-    color: colors.textSecondary,
-  },
-  snippetText: {
-    fontSize: 12,
-    color: colors.muted,
-    lineHeight: 16,
-  },
-  cardFooterRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: spacing.xs,
-  },
-  categoryPill: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radii.xs,
-    borderWidth: 1,
-  },
-  categoryPillText: {
-    fontSize: 10,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-  },
-  footerTags: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  securityTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xxs,
-  },
-  securityTagText: {
-    fontSize: 10,
-    color: colors.success,
-    fontWeight: '600',
-  },
-  folderTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xxs,
-  },
-  folderTagText: {
-    fontSize: 10,
-    color: colors.muted,
-  },
-  emptyContainer: {
+  centerBox: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: spacing.xxxl,
+    paddingHorizontal: spacing.base,
     gap: spacing.sm,
   },
   emptyTitle: {
@@ -669,6 +490,101 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.sm,
     color: colors.muted,
     textAlign: 'center',
-    maxWidth: 260,
+    maxWidth: 280,
+  },
+  retryButton: {
+    marginTop: spacing.xs,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: radii.full,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.xs,
+  },
+  retryText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: '600',
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.background,
+  },
+  sectionHeaderText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.muted,
+    textTransform: 'uppercase',
+  },
+  clearRecentsText: {
+    fontSize: 12,
+    color: colors.accent,
+    fontWeight: '600',
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  rowBody: {
+    flex: 1,
+    gap: 2,
+  },
+  avatar: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: colors.surfaceElevated,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  personAddress: {
+    fontSize: typography.fontSizes.sm,
+    color: colors.text,
+  },
+  recentText: {
+    flex: 1,
+    fontSize: typography.fontSizes.sm,
+    color: colors.text,
+  },
+  threadHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  senderText: {
+    flex: 1,
+    fontSize: typography.fontSizes.sm,
+    color: colors.textSecondary,
+  },
+  unreadText: {
+    color: colors.text,
+    fontWeight: '700',
+  },
+  subjectText: {
+    fontSize: typography.fontSizes.sm,
+    color: colors.text,
+  },
+  snippetText: {
+    fontSize: 12,
+    lineHeight: 16,
+    color: colors.muted,
+  },
+  metaText: {
+    fontSize: 11,
+    color: colors.muted,
+  },
+  highlight: {
+    color: colors.accent,
+    fontWeight: '700',
+    backgroundColor: colors.accentSubtle,
   },
 });

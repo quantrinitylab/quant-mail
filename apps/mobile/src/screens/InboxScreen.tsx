@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Modal,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -14,44 +16,77 @@ import {
 import {
   AlertTriangle,
   Archive,
+  Calendar,
   Check,
+  CheckCheck,
   ChevronDown,
   Clock,
-  Filter,
+  FileText,
   Inbox,
+  Info,
   Mail,
-  Plus,
   RefreshCw,
   Search,
+  Send,
+  ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   SquarePen,
+  Star,
   Trash2,
   X,
 } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, Folder, Thread } from '../types';
+import { Account, Category, Draft, Focus, Folder, Thread, ThreadPatch } from '../types';
 import { apiClient } from '../lib/api-client';
+import { storage } from '../lib/storage';
 import {
   avatarColor,
   errorMessage,
   formatScheduledAt,
   initialsFor,
+  rn,
   snoozePresets,
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
-import { CategoryChips, CategoryFilter, FocusTab } from '../components/CategoryChips';
 import { FolderDrawer } from '../components/FolderDrawer';
-import { ThreadAction, ThreadCard } from '../components/ThreadCard';
+import {
+  DEFAULT_SWIPE_PREFS,
+  DraftRow,
+  SWIPE_PREFS_KEY,
+  SwipePrefs,
+  ThreadAction,
+  ThreadCard,
+  ThreadCardSkeleton,
+  resolveSwipePrefs,
+  swipeActionVerb,
+} from '../components/ThreadCard';
+import type { ComposeParams } from './ComposeScreen';
 
 export interface InboxScreenProps {
   navigation: {
     navigate: {
       (screen: 'ThreadDetail', params: { threadId: string; subject: string }): void;
-      (screen: 'Compose', params?: { threadId?: string; inReplyTo?: string; subject?: string; to?: string[] }): void;
+      (screen: 'Compose', params?: ComposeParams): void;
     };
   };
 }
+
+type ViewFilter = 'ALL' | 'UNREAD' | 'STARRED';
+type ViewChip = 'INBOX' | 'UNREAD' | 'STARRED' | 'DRAFTS' | 'SENT';
+type CategoryFilter = Category | 'ALL';
+type FocusFilter = Focus | 'ALL';
+
+type ListRow =
+  | { kind: 'thread'; key: string; thread: Thread }
+  | { kind: 'draft'; key: string; draft: Draft };
+
+const PAGE_SIZE = 50;
+const TAB_BAR_HEIGHT = 60;
+const SKELETON_COUNT = 8;
+const UNREAD_COUNT_CAP = 100;
 
 const FOLDER_TITLES: Record<Folder, string> = {
   INBOX: 'Inbox',
@@ -64,38 +99,170 @@ const FOLDER_TITLES: Record<Folder, string> = {
   TRASH: 'Trash',
 };
 
+const FOLDER_ICONS: Record<Folder, any> = {
+  INBOX: Inbox,
+  SENT: Send,
+  DRAFTS: FileText,
+  SNOOZED: Clock,
+  SCHEDULED: Calendar,
+  ARCHIVE: Archive,
+  SPAM: ShieldAlert,
+  TRASH: Trash2,
+};
+
+const VIEW_CHIPS: Array<{ id: ViewChip; label: string; Icon: any }> = [
+  { id: 'INBOX', label: 'Inbox', Icon: Inbox },
+  { id: 'UNREAD', label: 'Unread', Icon: Mail },
+  { id: 'STARRED', label: 'Starred', Icon: Star },
+  { id: 'DRAFTS', label: 'Drafts', Icon: FileText },
+  { id: 'SENT', label: 'Sent', Icon: Send },
+];
+
+const CATEGORY_OPTIONS: Array<{ id: CategoryFilter; label: string }> = [
+  { id: 'ALL', label: 'All' },
+  { id: 'PRIMARY', label: 'Primary' },
+  { id: 'SOCIAL', label: 'Social' },
+  { id: 'UPDATES', label: 'Updates' },
+  { id: 'PROMOTIONS', label: 'Promotions' },
+  { id: 'FORUMS', label: 'Forums' },
+];
+
+const FOCUS_OPTIONS: Array<{ id: FocusFilter; label: string }> = [
+  { id: 'ALL', label: 'All' },
+  { id: 'FOCUSED', label: 'Focused' },
+  { id: 'OTHER', label: 'Other' },
+];
+
+const SHOW_OPTIONS: Array<{ id: ViewFilter; label: string }> = [
+  { id: 'ALL', label: 'All mail' },
+  { id: 'UNREAD', label: 'Unread' },
+  { id: 'STARRED', label: 'Starred' },
+];
+
+function mergeThread(current: Thread, updated: Thread): Thread {
+  return { ...current, ...updated, messages: updated.messages ?? current.messages };
+}
+
+function formatUnread(count: number): string {
+  return count >= UNREAD_COUNT_CAP ? `${UNREAD_COUNT_CAP - 1}+` : String(count);
+}
+
+interface FilterPillProps {
+  label: string;
+  active: boolean;
+  onPress: () => void;
+  dotColor?: string;
+}
+
+function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): React.ReactNode {
+  return (
+    <TouchableOpacity
+      onPress={onPress}
+      activeOpacity={0.8}
+      style={[styles.pill, active && styles.pillActive]}
+      accessibilityRole="button"
+      accessibilityState={{ selected: active }}
+      accessibilityLabel={label}
+    >
+      {dotColor ? <View style={[styles.pillDot, { backgroundColor: dotColor }]} /> : null}
+      <Text style={[styles.pillText, active && styles.pillTextActive]}>{label}</Text>
+      {active ? <Check size={13} color={colors.accent} /> : null}
+    </TouchableOpacity>
+  );
+}
+
 export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
+  const insets = useSafeAreaInsets();
+
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+  const [accountsReady, setAccountsReady] = useState(false);
   const [folder, setFolder] = useState<Folder>('INBOX');
+  const [viewFilter, setViewFilter] = useState<ViewFilter>('ALL');
   const [category, setCategory] = useState<CategoryFilter>('ALL');
-  const [focus, setFocus] = useState<FocusTab>('FOCUSED');
+  const [focus, setFocus] = useState<FocusFilter>('ALL');
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [filterModalOpen, setFilterModalOpen] = useState(false);
-  const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
-  const [filterFlaggedOnly, setFilterFlaggedOnly] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [threads, setThreads] = useState<Thread[]>([]);
-  const [unreadCounts, setUnreadCounts] = useState<{ focused: number; other: number }>({
-    focused: 0,
-    other: 0,
-  });
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [snoozeTarget, setSnoozeTarget] = useState<Thread | null>(null);
-  const [snoozing, setSnoozing] = useState(false);
-  const [selectedThreadIds, setSelectedThreadIds] = useState<Set<string>>(new Set());
+  const [inboxUnread, setInboxUnread] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchActing, setBatchActing] = useState(false);
+  const [snoozeTargets, setSnoozeTargets] = useState<Thread[]>([]);
+  const [snoozing, setSnoozing] = useState(false);
+  const [swipePrefs, setSwipePrefs] = useState<SwipePrefs>(DEFAULT_SWIPE_PREFS);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+  const [dismissedStatus, setDismissedStatus] = useState<string | null>(null);
+
   const requestSeq = useRef(0);
+  const rawCountRef = useRef(0);
+  const threadsRef = useRef<Thread[]>([]);
+  threadsRef.current = threads;
+  const lift = useRef(new rn.Animated.Value(0)).current;
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
 
+  const isDrafts = folder === 'DRAFTS';
+  const filtersApply = folder === 'INBOX';
+  const isSelectionMode = selectedIds.size > 0;
+  const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
+  const activeFilterCount = filtersApply
+    ? (category !== 'ALL' ? 1 : 0) + (focus !== 'ALL' ? 1 : 0)
+    : 0;
+
+  // --------------------------------------------------------------------------
+  // Preferences, accounts, counts
+  // --------------------------------------------------------------------------
+
+  const loadSwipePrefs = async (): Promise<void> => {
+    try {
+      const raw = await storage.getItem(SWIPE_PREFS_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : null;
+      const next = resolveSwipePrefs(parsed);
+      setSwipePrefs((prev) => (prev.left === next.left && prev.right === next.right ? prev : next));
+    } catch {
+      setSwipePrefs((prev) =>
+        prev.left === DEFAULT_SWIPE_PREFS.left && prev.right === DEFAULT_SWIPE_PREFS.right
+          ? prev
+          : DEFAULT_SWIPE_PREFS,
+      );
+    }
+  };
+
+  const loadInboxUnread = async (): Promise<void> => {
+    try {
+      const rows = await apiClient.getThreads({
+        accountId: activeAccountId ?? undefined,
+        folder: 'INBOX',
+        unreadOnly: true,
+        limit: UNREAD_COUNT_CAP,
+      });
+      setInboxUnread(rows.length);
+    } catch {
+      // Keep the last known count when the request fails.
+    }
+  };
+
+  const reloadAccounts = async (): Promise<void> => {
+    try {
+      const rows = await apiClient.getAccounts();
+      setAccounts(rows);
+    } catch {
+      // The list request surfaces connectivity problems.
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
+    void loadSwipePrefs();
     apiClient
       .getAccounts()
       .then((rows) => {
@@ -105,9 +272,13 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
       })
       .catch((cause) => {
         if (!cancelled) setError(errorMessage(cause));
+      })
+      .finally(() => {
+        if (!cancelled) setAccountsReady(true);
       });
     return () => {
       cancelled = true;
+      requestSeq.current += 1;
     };
   }, []);
 
@@ -116,112 +287,136 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     return () => clearTimeout(timer);
   }, [query]);
 
-  const loadUnreadCounts = async (accountId?: string, currentFolder: Folder = folder) => {
+  useEffect(() => {
+    if (!accountsReady) return;
+    void loadInboxUnread();
+  }, [accountsReady, activeAccountId]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'ios') return undefined;
+    const showSub = rn.Keyboard.addListener('keyboardWillShow', (event: any) => {
+      const height: number = event?.endCoordinates?.height ?? 0;
+      rn.Animated.timing(lift, {
+        toValue: -Math.max(0, height - TAB_BAR_HEIGHT),
+        duration: event?.duration ?? 250,
+        useNativeDriver: true,
+      }).start();
+    });
+    const hideSub = rn.Keyboard.addListener('keyboardWillHide', (event: any) => {
+      rn.Animated.timing(lift, {
+        toValue: 0,
+        duration: event?.duration ?? 250,
+        useNativeDriver: true,
+      }).start();
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, [lift]);
+
+  // --------------------------------------------------------------------------
+  // Loading rows
+  // --------------------------------------------------------------------------
+
+  const resetScope = () => {
+    requestSeq.current += 1;
+    setThreads([]);
+    setDrafts([]);
+    setHasMore(false);
+    setError(null);
+    setSelectedIds(new Set());
+    setLoading(true);
+    rawCountRef.current = 0;
+  };
+
+  const threadQuery = (offset: number) => ({
+    accountId: activeAccountId ?? undefined,
+    folder: viewFilter === 'STARRED' ? undefined : folder,
+    category: filtersApply && category !== 'ALL' ? category : undefined,
+    focus: filtersApply && focus !== 'ALL' ? focus : undefined,
+    q: debouncedQuery || undefined,
+    unreadOnly: viewFilter === 'UNREAD' ? true : undefined,
+    flaggedOnly: viewFilter === 'STARRED' ? true : undefined,
+    limit: PAGE_SIZE,
+    offset,
+  });
+
+  const visibleInStarred = (rows: Thread[]): Thread[] =>
+    viewFilter === 'STARRED'
+      ? rows.filter((thread) => thread.folder !== 'TRASH' && thread.folder !== 'SPAM')
+      : rows;
+
+  /** Replaces the list. `silent` keeps current rows visible and on failure. */
+  const loadRows = async (silent = false): Promise<void> => {
+    requestSeq.current += 1;
+    const seq = requestSeq.current;
+    if (!silent) setLoading(true);
     try {
-      const unreads = await apiClient.getThreads({
-        accountId,
-        folder: currentFolder,
-        unreadOnly: true,
-        limit: 100,
-      });
-      const fCount = unreads.filter((t) => t.focus === 'FOCUSED').length;
-      const oCount = unreads.filter((t) => t.focus === 'OTHER').length;
-      setUnreadCounts({ focused: fCount, other: oCount });
-    } catch {
-      // Retain fallback counts from current loaded threads
+      if (isDrafts) {
+        const all = await apiClient.getDrafts();
+        if (requestSeq.current !== seq) return;
+        const mine = all
+          .filter((draft) => !activeAccountId || draft.accountId === activeAccountId)
+          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+        setDrafts(mine);
+        setThreads([]);
+        setHasMore(false);
+        rawCountRef.current = 0;
+      } else {
+        const rows = await apiClient.getThreads(threadQuery(0));
+        if (requestSeq.current !== seq) return;
+        rawCountRef.current = rows.length;
+        setThreads(visibleInStarred(rows));
+        setDrafts([]);
+        setHasMore(rows.length >= PAGE_SIZE);
+      }
+      setError(null);
+    } catch (cause) {
+      if (requestSeq.current !== seq) return;
+      if (!silent) {
+        setThreads([]);
+        setDrafts([]);
+        setHasMore(false);
+      }
+      setError(errorMessage(cause));
+    } finally {
+      if (requestSeq.current === seq) setLoading(false);
     }
   };
 
-  useEffect(() => {
-    const seq = requestSeq.current + 1;
-    requestSeq.current = seq;
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-
-    apiClient
-      .getThreads({
-        accountId: activeAccountId ?? undefined,
-        folder,
-        category: category === 'ALL' ? undefined : category,
-        focus: focus === 'ALL' ? undefined : focus,
-        q: debouncedQuery || undefined,
-        unreadOnly: filterUnreadOnly || undefined,
-        flaggedOnly: filterFlaggedOnly || undefined,
-      })
-      .then((rows) => {
-        if (!cancelled && requestSeq.current === seq) {
-          setThreads(rows);
-        }
-      })
-      .catch((cause) => {
-        if (!cancelled && requestSeq.current === seq) {
-          setThreads([]);
-          setError(errorMessage(cause));
-        }
-      })
-      .finally(() => {
-        if (!cancelled && requestSeq.current === seq) {
-          setLoading(false);
-        }
+  const loadMore = async (): Promise<void> => {
+    if (isDrafts || loading || loadingMore || refreshing || !hasMore) return;
+    const seq = requestSeq.current;
+    setLoadingMore(true);
+    try {
+      const rows = await apiClient.getThreads(threadQuery(rawCountRef.current));
+      if (requestSeq.current !== seq) return;
+      rawCountRef.current += rows.length;
+      const incoming = visibleInStarred(rows);
+      setThreads((current) => {
+        const known = new Set(current.map((thread) => thread.threadId));
+        return current.concat(incoming.filter((thread) => !known.has(thread.threadId)));
       });
-
-    void loadUnreadCounts(activeAccountId ?? undefined, folder);
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    activeAccountId,
-    folder,
-    category,
-    focus,
-    debouncedQuery,
-    filterUnreadOnly,
-    filterFlaggedOnly,
-  ]);
-
-  const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
-
-  const folderUnread = useMemo(() => {
-    if (folder !== 'INBOX') return undefined;
-    const count = threads.filter((thread) => thread.unread).length;
-    return { INBOX: count };
-  }, [folder, threads]);
-
-  const replaceThread = (updated: Thread) => {
-    setThreads((current) =>
-      current.map((thread) => (thread.threadId === updated.threadId ? updated : thread)),
-    );
+      setHasMore(rows.length >= PAGE_SIZE);
+    } catch (cause) {
+      if (requestSeq.current === seq) setError(errorMessage(cause));
+    } finally {
+      setLoadingMore(false);
+    }
   };
 
-  const removeThread = (threadId: string) => {
-    setThreads((current) => current.filter((thread) => thread.threadId !== threadId));
-    setSelectedThreadIds((current) => {
-      if (!current.has(threadId)) return current;
-      const next = new Set(current);
-      next.delete(threadId);
-      return next;
-    });
-  };
+  const queryDep = isDrafts ? '' : debouncedQuery;
+
+  useEffect(() => {
+    if (!accountsReady) return;
+    void loadRows();
+  }, [accountsReady, activeAccountId, folder, viewFilter, category, focus, queryDep]);
 
   const refresh = async (): Promise<void> => {
     setRefreshing(true);
     try {
-      const rows = await apiClient.getThreads({
-        accountId: activeAccountId ?? undefined,
-        folder,
-        category: category === 'ALL' ? undefined : category,
-        focus: focus === 'ALL' ? undefined : focus,
-        q: debouncedQuery || undefined,
-        unreadOnly: filterUnreadOnly || undefined,
-        flaggedOnly: filterFlaggedOnly || undefined,
-      });
-      setThreads(rows);
-      setError(null);
-      await loadUnreadCounts(activeAccountId ?? undefined, folder);
-    } catch (cause) {
-      setError(errorMessage(cause));
+      await Promise.all([loadRows(true), loadInboxUnread(), loadSwipePrefs()]);
     } finally {
       setRefreshing(false);
     }
@@ -232,8 +427,11 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     setSyncing(true);
     setError(null);
     try {
-      await apiClient.syncAccount(activeAccountId);
-      await refresh();
+      const result = await apiClient.syncAccount(activeAccountId);
+      if (result.errors && result.errors.length > 0) {
+        setError(errorMessage(result.errors[0]));
+      }
+      await Promise.all([loadRows(true), loadInboxUnread(), reloadAccounts()]);
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -241,456 +439,719 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     }
   };
 
-  const handleAction = async (action: ThreadAction, thread: Thread): Promise<void> => {
-    if (action === 'snooze') {
-      setSnoozeTarget(thread);
-      return;
+  // --------------------------------------------------------------------------
+  // Thread mutations
+  // --------------------------------------------------------------------------
+
+  const belongsInView = (thread: Thread): boolean => {
+    if (viewFilter === 'STARRED') {
+      return thread.flagged && thread.folder !== 'TRASH' && thread.folder !== 'SPAM';
     }
-    try {
-      if (action === 'toggleRead') {
-        const updated = await apiClient.updateThread(thread.threadId, { unread: !thread.unread });
-        replaceThread(updated);
-        void loadUnreadCounts(activeAccountId ?? undefined, folder);
+    if (thread.folder !== folder) return false;
+    if (viewFilter === 'UNREAD') return thread.unread;
+    return true;
+  };
+
+  const applyLocal = (ids: string[], patch: ThreadPatch) => {
+    const idSet = new Set(ids);
+    const removed = threadsRef.current.filter(
+      (thread) => idSet.has(thread.threadId) && !belongsInView({ ...thread, ...patch }),
+    ).length;
+    rawCountRef.current = Math.max(0, rawCountRef.current - removed);
+    setThreads((current) => {
+      const next: Thread[] = [];
+      for (const thread of current) {
+        if (!idSet.has(thread.threadId)) {
+          next.push(thread);
+          continue;
+        }
+        const updated: Thread = { ...thread, ...patch };
+        if (belongsInView(updated)) next.push(updated);
+      }
+      return next;
+    });
+    setSelectedIds((current) => {
+      if (current.size === 0) return current;
+      const next = new Set(current);
+      for (const id of ids) next.delete(id);
+      return next.size === current.size ? current : next;
+    });
+  };
+
+  /** Optimistic update. Returns the number of threads the server rejected. */
+  const updateThreads = async (ids: string[], patch: ThreadPatch): Promise<number> => {
+    applyLocal(ids, patch);
+    const results = await Promise.all(
+      ids.map(async (id): Promise<Thread | null> => {
+        try {
+          return await apiClient.updateThread(id, patch);
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const confirmed = results.filter((row): row is Thread => row !== null);
+    const failed = ids.length - confirmed.length;
+    if (failed > 0) {
+      setError(
+        failed === 1 ? 'One conversation could not be updated.' : `${failed} conversations could not be updated.`,
+      );
+      void loadRows(true);
+    } else if (confirmed.length > 0) {
+      setThreads((current) =>
+        current.map((thread) => {
+          const match = confirmed.find((row) => row.threadId === thread.threadId);
+          return match ? mergeThread(thread, match) : thread;
+        }),
+      );
+    }
+    return failed;
+  };
+
+  const handleAction = (action: ThreadAction, thread: Thread): void => {
+    const ids = [thread.threadId];
+    switch (action) {
+      case 'snooze':
+        setSnoozeTargets([thread]);
         return;
-      }
-      if (action === 'toggleFlag') {
-        const updated = await apiClient.updateThread(thread.threadId, { flagged: !thread.flagged });
-        replaceThread(updated);
+      case 'toggleRead':
+        void updateThreads(ids, { unread: !thread.unread }).then(() => loadInboxUnread());
         return;
-      }
-      if (action === 'archive') {
-        const updated = await apiClient.updateThread(thread.threadId, { folder: 'ARCHIVE' });
-        if (folder === 'INBOX' || folder === 'ARCHIVE') removeThread(thread.threadId);
-        else replaceThread(updated);
-        void loadUnreadCounts(activeAccountId ?? undefined, folder);
+      case 'toggleFlag':
+        void updateThreads(ids, { flagged: !thread.flagged });
         return;
-      }
-      if (action === 'trash') {
-        const updated = await apiClient.updateThread(thread.threadId, { folder: 'TRASH' });
-        if (folder === 'INBOX' || folder === 'TRASH') removeThread(thread.threadId);
-        else replaceThread(updated);
-        void loadUnreadCounts(activeAccountId ?? undefined, folder);
-      }
-    } catch (cause) {
-      setError(errorMessage(cause));
+      case 'archive':
+        if (thread.folder === 'ARCHIVE') return;
+        void updateThreads(ids, { folder: 'ARCHIVE' }).then(() => loadInboxUnread());
+        return;
+      case 'trash':
+        if (thread.folder === 'TRASH') return;
+        void updateThreads(ids, { folder: 'TRASH' }).then(() => loadInboxUnread());
+        return;
+      default:
+        return;
     }
   };
 
-  const confirmSnooze = async (preset: SnoozePreset): Promise<void> => {
-    if (!snoozeTarget || snoozing) return;
-    setSnoozing(true);
+  const runBatch = async (patch: ThreadPatch): Promise<void> => {
+    if (batchActing || selectedIds.size === 0) return;
+    setBatchActing(true);
+    const ids = Array.from(selectedIds);
     try {
-      await apiClient.snoozeThread(snoozeTarget.threadId, preset.iso);
-      removeThread(snoozeTarget.threadId);
-      setSnoozeTarget(null);
-      void loadUnreadCounts(activeAccountId ?? undefined, folder);
-    } catch (cause) {
-      setError(errorMessage(cause));
+      await updateThreads(ids, patch);
+    } finally {
+      setBatchActing(false);
+    }
+    void loadInboxUnread();
+  };
+
+  const selectedThreads = threads.filter((thread) => selectedIds.has(thread.threadId));
+  const allSelectedRead = selectedThreads.length > 0 && selectedThreads.every((thread) => !thread.unread);
+
+  const confirmSnooze = async (preset: SnoozePreset): Promise<void> => {
+    if (snoozeTargets.length === 0 || snoozing) return;
+    setSnoozing(true);
+    const ids = snoozeTargets.map((thread) => thread.threadId);
+    try {
+      const outcomes = await Promise.all(
+        ids.map(async (id): Promise<boolean> => {
+          try {
+            await apiClient.snoozeThread(id, preset.iso);
+            return true;
+          } catch {
+            return false;
+          }
+        }),
+      );
+      const okIds = ids.filter((_id, index) => outcomes[index] === true);
+      if (okIds.length > 0) applyLocal(okIds, { folder: 'SNOOZED', snoozedUntil: preset.iso });
+      if (okIds.length < ids.length) {
+        setError('Some conversations could not be snoozed.');
+        void loadRows(true);
+      }
+      setSnoozeTargets([]);
+      void loadInboxUnread();
     } finally {
       setSnoozing(false);
     }
   };
 
-  const selectAccount = (account: Account) => {
-    setActiveAccountId(account.accountId);
-    setSelectedThreadIds(new Set());
-    setDrawerOpen(false);
+  // --------------------------------------------------------------------------
+  // Drafts
+  // --------------------------------------------------------------------------
+
+  const openDraft = (draft: Draft) => {
+    const params: ComposeParams = { subject: draft.subject, to: draft.to };
+    if (draft.cc.length > 0) params.cc = draft.cc;
+    if (draft.body) params.body = draft.body;
+    if (draft.references.length > 0) params.references = draft.references;
+    if (draft.inReplyTo) params.inReplyTo = draft.inReplyTo;
+    // Compose hydrates a quoted reply when threadId is set with an empty recipient or body.
+    if (draft.threadId && draft.to.length > 0 && draft.body.trim().length > 0) {
+      params.threadId = draft.threadId;
+    }
+    navigation.navigate('Compose', params);
+  };
+
+  const deleteDraftNow = async (draft: Draft): Promise<void> => {
+    setDrafts((current) => current.filter((row) => row.draftId !== draft.draftId));
+    try {
+      await apiClient.deleteDraft(draft.draftId);
+    } catch (cause) {
+      setDrafts((current) =>
+        current
+          .concat([draft])
+          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+      );
+      setError(errorMessage(cause));
+    }
+  };
+
+  const confirmDeleteDraft = (draft: Draft) => {
+    Alert.alert('Delete draft?', 'This draft will be permanently removed.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => void deleteDraftNow(draft) },
+    ]);
+  };
+
+  // --------------------------------------------------------------------------
+  // Navigation between views
+  // --------------------------------------------------------------------------
+
+  const activeChip: ViewChip | null =
+    folder === 'INBOX'
+      ? viewFilter === 'UNREAD'
+        ? 'UNREAD'
+        : viewFilter === 'STARRED'
+          ? 'STARRED'
+          : 'INBOX'
+      : folder === 'DRAFTS'
+        ? 'DRAFTS'
+        : folder === 'SENT'
+          ? 'SENT'
+          : null;
+
+  const selectChip = (chip: ViewChip) => {
+    if (chip === activeChip) return;
+    resetScope();
+    if (chip === 'DRAFTS') {
+      setFolder('DRAFTS');
+      setViewFilter('ALL');
+    } else if (chip === 'SENT') {
+      setFolder('SENT');
+      setViewFilter('ALL');
+    } else {
+      setFolder('INBOX');
+      setViewFilter(chip === 'UNREAD' ? 'UNREAD' : chip === 'STARRED' ? 'STARRED' : 'ALL');
+    }
+  };
+
+  const selectShowFilter = (next: ViewFilter) => {
+    if (next === viewFilter && folder === 'INBOX') return;
+    resetScope();
+    setFolder('INBOX');
+    setViewFilter(next);
   };
 
   const selectFolder = (next: Folder) => {
-    setFolder(next);
-    setSelectedThreadIds(new Set());
     setDrawerOpen(false);
+    if (next === folder && viewFilter === 'ALL') return;
+    resetScope();
+    setFolder(next);
+    setViewFilter('ALL');
+  };
+
+  const selectAccount = (account: Account) => {
+    setDrawerOpen(false);
+    if (account.accountId === activeAccountId) return;
+    resetScope();
+    setActiveAccountId(account.accountId);
+  };
+
+  const resetFilters = () => {
+    setCategory('ALL');
+    setFocus('ALL');
   };
 
   const openThread = (thread: Thread) => {
     navigation.navigate('ThreadDetail', { threadId: thread.threadId, subject: thread.subject });
   };
 
-  const isSelectionMode = selectedThreadIds.size > 0;
-
-  const toggleSelectThread = (threadId: string) => {
-    setSelectedThreadIds((current) => {
+  const toggleSelect = (threadId: string) => {
+    setSelectedIds((current) => {
       const next = new Set(current);
-      if (next.has(threadId)) {
-        next.delete(threadId);
-      } else {
-        next.add(threadId);
-      }
+      if (next.has(threadId)) next.delete(threadId);
+      else next.add(threadId);
       return next;
     });
   };
 
   const handleThreadPress = (thread: Thread) => {
-    if (isSelectionMode) {
-      toggleSelectThread(thread.threadId);
-    } else {
-      openThread(thread);
-    }
+    if (isSelectionMode) toggleSelect(thread.threadId);
+    else openThread(thread);
   };
 
   const handleThreadLongPress = (thread: Thread) => {
-    if (!isSelectionMode) {
-      setSelectedThreadIds(new Set([thread.threadId]));
-    } else {
-      toggleSelectThread(thread.threadId);
-    }
+    if (isDrafts) return;
+    toggleSelect(thread.threadId);
   };
 
   const handleSelectAll = () => {
-    if (selectedThreadIds.size === threads.length) {
-      setSelectedThreadIds(new Set());
-    } else {
-      setSelectedThreadIds(new Set(threads.map((t) => t.threadId)));
-    }
+    if (selectedIds.size === threads.length) setSelectedIds(new Set());
+    else setSelectedIds(new Set(threads.map((thread) => thread.threadId)));
   };
 
-  const handleArchiveAll = async (): Promise<void> => {
-    if (selectedThreadIds.size === 0 || batchActing) return;
-    setBatchActing(true);
-    const ids = Array.from(selectedThreadIds);
-    try {
-      await Promise.all(
-        ids.map((threadId) => apiClient.updateThread(threadId, { folder: 'ARCHIVE' })),
-      );
-      if (folder === 'INBOX' || folder === 'ARCHIVE') {
-        setThreads((current) => current.filter((t) => !selectedThreadIds.has(t.threadId)));
-      } else {
-        setThreads((current) =>
-          current.map((t) =>
-            selectedThreadIds.has(t.threadId) ? { ...t, folder: 'ARCHIVE' } : t,
-          ),
-        );
-      }
-      setSelectedThreadIds(new Set());
-      void loadUnreadCounts(activeAccountId ?? undefined, folder);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBatchActing(false);
-    }
-  };
+  // --------------------------------------------------------------------------
+  // Derived rows
+  // --------------------------------------------------------------------------
 
-  const handleDeleteAll = async (): Promise<void> => {
-    if (selectedThreadIds.size === 0 || batchActing) return;
-    setBatchActing(true);
-    const ids = Array.from(selectedThreadIds);
-    try {
-      await Promise.all(
-        ids.map((threadId) => apiClient.updateThread(threadId, { folder: 'TRASH' })),
-      );
-      if (folder === 'INBOX' || folder === 'TRASH') {
-        setThreads((current) => current.filter((t) => !selectedThreadIds.has(t.threadId)));
-      } else {
-        setThreads((current) =>
-          current.map((t) =>
-            selectedThreadIds.has(t.threadId) ? { ...t, folder: 'TRASH' } : t,
-          ),
-        );
-      }
-      setSelectedThreadIds(new Set());
-      void loadUnreadCounts(activeAccountId ?? undefined, folder);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBatchActing(false);
+  const rows: ListRow[] = useMemo(() => {
+    if (isDrafts) {
+      const needle = debouncedQuery.toLowerCase();
+      const visible = needle
+        ? drafts.filter(
+            (draft) =>
+              draft.subject.toLowerCase().includes(needle) ||
+              draft.body.toLowerCase().includes(needle) ||
+              draft.to.join(' ').toLowerCase().includes(needle),
+          )
+        : drafts;
+      return visible.map((draft): ListRow => ({ kind: 'draft', key: `d:${draft.draftId}`, draft }));
     }
-  };
+    return threads.map((thread): ListRow => ({ kind: 'thread', key: `t:${thread.threadId}`, thread }));
+  }, [isDrafts, drafts, threads, debouncedQuery]);
 
-  const handleMarkReadAll = async (): Promise<void> => {
-    if (selectedThreadIds.size === 0 || batchActing) return;
-    setBatchActing(true);
-    const ids = Array.from(selectedThreadIds);
-    try {
-      await Promise.all(
-        ids.map((threadId) => apiClient.updateThread(threadId, { unread: false })),
-      );
-      setThreads((current) =>
-        current.map((t) =>
-          selectedThreadIds.has(t.threadId) ? { ...t, unread: false } : t,
-        ),
-      );
-      setSelectedThreadIds(new Set());
-      void loadUnreadCounts(activeAccountId ?? undefined, folder);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBatchActing(false);
-    }
-  };
+  const viewTitle =
+    viewFilter === 'UNREAD' ? 'Unread' : viewFilter === 'STARRED' ? 'Starred' : FOLDER_TITLES[folder];
+  const TitleIcon = viewFilter === 'UNREAD' ? Mail : viewFilter === 'STARRED' ? Star : FOLDER_ICONS[folder];
 
-  const renderHeader = () => (
-    <View>
-      {isSelectionMode ? (
-        <View style={styles.selectionBar}>
+  // --------------------------------------------------------------------------
+  // Render helpers
+  // --------------------------------------------------------------------------
+
+  const renderHeader = () => {
+    if (isSelectionMode) {
+      const canArchive = folder !== 'ARCHIVE';
+      const canTrash = folder !== 'TRASH';
+      return (
+        <View style={[styles.selectionBar, { paddingTop: insets.top + spacing.sm }]}>
           <View style={styles.selectionTopRow}>
             <TouchableOpacity
-              style={styles.selectionCloseButton}
-              onPress={() => setSelectedThreadIds(new Set())}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel selection mode"
+              onPress={() => setSelectedIds(new Set())}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel selection"
             >
-              <X size={20} color={colors.text} />
+              <X size={22} color={colors.text} />
             </TouchableOpacity>
-
-            <Text style={styles.selectionCountText}>
-              {selectedThreadIds.size} selected
-            </Text>
-
-            <View style={styles.selectionSpacer} />
-
+            <Text style={styles.selectionCount}>{selectedIds.size} selected</Text>
+            <View style={styles.flexFill} />
             <TouchableOpacity
-              style={styles.selectAllButton}
               onPress={handleSelectAll}
               accessibilityRole="button"
-              accessibilityLabel={
-                selectedThreadIds.size === threads.length ? 'Deselect all' : 'Select all'
-              }
+              accessibilityLabel={selectedIds.size === threads.length ? 'Deselect all' : 'Select all'}
             >
-              <Text style={styles.selectAllLabel}>
-                {selectedThreadIds.size === threads.length ? 'Deselect All' : 'Select All'}
+              <Text style={styles.selectAllText}>
+                {selectedIds.size === threads.length ? 'Deselect all' : 'Select all'}
               </Text>
             </TouchableOpacity>
           </View>
-
-          <View style={styles.selectionActionsRow}>
-            <TouchableOpacity
-              style={[styles.batchActionButton, styles.batchArchiveButton]}
-              onPress={() => void handleArchiveAll()}
-              disabled={batchActing}
-              accessibilityRole="button"
-              accessibilityLabel="Archive all selected threads"
-            >
-              <Archive size={14} color={colors.success} />
-              <Text style={[styles.batchActionText, { color: colors.success }]}>Archive All</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.batchActionButton, styles.batchDeleteButton]}
-              onPress={() => void handleDeleteAll()}
-              disabled={batchActing}
-              accessibilityRole="button"
-              accessibilityLabel="Delete all selected threads"
-            >
-              <Trash2 size={14} color={colors.danger} />
-              <Text style={[styles.batchActionText, { color: colors.danger }]}>Delete All</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.batchActionButton, styles.batchReadButton]}
-              onPress={() => void handleMarkReadAll()}
-              disabled={batchActing}
-              accessibilityRole="button"
-              accessibilityLabel="Mark all selected threads as read"
-            >
-              <Mail size={14} color={colors.accent} />
-              <Text style={[styles.batchActionText, { color: colors.accent }]}>Mark Read All</Text>
-            </TouchableOpacity>
-
-            {batchActing ? (
-              <ActivityIndicator size="small" color={colors.accent} style={{ marginLeft: spacing.xs }} />
+          <View style={styles.selectionActions}>
+            {canArchive ? (
+              <TouchableOpacity
+                style={styles.batchButton}
+                onPress={() => void runBatch({ folder: 'ARCHIVE' })}
+                disabled={batchActing}
+                accessibilityRole="button"
+                accessibilityLabel="Archive selected"
+              >
+                <Archive size={16} color={colors.success} />
+                <Text style={[styles.batchText, { color: colors.success }]}>Archive</Text>
+              </TouchableOpacity>
             ) : null}
+            {canTrash ? (
+              <TouchableOpacity
+                style={styles.batchButton}
+                onPress={() => void runBatch({ folder: 'TRASH' })}
+                disabled={batchActing}
+                accessibilityRole="button"
+                accessibilityLabel="Move selected to trash"
+              >
+                <Trash2 size={16} color={colors.danger} />
+                <Text style={[styles.batchText, { color: colors.danger }]}>Trash</Text>
+              </TouchableOpacity>
+            ) : null}
+            <TouchableOpacity
+              style={styles.batchButton}
+              onPress={() => void runBatch({ unread: allSelectedRead })}
+              disabled={batchActing}
+              accessibilityRole="button"
+              accessibilityLabel={allSelectedRead ? 'Mark selected unread' : 'Mark selected read'}
+            >
+              {allSelectedRead ? (
+                <Mail size={16} color={colors.accent} />
+              ) : (
+                <CheckCheck size={16} color={colors.accent} />
+              )}
+              <Text style={[styles.batchText, { color: colors.accent }]}>
+                {allSelectedRead ? 'Unread' : 'Read'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.batchButton}
+              onPress={() => setSnoozeTargets(selectedThreads)}
+              disabled={batchActing || selectedThreads.length === 0}
+              accessibilityRole="button"
+              accessibilityLabel="Snooze selected"
+            >
+              <Clock size={16} color={colors.secondaryAccent} />
+              <Text style={[styles.batchText, { color: colors.secondaryAccent }]}>Snooze</Text>
+            </TouchableOpacity>
+            {batchActing ? <ActivityIndicator size="small" color={colors.accent} /> : null}
           </View>
         </View>
-      ) : (
-        <View style={styles.header}>
-          <TouchableOpacity
-            style={styles.accountButton}
-            onPress={() => setDrawerOpen(true)}
-            accessibilityRole="button"
-            accessibilityLabel="Open accounts and folders"
-          >
-            <View
-              style={[
-                styles.accountAvatar,
-                { backgroundColor: avatarColor(activeAccount?.email ?? 'quantmail') },
-              ]}
-            >
-              <Text style={styles.accountInitials}>
-                {initialsFor(activeAccount?.displayName || activeAccount?.email || 'QM')}
-              </Text>
-            </View>
-            <View style={styles.accountInfo}>
-              <Text style={styles.accountHandle} numberOfLines={1}>
-                @{activeAccount?.displayName || activeAccount?.email?.split('@')[0] || 'me'}
-              </Text>
-              <View style={styles.folderRow}>
-                <Text style={styles.folderTitle}>{FOLDER_TITLES[folder]}</Text>
-                <ChevronDown size={14} color={colors.muted} />
+      );
+    }
+
+    return (
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
+        <TouchableOpacity
+          style={styles.titleBlock}
+          onPress={() => setDrawerOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={`${viewTitle}. Open folders and accounts`}
+        >
+          <Text style={styles.accountCaption} numberOfLines={1}>
+            {activeAccount?.email ?? 'QuantMail'}
+          </Text>
+          <View style={styles.titleRow}>
+            <TitleIcon size={22} color={colors.text} />
+            <Text style={styles.title} numberOfLines={1}>
+              {viewTitle}
+            </Text>
+            {folder === 'INBOX' && inboxUnread > 0 ? (
+              <View style={styles.unreadPill}>
+                <Text style={styles.unreadPillText}>{formatUnread(inboxUnread)}</Text>
               </View>
-            </View>
-          </TouchableOpacity>
-
-          <View style={styles.headerSpacer} />
-
-          <View style={styles.headerActions}>
-            <TouchableOpacity
-              style={[
-                styles.headerIconButton,
-                (filterUnreadOnly || filterFlaggedOnly) && styles.headerIconButtonActive,
-              ]}
-              onPress={() => setFilterModalOpen(true)}
-              accessibilityRole="button"
-              accessibilityLabel="Filter threads"
-            >
-              <SlidersHorizontal
-                size={17}
-                color={filterUnreadOnly || filterFlaggedOnly ? colors.accent : colors.textSecondary}
-              />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.headerIconButton,
-                (searchOpen || query.length > 0) && styles.headerIconButtonActive,
-              ]}
-              onPress={() => setSearchOpen((prev) => !prev)}
-              accessibilityRole="button"
-              accessibilityLabel="Toggle search bar"
-            >
-              <Search
-                size={17}
-                color={searchOpen || query.length > 0 ? colors.accent : colors.textSecondary}
-              />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.headerComposeButton}
-              onPress={() => navigation.navigate('Compose', {})}
-              accessibilityRole="button"
-              accessibilityLabel="Compose new message"
-            >
-              <SquarePen size={16} color={colors.accent} />
-            </TouchableOpacity>
+            ) : null}
+            <ChevronDown size={16} color={colors.muted} />
           </View>
-        </View>
-      )}
+        </TouchableOpacity>
 
-      {searchOpen || query.length > 0 ? (
-        <View style={styles.searchBar}>
-          <Search size={16} color={colors.muted} />
-          <TextInput
-            value={query}
-            onChangeText={setQuery}
-            placeholder="Search sender, subject, or body"
-            placeholderTextColor={colors.muted}
-            style={styles.searchInput}
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType="search"
-            accessibilityLabel="Search mail"
-          />
-          {query.length > 0 ? (
-            <TouchableOpacity
-              onPress={() => setQuery('')}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              accessibilityRole="button"
-              accessibilityLabel="Clear search"
-            >
-              <Text style={styles.clear}>x</Text>
-            </TouchableOpacity>
-          ) : null}
-        </View>
-      ) : null}
+        <View style={styles.flexFill} />
 
-      {filterUnreadOnly || filterFlaggedOnly ? (
-        <View style={styles.activeFilterBar}>
-          <Text style={styles.activeFilterLabel}>
-            Filtered: {filterUnreadOnly ? 'Unread' : ''}
-            {filterUnreadOnly && filterFlaggedOnly ? ', ' : ''}
-            {filterFlaggedOnly ? 'Starred' : ''}
+        <TouchableOpacity
+          style={styles.headerButton}
+          onPress={() => void sync()}
+          disabled={!activeAccountId || syncing}
+          accessibilityRole="button"
+          accessibilityLabel="Sync mailbox"
+        >
+          {syncing ? (
+            <ActivityIndicator size="small" color={colors.accent} />
+          ) : (
+            <RefreshCw size={17} color={colors.textSecondary} />
+          )}
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={() => setDrawerOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Switch account"
+          style={[
+            styles.accountAvatar,
+            { backgroundColor: avatarColor(activeAccount?.email ?? 'quantmail') },
+          ]}
+        >
+          <Text style={styles.accountInitials}>
+            {initialsFor(activeAccount?.displayName || activeAccount?.email || 'QM').slice(0, 2)}
           </Text>
+        </TouchableOpacity>
+      </View>
+    );
+  };
+
+  const renderChips = () => (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      style={styles.chipScroll}
+      contentContainerStyle={styles.chipRow}
+      keyboardShouldPersistTaps="handled"
+    >
+      {VIEW_CHIPS.map((chip) => {
+        const active = activeChip === chip.id;
+        return (
           <TouchableOpacity
-            onPress={() => {
-              setFilterUnreadOnly(false);
-              setFilterFlaggedOnly(false);
-            }}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            key={chip.id}
+            onPress={() => selectChip(chip.id)}
+            activeOpacity={0.8}
+            style={[styles.viewChip, active && styles.viewChipActive]}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={chip.label}
           >
-            <Text style={styles.clearFilterText}>RESET</Text>
+            <chip.Icon size={14} color={active ? colors.accent : colors.muted} />
+            <Text style={[styles.viewChipText, active && styles.viewChipTextActive]}>{chip.label}</Text>
           </TouchableOpacity>
-        </View>
-      ) : null}
+        );
+      })}
+    </ScrollView>
+  );
 
-      <CategoryChips
-        category={category}
-        focus={focus}
-        onCategoryChange={setCategory}
-        onFocusChange={setFocus}
-        focusedUnreadCount={unreadCounts.focused}
-        otherUnreadCount={unreadCounts.other}
-      />
+  const statusKey = activeAccount ? `${activeAccount.accountId}:${activeAccount.status}` : null;
+  const showStatusBanner =
+    activeAccount !== null &&
+    (activeAccount.status === 'ERROR' || activeAccount.status === 'PAUSED') &&
+    statusKey !== dismissedStatus;
 
-      {refreshing || syncing ? (
-        <View style={styles.syncBanner}>
-          <ActivityIndicator size="small" color={colors.accent} />
-          <Text style={styles.syncBannerText}>
-            {syncing ? 'Syncing sovereign mailbox...' : 'Updating mailbox...'}
-          </Text>
-        </View>
-      ) : null}
+  const leftVerb = swipeActionVerb(swipePrefs.left);
+  const rightVerb = swipeActionVerb(swipePrefs.right);
+  const announcementBody = (() => {
+    const parts: string[] = [];
+    if (leftVerb) parts.push(`swipe left to ${leftVerb}`);
+    if (rightVerb) parts.push(`swipe right to ${rightVerb}`);
+    const swipeText = parts.length > 0 ? `${parts.join(', ')}. ` : '';
+    const lead = swipeText ? swipeText.charAt(0).toUpperCase() + swipeText.slice(1) : '';
+    return `${lead}Press and hold a message to select several, and pull down to refresh.`;
+  })();
+  const showAnnouncement =
+    !announcementDismissed && folder === 'INBOX' && viewFilter === 'ALL' && !debouncedQuery && rows.length > 0;
 
-      {error ? (
+  const renderListHeader = () => (
+    <View>
+      {error && rows.length > 0 ? (
         <View style={styles.errorBanner}>
-          <AlertTriangle size={15} color={colors.warning} />
-          <Text style={styles.errorText} numberOfLines={2}>
+          <AlertTriangle size={16} color={colors.warning} />
+          <Text style={styles.errorBannerText} numberOfLines={2}>
             {error}
           </Text>
           <TouchableOpacity
-            onPress={() => void refresh()}
+            onPress={() => void loadRows(true)}
             accessibilityRole="button"
             accessibilityLabel="Retry loading"
           >
-            <Text style={styles.retry}>RETRY</Text>
+            <Text style={styles.errorBannerAction}>Retry</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setError(null)}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss error"
+          >
+            <X size={14} color={colors.muted} />
           </TouchableOpacity>
         </View>
       ) : null}
 
-      {loading && threads.length === 0 ? (
-        <View style={styles.loadingRow}>
-          <ActivityIndicator color={colors.accent} />
-          <Text style={styles.loadingLabel}>Loading {FOLDER_TITLES[folder].toLowerCase()}</Text>
+      {showStatusBanner && activeAccount ? (
+        <View style={styles.statusBanner}>
+          {activeAccount.status === 'ERROR' ? (
+            <AlertTriangle size={18} color={colors.secondaryAccent} />
+          ) : (
+            <Info size={18} color={colors.secondaryAccent} />
+          )}
+          <View style={styles.bannerTextBlock}>
+            <Text style={styles.bannerTitle}>
+              {activeAccount.status === 'ERROR' ? 'Sync issue' : 'Sync paused'}
+            </Text>
+            <Text style={styles.bannerBody}>
+              {activeAccount.status === 'ERROR'
+                ? 'This account could not be synced. New mail may be missing.'
+                : 'Syncing is paused for this account.'}
+            </Text>
+            {activeAccount.status === 'ERROR' ? (
+              <TouchableOpacity
+                onPress={() => void sync()}
+                disabled={syncing}
+                style={styles.bannerAction}
+                accessibilityRole="button"
+                accessibilityLabel="Sync now"
+              >
+                <Text style={styles.bannerActionText}>{syncing ? 'Syncing' : 'Sync now'}</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <TouchableOpacity
+            onPress={() => setDismissedStatus(statusKey)}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss account notice"
+          >
+            <X size={16} color={colors.muted} />
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      {showAnnouncement ? (
+        <View style={styles.announcement}>
+          <View style={styles.announcementIcon}>
+            <Sparkles size={16} color={colors.accent} />
+          </View>
+          <View style={styles.bannerTextBlock}>
+            <Text style={styles.bannerTitle}>Quick actions</Text>
+            <Text style={styles.bannerBody}>{announcementBody}</Text>
+          </View>
+          <TouchableOpacity
+            onPress={() => setAnnouncementDismissed(true)}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss announcement"
+          >
+            <X size={16} color={colors.muted} />
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      {loading && rows.length > 0 ? (
+        <View style={styles.inlineLoading}>
+          <ActivityIndicator size="small" color={colors.accent} />
         </View>
       ) : null}
     </View>
   );
 
+  const renderEmpty = () => {
+    if (loading) {
+      const placeholders: number[] = [];
+      for (let index = 0; index < SKELETON_COUNT; index += 1) placeholders.push(index);
+      return (
+        <View>
+          {placeholders.map((index) => (
+            <ThreadCardSkeleton key={`skeleton-${index}`} index={index} />
+          ))}
+        </View>
+      );
+    }
+
+    if (error) {
+      return (
+        <View style={styles.empty}>
+          <View style={styles.emptyIcon}>
+            <AlertTriangle size={26} color={colors.warning} />
+          </View>
+          <Text style={styles.emptyTitle}>Could not load mail</Text>
+          <Text style={styles.emptyBody}>{error}</Text>
+          <TouchableOpacity
+            style={styles.emptyButton}
+            onPress={() => void loadRows()}
+            accessibilityRole="button"
+            accessibilityLabel="Retry loading mail"
+          >
+            <RefreshCw size={15} color={colors.textInverse} />
+            <Text style={styles.emptyButtonText}>Retry</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+
+    let Icon: any = FOLDER_ICONS[folder];
+    let title = `Nothing in ${FOLDER_TITLES[folder].toLowerCase()}`;
+    let body = 'Messages will appear here.';
+    let showReset = false;
+
+    if (debouncedQuery) {
+      Icon = Search;
+      title = 'No results';
+      body = `Nothing matched "${debouncedQuery}".`;
+    } else if (activeFilterCount > 0) {
+      Icon = SlidersHorizontal;
+      title = 'No matching mail';
+      body = 'Nothing in your inbox matches the current filters.';
+      showReset = true;
+    } else if (viewFilter === 'UNREAD') {
+      Icon = CheckCheck;
+      title = 'No unread mail';
+      body = 'You have read everything in your inbox.';
+    } else if (viewFilter === 'STARRED') {
+      Icon = Star;
+      title = 'No starred mail';
+      body = 'Star a conversation to find it here later.';
+    } else if (folder === 'DRAFTS') {
+      title = 'No drafts';
+      body = 'Messages you start writing are saved here.';
+    } else if (folder === 'SENT') {
+      title = 'Nothing sent yet';
+      body = 'Messages you send will appear here.';
+    } else if (folder === 'INBOX') {
+      title = 'All caught up!';
+      body = 'There is no new mail in your inbox.';
+    }
+
+    return (
+      <View style={styles.empty}>
+        <View style={styles.emptyIcon}>
+          <Icon size={26} color={colors.muted} />
+        </View>
+        <Text style={styles.emptyTitle}>{title}</Text>
+        <Text style={styles.emptyBody}>{body}</Text>
+        {showReset ? (
+          <TouchableOpacity
+            style={styles.emptyButton}
+            onPress={resetFilters}
+            accessibilityRole="button"
+            accessibilityLabel="Reset filters"
+          >
+            <Text style={styles.emptyButtonText}>Reset filters</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderRow = ({ item }: { item: ListRow }) => {
+    if (item.kind === 'draft') {
+      return (
+        <DraftRow
+          draft={item.draft}
+          onPress={openDraft}
+          onDelete={confirmDeleteDraft}
+          onSwipeStart={() => void loadSwipePrefs()}
+        />
+      );
+    }
+    return (
+      <ThreadCard
+        thread={item.thread}
+        onPress={handleThreadPress}
+        onAction={handleAction}
+        onLongPress={handleThreadLongPress}
+        selected={selectedIds.has(item.thread.threadId)}
+        selectionMode={isSelectionMode}
+        swipeLeft={swipePrefs.left}
+        swipeRight={swipePrefs.right}
+        onSwipeStart={() => void loadSwipePrefs()}
+        recipientMode={folder === 'SENT'}
+      />
+    );
+  };
+
+  const filterDisabled = isDrafts;
+
   return (
     <View style={styles.screen}>
       {renderHeader()}
+      {!isSelectionMode ? renderChips() : null}
+
       <FlatList
-        data={threads}
-        keyExtractor={(item: Thread) => item.threadId}
-        renderItem={({ item }: { item: Thread }) => (
-          <ThreadCard
-            thread={item}
-            onPress={handleThreadPress}
-            onAction={handleAction}
-            onLongPress={handleThreadLongPress}
-            selected={selectedThreadIds.has(item.threadId)}
-            selectionMode={isSelectionMode}
-          />
-        )}
-        ListEmptyComponent={
-          !loading ? (
-            <View style={styles.empty}>
-              <Inbox size={34} color={colors.muted} />
-              <Text style={styles.emptyTitle}>{debouncedQuery ? 'No matches' : 'Nothing here'}</Text>
-              <Text style={styles.emptyBody}>
-                {debouncedQuery
-                  ? `No ${FOLDER_TITLES[folder].toLowerCase()} messages match "${debouncedQuery}".`
-                  : `No messages in ${FOLDER_TITLES[folder].toLowerCase()} for this category and focus.`}
-              </Text>
+        data={rows}
+        keyExtractor={(row: ListRow) => row.key}
+        renderItem={renderRow}
+        ListHeaderComponent={renderListHeader()}
+        ListEmptyComponent={renderEmpty()}
+        ListFooterComponent={
+          loadingMore ? (
+            <View style={styles.inlineLoading}>
+              <ActivityIndicator size="small" color={colors.accent} />
             </View>
           ) : null
         }
+        onEndReached={() => void loadMore()}
+        onEndReachedThreshold={0.4}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => {
-              void refresh();
-            }}
+            onRefresh={() => void refresh()}
             tintColor={colors.accent}
             colors={[colors.accent]}
             progressBackgroundColor={colors.surfaceElevated}
@@ -698,19 +1159,66 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         }
         contentContainerStyle={styles.listContent}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
       />
 
       {!isSelectionMode ? (
-        <TouchableOpacity
-          style={styles.fab}
-          onPress={() => navigation.navigate('Compose', {})}
-          accessibilityRole="button"
-          accessibilityLabel="Compose new message"
-          activeOpacity={0.85}
-        >
-          <SquarePen size={22} color="#FFFFFF" />
-        </TouchableOpacity>
+        <rn.Animated.View style={[styles.bottomBar, { transform: [{ translateY: lift }] }]}>
+          <TouchableOpacity
+            style={[styles.barButton, activeFilterCount > 0 && styles.barButtonActive]}
+            onPress={() => setFilterOpen(true)}
+            disabled={filterDisabled}
+            accessibilityRole="button"
+            accessibilityLabel={
+              activeFilterCount > 0 ? `Filters, ${activeFilterCount} active` : 'Filters'
+            }
+          >
+            <SlidersHorizontal
+              size={19}
+              color={filterDisabled ? colors.textDisabled : activeFilterCount > 0 ? colors.accent : colors.textSecondary}
+            />
+            {activeFilterCount > 0 ? (
+              <View style={styles.badge}>
+                <Text style={styles.badgeText}>{activeFilterCount}</Text>
+              </View>
+            ) : null}
+          </TouchableOpacity>
+
+          <View style={styles.searchPill}>
+            <Search size={16} color={colors.muted} />
+            <TextInput
+              value={query}
+              onChangeText={setQuery}
+              placeholder={`Search ${viewTitle.toLowerCase()}`}
+              placeholderTextColor={colors.muted}
+              style={styles.searchInput}
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="search"
+              accessibilityLabel="Search mail"
+            />
+            {query.length > 0 ? (
+              <TouchableOpacity
+                onPress={() => setQuery('')}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Clear search"
+              >
+                <X size={15} color={colors.muted} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
+          <TouchableOpacity
+            style={styles.composeButton}
+            onPress={() => navigation.navigate('Compose', {})}
+            accessibilityRole="button"
+            accessibilityLabel="Compose new message"
+          >
+            <SquarePen size={20} color={colors.textInverse} />
+          </TouchableOpacity>
+        </rn.Animated.View>
       ) : null}
 
       <FolderDrawer
@@ -718,112 +1226,137 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         accounts={accounts}
         activeAccountId={activeAccountId}
         activeFolder={folder}
-        unreadCounts={folderUnread}
+        unreadCounts={{ INBOX: inboxUnread }}
         onSelectAccount={selectAccount}
         onSelectFolder={selectFolder}
         onClose={() => setDrawerOpen(false)}
       />
 
       <Modal
-        visible={filterModalOpen}
+        visible={filterOpen}
         transparent
-        animationType="fade"
-        onRequestClose={() => setFilterModalOpen(false)}
+        animationType="slide"
+        onRequestClose={() => setFilterOpen(false)}
       >
-        <View style={styles.modalOverlay}>
+        <View style={styles.sheetOverlay}>
           <TouchableOpacity
-            style={styles.modalBackdrop}
+            style={styles.sheetBackdrop}
             activeOpacity={1}
-            onPress={() => setFilterModalOpen(false)}
+            onPress={() => setFilterOpen(false)}
+            accessibilityLabel="Close filters"
           />
-          <View style={styles.filterModal}>
-            <View style={styles.filterModalHeader}>
-              <Filter size={16} color={colors.accent} />
-              <Text style={styles.filterModalTitle}>Filter Messages</Text>
+          <View style={styles.sheet}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Filters</Text>
+              <View style={styles.flexFill} />
+              <TouchableOpacity
+                onPress={() => {
+                  resetFilters();
+                  selectShowFilter('ALL');
+                }}
+                disabled={activeFilterCount === 0 && viewFilter === 'ALL'}
+                accessibilityRole="button"
+                accessibilityLabel="Reset filters"
+              >
+                <Text
+                  style={[
+                    styles.sheetReset,
+                    activeFilterCount === 0 && viewFilter === 'ALL' && styles.sheetResetDisabled,
+                  ]}
+                >
+                  Reset
+                </Text>
+              </TouchableOpacity>
             </View>
 
-            <TouchableOpacity
-              style={styles.filterOptionRow}
-              onPress={() => {
-                setFilterUnreadOnly(false);
-                setFilterFlaggedOnly(false);
-                setFilterModalOpen(false);
-              }}
-            >
-              <Text
-                style={[
-                  styles.filterOptionText,
-                  !filterUnreadOnly && !filterFlaggedOnly && { color: colors.accent },
-                ]}
-              >
-                All Messages
-              </Text>
-              {!filterUnreadOnly && !filterFlaggedOnly ? (
-                <Check size={16} color={colors.accent} />
-              ) : null}
-            </TouchableOpacity>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <Text style={styles.sectionLabel}>Show</Text>
+              <View style={styles.pillRow}>
+                {SHOW_OPTIONS.map((option) => (
+                  <FilterPill
+                    key={option.id}
+                    label={option.label}
+                    active={folder === 'INBOX' && viewFilter === option.id}
+                    onPress={() => selectShowFilter(option.id)}
+                  />
+                ))}
+              </View>
+
+              {filtersApply ? (
+                <View>
+                  <Text style={styles.sectionLabel}>Focus</Text>
+                  <View style={styles.pillRow}>
+                    {FOCUS_OPTIONS.map((option) => (
+                      <FilterPill
+                        key={option.id}
+                        label={option.label}
+                        active={focus === option.id}
+                        onPress={() => setFocus(option.id)}
+                      />
+                    ))}
+                  </View>
+
+                  <Text style={styles.sectionLabel}>Category</Text>
+                  <View style={styles.pillRow}>
+                    {CATEGORY_OPTIONS.map((option) => (
+                      <FilterPill
+                        key={option.id}
+                        label={option.label}
+                        active={category === option.id}
+                        dotColor={option.id === 'ALL' ? undefined : colors.categories[option.id]}
+                        onPress={() => setCategory(option.id)}
+                      />
+                    ))}
+                  </View>
+                </View>
+              ) : (
+                <Text style={styles.sheetHint}>Focus and category filters apply to the inbox.</Text>
+              )}
+            </ScrollView>
 
             <TouchableOpacity
-              style={styles.filterOptionRow}
-              onPress={() => {
-                setFilterUnreadOnly((prev) => !prev);
-                setFilterModalOpen(false);
-              }}
+              style={styles.sheetDone}
+              onPress={() => setFilterOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Done"
             >
-              <Text style={[styles.filterOptionText, filterUnreadOnly && { color: colors.accent }]}>
-                Unread Only
-              </Text>
-              {filterUnreadOnly ? <Check size={16} color={colors.accent} /> : null}
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.filterOptionRow}
-              onPress={() => {
-                setFilterFlaggedOnly((prev) => !prev);
-                setFilterModalOpen(false);
-              }}
-            >
-              <Text
-                style={[styles.filterOptionText, filterFlaggedOnly && { color: colors.accent }]}
-              >
-                Starred Only
-              </Text>
-              {filterFlaggedOnly ? <Check size={16} color={colors.accent} /> : null}
+              <Text style={styles.sheetDoneText}>Done</Text>
             </TouchableOpacity>
           </View>
         </View>
       </Modal>
 
       <Modal
-        visible={snoozeTarget !== null}
+        visible={snoozeTargets.length > 0}
         transparent
         animationType="slide"
-        onRequestClose={() => setSnoozeTarget(null)}
+        onRequestClose={() => setSnoozeTargets([])}
       >
         <View style={styles.sheetOverlay}>
           <TouchableOpacity
             style={styles.sheetBackdrop}
             activeOpacity={1}
-            onPress={() => setSnoozeTarget(null)}
+            onPress={() => setSnoozeTargets([])}
             accessibilityLabel="Dismiss snooze options"
           />
           <View style={styles.sheet}>
             <View style={styles.sheetHandle} />
             <View style={styles.sheetHeader}>
-              <Clock size={18} color={colors.warning} />
-              <Text style={styles.sheetTitle}>Snooze thread</Text>
+              <Clock size={18} color={colors.secondaryAccent} />
+              <Text style={styles.sheetTitleInline}>
+                {snoozeTargets.length > 1 ? `Snooze ${snoozeTargets.length} conversations` : 'Snooze conversation'}
+              </Text>
             </View>
             <Text style={styles.sheetSubject} numberOfLines={1}>
-              {snoozeTarget?.subject ?? ''}
+              {snoozeTargets.length === 1 ? (snoozeTargets[0]?.subject ?? '') : ''}
             </Text>
             <ScrollView>
               {presets.map((preset) => (
                 <TouchableOpacity
                   key={preset.id}
                   style={styles.presetRow}
-                  onPress={() => {
-                    void confirmSnooze(preset);
-                  }}
+                  onPress={() => void confirmSnooze(preset)}
                   disabled={snoozing}
                   accessibilityRole="button"
                   accessibilityLabel={`Snooze until ${preset.label}`}
@@ -833,9 +1366,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
                 </TouchableOpacity>
               ))}
             </ScrollView>
-            {snoozing ? (
-              <ActivityIndicator color={colors.accent} style={{ marginTop: spacing.sm }} />
-            ) : null}
+            {snoozing ? <ActivityIndicator color={colors.accent} style={styles.sheetSpinner} /> : null}
           </View>
         </View>
       </Modal>
@@ -848,63 +1379,57 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
-  listContent: {
-    paddingBottom: 120,
+  flexFill: {
+    flex: 1,
   },
+  listContent: {
+    paddingBottom: 110,
+  },
+
+  // Header
   header: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: spacing.sm,
     paddingHorizontal: spacing.base,
-    paddingTop: spacing.quad,
     paddingBottom: spacing.sm,
   },
-  accountButton: {
+  titleBlock: {
+    flexShrink: 1,
+  },
+  accountCaption: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.medium,
+    marginBottom: 2,
+  },
+  titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    maxWidth: '65%',
   },
-  accountAvatar: {
-    width: 38,
-    height: 38,
-    borderRadius: radii.full,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  accountInitials: {
-    color: '#FFFFFF',
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.heavy,
-  },
-  accountInfo: {
-    justifyContent: 'center',
-  },
-  accountHandle: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.semibold,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  folderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  folderTitle: {
+  title: {
     color: colors.text,
-    fontSize: typography.fontSizes.lg,
+    fontSize: typography.fontSizes.xl,
     fontWeight: typography.fontWeights.heavy,
     letterSpacing: typography.letterSpacing.tight,
+    flexShrink: 1,
   },
-  headerSpacer: {
-    flex: 1,
-  },
-  headerActions: {
-    flexDirection: 'row',
+  unreadPill: {
+    minWidth: 22,
+    height: 20,
+    paddingHorizontal: 7,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
     alignItems: 'center',
-    gap: spacing.xs,
+    justifyContent: 'center',
   },
-  headerIconButton: {
+  unreadPillText: {
+    color: colors.textInverse,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.bold,
+  },
+  headerButton: {
     width: 36,
     height: 36,
     borderRadius: radii.full,
@@ -912,27 +1437,26 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: colors.borderSubtle,
+    borderColor: colors.border,
   },
-  headerIconButtonActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSubtle,
-  },
-  headerComposeButton: {
+  accountAvatar: {
     width: 36,
     height: 36,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.accentSubtle,
-    borderWidth: 1,
-    borderColor: colors.accent,
   },
+  accountInitials: {
+    color: colors.text,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.heavy,
+  },
+
+  // Selection header
   selectionBar: {
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: colors.surface,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
-    paddingTop: spacing.quad,
     paddingBottom: spacing.sm,
     paddingHorizontal: spacing.base,
     gap: spacing.sm,
@@ -942,237 +1466,272 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.md,
   },
-  selectionCloseButton: {
-    padding: spacing.xs,
-  },
-  selectionCountText: {
+  selectionCount: {
     color: colors.text,
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.bold,
   },
-  selectionSpacer: {
-    flex: 1,
-  },
-  selectAllButton: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  selectAllLabel: {
+  selectAllText: {
     color: colors.accent,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wide,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
-  selectionActionsRow: {
+  selectionActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
+    gap: spacing.sm,
   },
-  batchActionButton: {
+  batchButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
     paddingHorizontal: spacing.md,
     paddingVertical: 7,
-    borderRadius: radii.md,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
+    borderColor: colors.border,
   },
-  batchArchiveButton: {
-    backgroundColor: colors.successSubtle,
-    borderColor: colors.success,
+  batchText: {
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
-  batchDeleteButton: {
-    backgroundColor: colors.dangerSubtle,
-    borderColor: colors.danger,
+
+  // View switcher
+  chipScroll: {
+    flexGrow: 0,
   },
-  batchReadButton: {
+  chipRow: {
+    paddingHorizontal: spacing.base,
+    paddingBottom: spacing.sm,
+    gap: spacing.sm,
+  },
+  viewChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    height: 32,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  viewChipActive: {
     backgroundColor: colors.accentSubtle,
     borderColor: colors.accent,
   },
-  batchActionText: {
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  searchBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginHorizontal: spacing.base,
-    marginVertical: spacing.xs,
-    paddingHorizontal: spacing.md,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    backgroundColor: colors.surface,
-  },
-  searchInput: {
-    flex: 1,
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    paddingVertical: spacing.sm,
-  },
-  clear: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.bold,
-  },
-  activeFilterBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginHorizontal: spacing.base,
-    marginTop: spacing.xs,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.sm,
-    backgroundColor: colors.surfaceHover,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  activeFilterLabel: {
+  viewChipText: {
     color: colors.textSecondary,
-    fontSize: typography.fontSizes.xs,
+    fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.medium,
   },
-  clearFilterText: {
+  viewChipTextActive: {
     color: colors.accent,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wide,
+    fontWeight: typography.fontWeights.semibold,
   },
-  syncBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.xs,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  syncBannerText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
-  },
+
+  // Banners
   errorBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
     marginHorizontal: spacing.base,
-    marginTop: spacing.sm,
-    marginBottom: spacing.xs,
+    marginBottom: spacing.sm,
     padding: spacing.sm,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.warning,
     backgroundColor: colors.warningSubtle,
   },
-  errorText: {
+  errorBannerText: {
     flex: 1,
     color: colors.textSecondary,
     fontSize: typography.fontSizes.xs,
   },
-  retry: {
+  errorBannerAction: {
     color: colors.warning,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.wide,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.bold,
   },
-  loadingRow: {
+  statusBanner: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.md,
+    marginHorizontal: spacing.base,
+    marginBottom: spacing.sm,
+    padding: spacing.md,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.secondaryAccent,
+    backgroundColor: colors.secondaryAccentSubtle,
+  },
+  announcement: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.md,
+    marginHorizontal: spacing.base,
+    marginBottom: spacing.sm,
+    padding: spacing.md,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    backgroundColor: colors.surface,
+  },
+  announcementIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: radii.full,
     alignItems: 'center',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.base,
+    justifyContent: 'center',
+    backgroundColor: colors.accentSubtle,
+  },
+  bannerTextBlock: {
+    flex: 1,
+    gap: 2,
+  },
+  bannerTitle: {
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.bold,
+  },
+  bannerBody: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
+    lineHeight: typography.lineHeights.sm,
+  },
+  bannerAction: {
+    alignSelf: 'flex-start',
+    marginTop: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.secondaryAccent,
+  },
+  bannerActionText: {
+    color: colors.textInverse,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.bold,
+  },
+  inlineLoading: {
     paddingVertical: spacing.md,
+    alignItems: 'center',
   },
-  loadingLabel: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-  },
+
+  // Empty and error states
   empty: {
     alignItems: 'center',
     paddingTop: spacing.huge,
     paddingHorizontal: spacing.xl,
     gap: spacing.sm,
   },
+  emptyIcon: {
+    width: 64,
+    height: 64,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginBottom: spacing.sm,
+  },
   emptyTitle: {
     color: colors.text,
     fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.semibold,
+    fontWeight: typography.fontWeights.bold,
   },
   emptyBody: {
     color: colors.muted,
     fontSize: typography.fontSizes.sm,
-    textAlign: 'center',
     lineHeight: typography.lineHeights.sm,
+    textAlign: 'center',
   },
-  fab: {
-    position: 'absolute',
-    right: spacing.lg,
-    bottom: spacing.xxl,
-    width: 56,
-    height: 56,
-    borderRadius: radii.full,
-    backgroundColor: '#1D9BF0',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: '#1A8CD8',
-    shadowColor: '#1D9BF0',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.45,
-    shadowRadius: 12,
-    elevation: 8,
-  },
-  modalOverlay: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: colors.overlay,
-  },
-  modalBackdrop: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  filterModal: {
-    width: 260,
-    backgroundColor: colors.modalBackground,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.base,
-    gap: spacing.xs,
-  },
-  filterModalHeader: {
+  emptyButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    paddingBottom: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-    marginBottom: spacing.xs,
+    marginTop: spacing.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
   },
-  filterModalTitle: {
-    color: colors.text,
+  emptyButtonText: {
+    color: colors.textInverse,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.bold,
   },
-  filterOptionRow: {
+
+  // Bottom bar
+  bottomBar: {
+    position: 'absolute',
+    left: spacing.md,
+    right: spacing.md,
+    bottom: spacing.md,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.sm,
+    gap: spacing.sm,
   },
-  filterOptionText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
+  barButton: {
+    width: 46,
+    height: 46,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
+  barButtonActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSubtle,
+  },
+  badge: {
+    position: 'absolute',
+    top: -3,
+    right: -3,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 4,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accent,
+  },
+  badgeText: {
+    color: colors.textInverse,
+    fontSize: typography.fontSizes.tiny,
+    fontWeight: typography.fontWeights.bold,
+  },
+  searchPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    height: 46,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  searchInput: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.base,
+    paddingVertical: 0,
+  },
+  composeButton: {
+    width: 46,
+    height: 46,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accent,
+  },
+
+  // Sheets
   sheetOverlay: {
     flex: 1,
     justifyContent: 'flex-end',
@@ -1186,14 +1745,15 @@ const styles = StyleSheet.create({
     left: 0,
   },
   sheet: {
-    backgroundColor: colors.modalBackground,
+    backgroundColor: colors.surface,
     borderTopLeftRadius: radii.xl,
     borderTopRightRadius: radii.xl,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: spacing.lg,
-    paddingBottom: spacing.xxxl,
-    maxHeight: '70%',
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.xxl,
+    maxHeight: '80%',
   },
   sheetHandle: {
     alignSelf: 'center',
@@ -1207,17 +1767,94 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    marginBottom: spacing.sm,
   },
   sheetTitle: {
+    color: colors.text,
+    fontSize: typography.fontSizes.lg,
+    fontWeight: typography.fontWeights.heavy,
+  },
+  sheetTitleInline: {
     color: colors.text,
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.bold,
   },
+  sheetReset: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  sheetResetDisabled: {
+    color: colors.textDisabled,
+  },
+  sheetHint: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.sm,
+    marginTop: spacing.base,
+  },
   sheetSubject: {
     color: colors.muted,
     fontSize: typography.fontSizes.sm,
-    marginTop: spacing.xs,
-    marginBottom: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  sheetSpinner: {
+    marginTop: spacing.sm,
+  },
+  sectionLabel: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.bold,
+    letterSpacing: typography.letterSpacing.wider,
+    textTransform: 'uppercase',
+    marginTop: spacing.base,
+    marginBottom: spacing.sm,
+  },
+  pillRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  pill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    height: 34,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  pillActive: {
+    backgroundColor: colors.accentSubtle,
+    borderColor: colors.accent,
+  },
+  pillDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.full,
+  },
+  pillText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.medium,
+  },
+  pillTextActive: {
+    color: colors.accent,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  sheetDone: {
+    marginTop: spacing.lg,
+    height: 46,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accent,
+  },
+  sheetDoneText: {
+    color: colors.textInverse,
+    fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.bold,
   },
   presetRow: {
     flexDirection: 'row',

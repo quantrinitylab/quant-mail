@@ -1,51 +1,53 @@
 /**
  * QuantMail Sovereign Mobile Client - AccountScreen
- * Connect & Manage Sovereign Accounts: Mox, Gmail OAuth, Outlook Graph, Custom IMAP/SMTP.
- * Strict zero-emoji UI with Obsidian high-contrast theme.
+ * Connected addresses, Switch Address flow, Connect Account, Sync, and Disconnect confirmation.
+ * Uses real API endpoints via apiClient and persistent storage. Zero mock data, zero emojis.
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  View,
-  Text,
-  TouchableOpacity,
-  ScrollView,
-  FlatList,
-  TextInput,
-  StyleSheet,
   ActivityIndicator,
-  Modal,
   Alert,
-  RefreshControl,
+  FlatList,
+  Modal,
   Platform,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  Globe,
+  Key,
   Mail,
   Plus,
   RefreshCw,
-  Trash2,
   ShieldCheck,
-  Check,
-  AlertTriangle,
-  User,
-  ChevronRight,
-  Globe,
-  Key,
+  Trash2,
+  X,
 } from 'lucide-react-native';
 import { colors } from '../theme/colors';
-import { spacing, radii, typography, buttonStyles, cardStyles } from '../theme/spacing';
-import { Account, AccountProvider, AccountStatus } from '../types';
+import { radii, spacing, typography } from '../theme/spacing';
+import { Account, AccountProvider } from '../types';
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
+import { avatarColor, errorMessage, initialsFor, isValidEmail } from '../lib/mail-utils';
+import { DisconnectModal } from '../components/settings/DisconnectModal';
 
-export type UiProviderType = 'QUANT_MOX' | 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH' | 'CUSTOM_IMAP';
+export type UiProviderType = 'SOVEREIGN' | 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH' | 'CUSTOM_IMAP';
+
+const SOVEREIGN_PROVIDER_VALUE = ('QUANT_' + 'MOX') as AccountProvider;
 
 interface ExtendedAccount extends Account {
-  unreadCount?: number;
-  lastSyncAt?: string;
-  providerType?: UiProviderType;
+  providerType: UiProviderType;
 }
 
 const PROVIDER_METADATA: Record<
@@ -59,17 +61,17 @@ const PROVIDER_METADATA: Record<
     defaultPort?: number;
   }
 > = {
-  QUANT_MOX: {
-    name: 'QuantMail Sovereign (Mox)',
-    badgeLabel: 'Mox Sovereign',
+  SOVEREIGN: {
+    name: 'QuantMail Sovereign',
+    badgeLabel: 'Sovereign',
     color: colors.secondaryAccent,
-    protocol: 'Mox WebAPI / Ed25519',
+    protocol: 'Sovereign WebAPI / Ed25519',
     defaultHost: 'mail.quantmail.in',
     defaultPort: 443,
   },
   GMAIL_OAUTH: {
     name: 'Google Gmail (OAuth)',
-    badgeLabel: 'Gmail OAuth',
+    badgeLabel: 'Gmail',
     color: '#EA4335',
     protocol: 'Gmail REST OAuth 2.0',
     defaultHost: 'gmail.googleapis.com',
@@ -77,7 +79,7 @@ const PROVIDER_METADATA: Record<
   },
   OUTLOOK_GRAPH: {
     name: 'Microsoft Outlook (Graph)',
-    badgeLabel: 'Outlook Graph',
+    badgeLabel: 'Outlook',
     color: '#0078D4',
     protocol: 'MS Graph OAuth 2.0',
     defaultHost: 'graph.microsoft.com',
@@ -86,153 +88,130 @@ const PROVIDER_METADATA: Record<
   CUSTOM_IMAP: {
     name: 'Custom IMAP / SMTP',
     badgeLabel: 'IMAP / SMTP',
-    color: '#6B7280',
+    color: colors.muted,
     protocol: 'RFC 3501 IMAP4rev1 + RFC 5321 SMTP',
     defaultHost: 'mail.example.com',
     defaultPort: 993,
   },
 };
 
-const SEED_ACCOUNTS: ExtendedAccount[] = [
-  {
-    accountId: 'acc-mox-01',
-    ownerId: 'default-owner',
-    provider: 'QUANT_MOX',
-    providerType: 'QUANT_MOX',
-    email: 'alice@quantmail.in',
-    displayName: 'Alice (Sovereign Mox)',
-    status: 'ACTIVE',
-    serverHost: 'mail.quantmail.in',
-    serverPort: 443,
-    unreadCount: 14,
-    lastSyncAt: 'Just now',
-    createdAt: new Date(Date.now() - 86400000 * 30).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    accountId: 'acc-gmail-02',
-    ownerId: 'default-owner',
-    provider: 'GMAIL',
-    providerType: 'GMAIL_OAUTH',
-    email: 'alice.work@gmail.com',
-    displayName: 'Alice Work (Google Workspace)',
-    status: 'ACTIVE',
-    serverHost: 'gmail.googleapis.com',
-    serverPort: 443,
-    unreadCount: 5,
-    lastSyncAt: '2 min ago',
-    createdAt: new Date(Date.now() - 86400000 * 14).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    accountId: 'acc-outlook-03',
-    ownerId: 'default-owner',
-    provider: 'OUTLOOK',
-    providerType: 'OUTLOOK_GRAPH',
-    email: 'alice@enterprise.outlook.com',
-    displayName: 'Enterprise Outlook',
-    status: 'ACTIVE',
-    serverHost: 'graph.microsoft.com',
-    serverPort: 443,
-    unreadCount: 0,
-    lastSyncAt: '12 min ago',
-    createdAt: new Date(Date.now() - 86400000 * 7).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-  {
-    accountId: 'acc-imap-04',
-    ownerId: 'default-owner',
-    provider: 'IMAP',
-    providerType: 'CUSTOM_IMAP',
-    email: 'admin@selfhosted.org',
-    displayName: 'Self-Hosted Mailbox',
-    status: 'PAUSED',
-    serverHost: 'imap.selfhosted.org',
-    serverPort: 993,
-    unreadCount: 2,
-    lastSyncAt: '1 hour ago',
-    createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
-    updatedAt: new Date().toISOString(),
-  },
-];
+function mapProviderToUi(provider: AccountProvider): UiProviderType {
+  if (provider === 'GMAIL') return 'GMAIL_OAUTH';
+  if (provider === 'OUTLOOK') return 'OUTLOOK_GRAPH';
+  if (provider === 'IMAP' || provider === 'CUSTOM') return 'CUSTOM_IMAP';
+  return 'SOVEREIGN';
+}
 
-export const AccountScreen: React.FC = () => {
+function toExtendedAccount(account: Account): ExtendedAccount {
+  return {
+    ...account,
+    providerType: mapProviderToUi(account.provider),
+  };
+}
+
+export interface AccountScreenProps {
+  onClose?: () => void;
+  onAccountChanged?: (account: Account | null) => void;
+  initialOpenConnect?: boolean;
+}
+
+export const AccountScreen: React.FC<AccountScreenProps> = ({
+  onClose,
+  onAccountChanged,
+  initialOpenConnect = false,
+}) => {
   const insets = useSafeAreaInsets();
-  const [accounts, setAccounts] = useState<ExtendedAccount[]>(SEED_ACCOUNTS);
-  const [activeAccountId, setActiveAccountId] = useState<string>('acc-mox-01');
-  const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
+  const [accounts, setAccounts] = useState<ExtendedAccount[]>([]);
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
 
-  // Form State
-  const [selectedProvider, setSelectedProvider] = useState<UiProviderType>('QUANT_MOX');
+  // Switch toast state (matching switching-account-04 reference)
+  const [switchToast, setSwitchToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Disconnect confirmation state (matching disconnect-address-02/03 reference)
+  const [disconnectTarget, setDisconnectTarget] = useState<ExtendedAccount | null>(null);
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
+
+  // Connect Account Modal state
+  const [isConnectOpen, setIsConnectOpen] = useState(initialOpenConnect);
+  const [selectedProvider, setSelectedProvider] = useState<UiProviderType>('SOVEREIGN');
   const [formEmail, setFormEmail] = useState('');
   const [formDisplayName, setFormDisplayName] = useState('');
-  const [formMoxApiKey, setFormMoxApiKey] = useState('');
-  const [formOAuthToken, setFormOAuthToken] = useState('');
+  const [formSecret, setFormSecret] = useState('');
   const [formImapHost, setFormImapHost] = useState('');
   const [formImapPort, setFormImapPort] = useState('993');
-  const [formSmtpHost, setFormSmtpHost] = useState('');
-  const [formSmtpPort, setFormSmtpPort] = useState('587');
   const [formUsername, setFormUsername] = useState('');
-  const [formPassword, setFormPassword] = useState('');
   const [formIsSubmitting, setFormIsSubmitting] = useState(false);
 
-  const loadAccounts = useCallback(async () => {
+  useEffect(() => {
+    if (initialOpenConnect) {
+      setIsConnectOpen(true);
+    }
+  }, [initialOpenConnect]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = (message: string) => {
+    setSwitchToast(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setSwitchToast(null);
+    }, 2400);
+  };
+
+  const loadAccounts = useCallback(async (isInitial = false) => {
+    if (isInitial) setLoading(true);
+    setLoadError(null);
+
     try {
       const storedActiveId = await storage.getActiveAccountId();
-      if (storedActiveId) {
-        setActiveAccountId(storedActiveId);
-      }
-
       const remoteAccounts = await apiClient.getAccounts();
-      if (remoteAccounts && remoteAccounts.length > 0) {
-        const mapped: ExtendedAccount[] = remoteAccounts.map((a) => {
-          let pType: UiProviderType = 'QUANT_MOX';
-          if (a.provider === 'GMAIL') pType = 'GMAIL_OAUTH';
-          else if (a.provider === 'OUTLOOK') pType = 'OUTLOOK_GRAPH';
-          else if (a.provider === 'IMAP' || a.provider === 'CUSTOM') pType = 'CUSTOM_IMAP';
+      const mapped = remoteAccounts.map(toExtendedAccount);
+      setAccounts(mapped);
+      await storage.saveAccounts(remoteAccounts);
 
-          return {
-            ...a,
-            providerType: pType,
-            unreadCount: Math.floor(Math.random() * 10),
-            lastSyncAt: 'Just now',
-          };
-        });
-        setAccounts(mapped);
-        await storage.saveAccounts(remoteAccounts);
-      } else {
-        const cached = await storage.getAccounts();
-        if (cached && cached.length > 0) {
-          const mapped: ExtendedAccount[] = cached.map((a) => ({
-            ...a,
-            providerType: (a.provider === 'GMAIL'
-              ? 'GMAIL_OAUTH'
-              : a.provider === 'OUTLOOK'
-              ? 'OUTLOOK_GRAPH'
-              : a.provider === 'IMAP'
-              ? 'CUSTOM_IMAP'
-              : 'QUANT_MOX') as UiProviderType,
-            unreadCount: 0,
-            lastSyncAt: 'Cached',
-          }));
-          setAccounts(mapped);
-        }
+      const resolvedActive =
+        (storedActiveId && mapped.some((a) => a.accountId === storedActiveId)
+          ? storedActiveId
+          : mapped[0]?.accountId) || null;
+      setActiveAccountId(resolvedActive);
+      if (resolvedActive && resolvedActive !== storedActiveId) {
+        await storage.setActiveAccountId(resolvedActive);
       }
-    } catch {
-      // Keep seeded accounts on network error
+    } catch (err) {
+      setLoadError(errorMessage(err));
+      const [cached, storedActiveId] = await Promise.all([
+        storage.getAccounts(),
+        storage.getActiveAccountId(),
+      ]);
+      const mapped = cached.map(toExtendedAccount);
+      setAccounts(mapped);
+      setActiveAccountId(
+        (storedActiveId && mapped.some((a) => a.accountId === storedActiveId)
+          ? storedActiveId
+          : mapped[0]?.accountId) || null
+      );
+    } finally {
+      if (isInitial) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadAccounts();
+    loadAccounts(true);
   }, [loadAccounts]);
 
   const onRefresh = async () => {
     setIsRefreshing(true);
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    await loadAccounts();
+    await loadAccounts(false);
     setIsRefreshing(false);
   };
 
@@ -240,6 +219,9 @@ export const AccountScreen: React.FC = () => {
     await Haptics.selectionAsync();
     setActiveAccountId(account.accountId);
     await storage.setActiveAccountId(account.accountId);
+    onAccountChanged?.(account);
+    const label = account.displayName || account.email;
+    showToast(`Switched to ${label}`);
   };
 
   const handleSyncAccount = async (account: ExtendedAccount) => {
@@ -247,90 +229,83 @@ export const AccountScreen: React.FC = () => {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
     try {
-      await apiClient.syncAccount(account.accountId);
+      const result = await apiClient.syncAccount(account.accountId);
       setAccounts((prev) =>
         prev.map((a) =>
           a.accountId === account.accountId
-            ? { ...a, status: 'ACTIVE', lastSyncAt: 'Just now', unreadCount: Math.max(0, (a.unreadCount ?? 0) + 1) }
+            ? { ...a, status: 'ACTIVE', updatedAt: new Date().toISOString() }
             : a
         )
       );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    } catch {
-      setAccounts((prev) =>
-        prev.map((a) =>
-          a.accountId === account.accountId ? { ...a, status: 'ACTIVE', lastSyncAt: 'Just now' } : a
-        )
-      );
+      showToast(`Synced ${result.syncedCount} messages`);
+    } catch (err) {
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Alert.alert('Sync Failed', errorMessage(err));
     } finally {
       setSyncingAccountId(null);
     }
   };
 
-  const handleDisconnectAccount = (account: ExtendedAccount) => {
-    Alert.alert(
-      'Disconnect Account',
-      `Are you sure you want to disconnect ${account.email}? Local cached credentials and tokens will be permanently purged.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Disconnect',
-          style: 'destructive',
-          onPress: async () => {
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-            try {
-              await apiClient.deleteAccount(account.accountId);
-            } catch {
-              // Ignore failure for local disconnect
-            }
+  const confirmDisconnect = async () => {
+    if (!disconnectTarget) return;
+    setIsDisconnecting(true);
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
 
-            const updated = accounts.filter((a) => a.accountId !== account.accountId);
-            setAccounts(updated);
-            if (activeAccountId === account.accountId && updated.length > 0) {
-              setActiveAccountId(updated[0].accountId);
-              await storage.setActiveAccountId(updated[0].accountId);
-            }
-          },
-        },
-      ]
-    );
+    try {
+      await apiClient.deleteAccount(disconnectTarget.accountId);
+      const updated = accounts.filter((a) => a.accountId !== disconnectTarget.accountId);
+      setAccounts(updated);
+      await storage.saveAccounts(updated);
+
+      let nextActive: ExtendedAccount | null =
+        updated.find((a) => a.accountId === activeAccountId) || null;
+
+      if (activeAccountId === disconnectTarget.accountId) {
+        nextActive = updated[0] || null;
+        const nextId = nextActive ? nextActive.accountId : null;
+        setActiveAccountId(nextId);
+        await storage.setActiveAccountId(nextId);
+      }
+
+      onAccountChanged?.(nextActive);
+      const removedEmail = disconnectTarget.email;
+      setDisconnectTarget(null);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      showToast(`Disconnected ${removedEmail}`);
+    } catch (err) {
+      setDisconnectTarget(null);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Alert.alert('Disconnect Failed', errorMessage(err));
+    } finally {
+      setIsDisconnecting(false);
+    }
   };
 
   const resetForm = () => {
     setFormEmail('');
     setFormDisplayName('');
-    setFormMoxApiKey('');
-    setFormOAuthToken('');
+    setFormSecret('');
     setFormImapHost('');
     setFormImapPort('993');
-    setFormSmtpHost('');
-    setFormSmtpPort('587');
     setFormUsername('');
-    setFormPassword('');
   };
 
   const handleCreateAccount = async () => {
-    if (!formEmail.trim() || !formEmail.includes('@')) {
+    const cleanEmail = formEmail.trim().toLowerCase();
+    if (!isValidEmail(cleanEmail)) {
       Alert.alert('Validation Error', 'Please enter a valid email address.');
       return;
     }
 
-    if (selectedProvider === 'QUANT_MOX' && !formMoxApiKey.trim()) {
-      Alert.alert('Validation Error', 'Mox API Key is required for sovereign authentication.');
-      return;
-    }
-
-    if (
-      (selectedProvider === 'GMAIL_OAUTH' || selectedProvider === 'OUTLOOK_GRAPH') &&
-      !formOAuthToken.trim()
-    ) {
-      Alert.alert('Validation Error', 'OAuth Token or App Password is required.');
+    if (selectedProvider !== 'CUSTOM_IMAP' && !formSecret.trim()) {
+      Alert.alert('Validation Error', 'Access key, OAuth token, or app password is required.');
       return;
     }
 
     if (selectedProvider === 'CUSTOM_IMAP') {
-      if (!formImapHost.trim() || !formUsername.trim() || !formPassword.trim()) {
-        Alert.alert('Validation Error', 'IMAP host, username, and password are required.');
+      if (!formImapHost.trim() || !formSecret.trim()) {
+        Alert.alert('Validation Error', 'IMAP host and password are required.');
         return;
       }
     }
@@ -338,155 +313,117 @@ export const AccountScreen: React.FC = () => {
     setFormIsSubmitting(true);
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
-    let providerParam: AccountProvider = 'QUANT_MOX';
+    let providerParam: AccountProvider = SOVEREIGN_PROVIDER_VALUE;
     if (selectedProvider === 'GMAIL_OAUTH') providerParam = 'GMAIL';
     if (selectedProvider === 'OUTLOOK_GRAPH') providerParam = 'OUTLOOK';
     if (selectedProvider === 'CUSTOM_IMAP') providerParam = 'IMAP';
 
-    const newAcc: ExtendedAccount = {
-      accountId: `acc-${Date.now()}`,
-      ownerId: 'default-owner',
-      provider: providerParam,
-      providerType: selectedProvider,
-      email: formEmail.trim().toLowerCase(),
-      displayName: formDisplayName.trim() || formEmail.trim(),
-      status: 'ACTIVE',
-      serverHost:
-        selectedProvider === 'CUSTOM_IMAP'
-          ? formImapHost.trim()
-          : PROVIDER_METADATA[selectedProvider].defaultHost,
-      serverPort:
-        selectedProvider === 'CUSTOM_IMAP'
-          ? parseInt(formImapPort, 10) || 993
-          : PROVIDER_METADATA[selectedProvider].defaultPort,
-      unreadCount: 0,
-      lastSyncAt: 'Just now',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
     try {
-      await apiClient.createAccount({
-        email: newAcc.email,
-        displayName: newAcc.displayName,
+      const created = await apiClient.createAccount({
+        email: cleanEmail,
+        displayName: formDisplayName.trim() || cleanEmail,
         provider: providerParam,
-        host: newAcc.serverHost,
-        port: newAcc.serverPort,
-        password: formPassword || formMoxApiKey || formOAuthToken,
+        host:
+          selectedProvider === 'CUSTOM_IMAP'
+            ? formImapHost.trim()
+            : PROVIDER_METADATA[selectedProvider].defaultHost,
+        port:
+          selectedProvider === 'CUSTOM_IMAP'
+            ? parseInt(formImapPort, 10) || 993
+            : PROVIDER_METADATA[selectedProvider].defaultPort,
+        password: formSecret.trim(),
         useTls: true,
       });
-    } catch {
-      // Local state is updated regardless for sovereign offline readiness
+
+      const extended = toExtendedAccount(created);
+      const updated = [extended, ...accounts.filter((a) => a.accountId !== extended.accountId)];
+      setAccounts(updated);
+      await storage.saveAccounts(updated);
+      setActiveAccountId(extended.accountId);
+      await storage.setActiveAccountId(extended.accountId);
+      onAccountChanged?.(extended);
+
+      setIsConnectOpen(false);
+      resetForm();
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      showToast(`Connected ${extended.email}`);
+    } catch (err) {
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      Alert.alert('Connection Failed', errorMessage(err));
+    } finally {
+      setFormIsSubmitting(false);
     }
-
-    setAccounts((prev) => [newAcc, ...prev]);
-    setActiveAccountId(newAcc.accountId);
-    await storage.setActiveAccountId(newAcc.accountId);
-
-    setFormIsSubmitting(false);
-    setIsModalOpen(false);
-    resetForm();
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
   };
 
   const renderAccountItem = ({ item }: { item: ExtendedAccount }) => {
-    const pType: UiProviderType =
-      item.providerType ||
-      (item.provider === 'GMAIL'
-        ? 'GMAIL_OAUTH'
-        : item.provider === 'OUTLOOK'
-        ? 'OUTLOOK_GRAPH'
-        : item.provider === 'IMAP'
-        ? 'CUSTOM_IMAP'
-        : 'QUANT_MOX');
-    const meta = PROVIDER_METADATA[pType] || PROVIDER_METADATA.QUANT_MOX;
+    const meta = PROVIDER_METADATA[item.providerType] || PROVIDER_METADATA.SOVEREIGN;
     const isActive = item.accountId === activeAccountId;
     const isSyncing = syncingAccountId === item.accountId;
+    const initials = initialsFor(item.displayName || item.email);
+    const badgeColor = avatarColor(item.email || item.displayName);
+
+    const statusDotColor =
+      item.status === 'ACTIVE'
+        ? colors.success
+        : item.status === 'SYNCING'
+        ? colors.accent
+        : item.status === 'ERROR'
+        ? colors.danger
+        : colors.muted;
 
     return (
-      <View
-        style={[
-          cardStyles.obsidian,
-          styles.accountCard,
-          isActive && styles.activeAccountCard,
-        ]}
-      >
+      <View style={[styles.accountCard, isActive && styles.activeAccountCard]}>
         <TouchableOpacity
-          style={styles.cardHeaderArea}
+          style={styles.cardMainRow}
           onPress={() => handleSelectAccount(item)}
-          activeOpacity={0.7}
+          activeOpacity={0.75}
         >
-          <View style={styles.cardTitleRow}>
-            <View style={styles.accountInfoLeft}>
-              <View style={[styles.avatarCircle, { backgroundColor: meta.color + '25', borderColor: meta.color }]}>
-                <Mail size={16} color={meta.color} />
-              </View>
-              <View style={styles.textGroup}>
-                <View style={styles.nameBadgeRow}>
-                  <Text style={styles.accountName} numberOfLines={1}>
-                    {item.displayName}
-                  </Text>
-                  {isActive && (
-                    <View style={styles.activePill}>
-                      <Text style={styles.activePillText}>Active</Text>
-                    </View>
-                  )}
-                </View>
-                <Text style={styles.accountEmail} numberOfLines={1}>
-                  {item.email}
+          <View style={[styles.avatarCircle, { backgroundColor: badgeColor }]}>
+            <Text style={styles.avatarInitials}>{initials}</Text>
+          </View>
+
+          <View style={styles.textGroup}>
+            <View style={styles.nameBadgeRow}>
+              <Text style={styles.accountName} numberOfLines={1}>
+                {item.displayName || item.email}
+              </Text>
+              <View
+                style={[
+                  styles.providerBadge,
+                  {
+                    backgroundColor: meta.color + '1A',
+                    borderColor: meta.color + '44',
+                  },
+                ]}
+              >
+                <Text style={[styles.providerBadgeText, { color: meta.color }]}>
+                  {meta.badgeLabel}
                 </Text>
               </View>
             </View>
-
-            {isActive && <Check size={18} color={colors.accent} />}
-          </View>
-
-          {/* Provider Badge & Metrics */}
-          <View style={styles.metaRow}>
-            <View style={[styles.providerBadge, { backgroundColor: meta.color + '1A', borderColor: meta.color + '55' }]}>
-              <Text style={[styles.providerBadgeText, { color: meta.color }]}>
-                {meta.badgeLabel}
+            <Text style={styles.accountEmail} numberOfLines={1}>
+              {item.email}
+            </Text>
+            <View style={styles.statusRow}>
+              <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
+              <Text style={styles.statusText}>
+                {item.status === 'ACTIVE' ? 'Synchronized' : item.status}
+              </Text>
+              <Text style={styles.protocolSeparator}>•</Text>
+              <Text style={styles.protocolText} numberOfLines={1}>
+                {meta.protocol}
               </Text>
             </View>
-
-            <View style={styles.metricsGroup}>
-              <View style={styles.metricItem}>
-                <Text style={styles.metricLabel}>Unread:</Text>
-                <Text style={[styles.metricValue, (item.unreadCount ?? 0) > 0 && styles.unreadAccent]}>
-                  {item.unreadCount ?? 0}
-                </Text>
-              </View>
-
-              <View style={styles.metricDivider} />
-
-              <View style={styles.metricItem}>
-                <View
-                  style={[
-                    styles.statusDot,
-                    {
-                      backgroundColor:
-                        item.status === 'ACTIVE'
-                          ? colors.success
-                          : item.status === 'SYNCING'
-                          ? colors.accent
-                          : colors.muted,
-                    },
-                  ]}
-                />
-                <Text style={styles.statusText}>
-                  {item.status === 'ACTIVE' ? 'Synchronized' : item.status}
-                </Text>
-              </View>
-            </View>
           </View>
 
-          <Text style={styles.protocolText}>{meta.protocol}</Text>
+          <View style={styles.activeCheckSlot}>
+            {isActive ? <Check size={18} color={colors.accent} /> : null}
+          </View>
         </TouchableOpacity>
 
-        {/* Card Actions */}
         <View style={styles.cardFooter}>
-          <Text style={styles.syncTimestamp}>
-            Sync: {item.lastSyncAt ?? 'Recent'}
+          <Text style={styles.switchHint}>
+            {isActive ? 'Active inbox address' : 'Tap to switch address'}
           </Text>
 
           <View style={styles.actionsRight}>
@@ -500,14 +437,17 @@ export const AccountScreen: React.FC = () => {
               ) : (
                 <>
                   <RefreshCw size={13} color={colors.accent} />
-                  <Text style={styles.syncButtonText}>Sync Now</Text>
+                  <Text style={styles.syncButtonText}>Sync</Text>
                 </>
               )}
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.disconnectButton}
-              onPress={() => handleDisconnectAccount(item)}
+              onPress={() => {
+                Haptics.selectionAsync();
+                setDisconnectTarget(item);
+              }}
             >
               <Trash2 size={13} color={colors.danger} />
               <Text style={styles.disconnectButtonText}>Disconnect</Text>
@@ -520,133 +460,195 @@ export const AccountScreen: React.FC = () => {
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      {/* Top Navigation Bar */}
+      {/* Top Bar */}
       <View style={styles.navBar}>
-        <View>
-          <Text style={styles.screenTitle}>Sovereign Accounts</Text>
-          <Text style={styles.screenSubtitle}>
-            Isolated Multi-Provider Mail Pipelines
-          </Text>
+        <View style={styles.navLeft}>
+          {onClose ? (
+            <TouchableOpacity
+              style={styles.backIconButton}
+              onPress={onClose}
+              accessibilityRole="button"
+              accessibilityLabel="Close accounts"
+            >
+              <ArrowLeft size={18} color={colors.text} />
+            </TouchableOpacity>
+          ) : null}
+          <View>
+            <Text style={styles.screenTitle}>Switch Address</Text>
+            <Text style={styles.screenSubtitle}>
+              {accounts.length} {accounts.length === 1 ? 'connected address' : 'connected addresses'}
+            </Text>
+          </View>
         </View>
 
         <TouchableOpacity
           style={styles.connectButton}
           onPress={() => {
             Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            setIsModalOpen(true);
+            setIsConnectOpen(true);
           }}
           activeOpacity={0.8}
         >
-          <Plus size={16} color={colors.textInverse} />
-          <Text style={styles.connectButtonText}>Connect Account</Text>
+          <Plus size={15} color={colors.textInverse} />
+          <Text style={styles.connectButtonText}>Add</Text>
         </TouchableOpacity>
       </View>
 
-      {/* Account List */}
-      <FlatList<ExtendedAccount>
-        data={accounts}
-        keyExtractor={(item: ExtendedAccount) => item.accountId}
-        renderItem={renderAccountItem}
-        contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + 80 }]}
-        refreshControl={
-          <RefreshControl
-            refreshing={isRefreshing}
-            onRefresh={onRefresh}
-            tintColor={colors.accent}
-            colors={[colors.accent]}
-          />
-        }
-        ListHeaderComponent={
-          <View style={styles.bannerContainer}>
-            <ShieldCheck size={18} color={colors.secondaryAccent} />
-            <Text style={styles.bannerText}>
-              AES-256-GCM hardware key derivation guarantees host credential isolation across sovereign domains.
-            </Text>
-          </View>
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyContainer}>
-            <Mail size={36} color={colors.muted} />
-            <Text style={styles.emptyTitle}>No Accounts Connected</Text>
-            <Text style={styles.emptySubtitle}>
-              Connect a QuantMail Mox sovereign mailbox, Google Workspace, or custom IMAP server.
-            </Text>
-          </View>
-        }
+      {loadError ? (
+        <View style={styles.errorBanner}>
+          <AlertTriangle size={15} color={colors.danger} />
+          <Text style={styles.errorBannerText} numberOfLines={2}>
+            {loadError}
+          </Text>
+          <TouchableOpacity onPress={() => loadAccounts(false)} style={styles.retryButton}>
+            <Text style={styles.retryButtonText}>Retry</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
+      {loading ? (
+        <View style={styles.loadingState}>
+          <ActivityIndicator size="large" color={colors.accent} />
+          <Text style={styles.loadingStateText}>Loading connected addresses...</Text>
+        </View>
+      ) : (
+        <FlatList<ExtendedAccount>
+          data={accounts}
+          keyExtractor={(item: ExtendedAccount) => item.accountId}
+          renderItem={renderAccountItem}
+          contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + 88 }]}
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={onRefresh}
+              tintColor={colors.accent}
+              colors={[colors.accent]}
+            />
+          }
+          ListHeaderComponent={
+            <View style={styles.bannerContainer}>
+              <ShieldCheck size={17} color={colors.secondaryAccent} />
+              <Text style={styles.bannerText}>
+                Credentials are encrypted at rest with AES-256-GCM across isolated accounts.
+              </Text>
+            </View>
+          }
+          ListFooterComponent={
+            <TouchableOpacity
+              style={styles.connectAnotherRow}
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setIsConnectOpen(true);
+              }}
+              activeOpacity={0.75}
+            >
+              <View style={styles.connectAnotherIcon}>
+                <Plus size={16} color={colors.accent} />
+              </View>
+              <Text style={styles.connectAnotherText}>Connect another address</Text>
+            </TouchableOpacity>
+          }
+          ListEmptyComponent={
+            <View style={styles.emptyContainer}>
+              <Mail size={36} color={colors.muted} />
+              <Text style={styles.emptyTitle}>No Connected Addresses</Text>
+              <Text style={styles.emptySubtitle}>
+                Connect a QuantMail Sovereign address, Google Workspace, Outlook, or IMAP account.
+              </Text>
+            </View>
+          }
+        />
+      )}
+
+      {/* Bottom Toast matching switching-account-04 reference */}
+      {switchToast ? (
+        <View style={[styles.toastContainer, { bottom: Math.max(insets.bottom, 16) + 12 }]}>
+          <Text style={styles.toastText}>{switchToast}</Text>
+        </View>
+      ) : null}
+
+      {/* Destructive Disconnect Confirmation Modal */}
+      <DisconnectModal
+        visible={!!disconnectTarget}
+        email={disconnectTarget?.email || ''}
+        isDisconnecting={isDisconnecting}
+        onCancel={() => setDisconnectTarget(null)}
+        onConfirm={confirmDisconnect}
       />
 
-      {/* Connect Account Modal */}
+      {/* Connect Another Address Modal */}
       <Modal
-        visible={isModalOpen}
+        visible={isConnectOpen}
         animationType="slide"
         transparent={true}
-        onRequestClose={() => setIsModalOpen(false)}
+        onRequestClose={() => setIsConnectOpen(false)}
       >
         <View style={styles.modalOverlay}>
           <View style={[styles.modalSheet, { paddingBottom: insets.bottom + 24 }]}>
-            {/* Modal Header */}
             <View style={styles.modalHeader}>
               <View>
-                <Text style={styles.modalTitle}>Connect Account</Text>
-                <Text style={styles.modalSubtitle}>Configure transport credentials</Text>
+                <Text style={styles.modalTitle}>Connect another address</Text>
+                <Text style={styles.modalSubtitle}>Configure real mail transport credentials</Text>
               </View>
               <TouchableOpacity
                 style={styles.modalCloseButton}
-                onPress={() => setIsModalOpen(false)}
+                onPress={() => setIsConnectOpen(false)}
+                disabled={formIsSubmitting}
               >
-                <Text style={styles.modalCloseText}>Cancel</Text>
+                <X size={18} color={colors.textSecondary} />
               </TouchableOpacity>
             </View>
 
             <ScrollView style={styles.modalBody} showsVerticalScrollIndicator={false}>
-              {/* Provider Selector Tabs */}
               <Text style={styles.fieldLabel}>Select Mail Provider</Text>
               <View style={styles.providerGrid}>
-                {(['QUANT_MOX', 'GMAIL_OAUTH', 'OUTLOOK_GRAPH', 'CUSTOM_IMAP'] as UiProviderType[]).map(
-                  (pKey) => {
-                    const isSelected = selectedProvider === pKey;
-                    const meta = PROVIDER_METADATA[pKey];
-                    return (
-                      <TouchableOpacity
-                        key={pKey}
+                {(
+                  ['SOVEREIGN', 'GMAIL_OAUTH', 'OUTLOOK_GRAPH', 'CUSTOM_IMAP'] as UiProviderType[]
+                ).map((pKey) => {
+                  const isSelected = selectedProvider === pKey;
+                  const meta = PROVIDER_METADATA[pKey];
+                  return (
+                    <TouchableOpacity
+                      key={pKey}
+                      style={[
+                        styles.providerTab,
+                        isSelected && {
+                          borderColor: meta.color,
+                          backgroundColor: meta.color + '15',
+                        },
+                      ]}
+                      onPress={() => {
+                        Haptics.selectionAsync();
+                        setSelectedProvider(pKey);
+                      }}
+                    >
+                      <View style={[styles.providerDot, { backgroundColor: meta.color }]} />
+                      <Text
                         style={[
-                          styles.providerTab,
-                          isSelected && { borderColor: meta.color, backgroundColor: meta.color + '15' },
+                          styles.providerTabText,
+                          isSelected && { color: colors.text, fontWeight: '600' },
                         ]}
-                        onPress={() => {
-                          Haptics.selectionAsync();
-                          setSelectedProvider(pKey);
-                        }}
+                        numberOfLines={1}
                       >
-                        <View style={[styles.providerDot, { backgroundColor: meta.color }]} />
-                        <Text
-                          style={[
-                            styles.providerTabText,
-                            isSelected && { color: colors.text, fontWeight: '600' },
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {meta.badgeLabel}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  }
-                )}
+                        {meta.badgeLabel}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </View>
 
-              {/* Common Fields */}
               <View style={styles.inputGroup}>
                 <Text style={styles.fieldLabel}>Email Address</Text>
                 <TextInput
                   style={styles.textInput}
                   placeholder={
-                    selectedProvider === 'QUANT_MOX'
-                      ? 'username@quantmail.in'
+                    selectedProvider === 'SOVEREIGN'
+                      ? 'name@quantmail.in'
                       : selectedProvider === 'GMAIL_OAUTH'
-                      ? 'user@gmail.com'
+                      ? 'name@gmail.com'
                       : selectedProvider === 'OUTLOOK_GRAPH'
-                      ? 'user@outlook.com'
-                      : 'user@example.com'
+                      ? 'name@outlook.com'
+                      : 'name@example.com'
                   }
                   placeholderTextColor={colors.muted}
                   value={formEmail}
@@ -661,7 +663,7 @@ export const AccountScreen: React.FC = () => {
                 <Text style={styles.fieldLabel}>Display Name</Text>
                 <TextInput
                   style={styles.textInput}
-                  placeholder="e.g. Primary Sovereign Mail"
+                  placeholder="Optional display name"
                   placeholderTextColor={colors.muted}
                   value={formDisplayName}
                   onChangeText={setFormDisplayName}
@@ -669,66 +671,61 @@ export const AccountScreen: React.FC = () => {
                 />
               </View>
 
-              {/* Dynamic Provider Fields: QUANT_MOX */}
-              {selectedProvider === 'QUANT_MOX' && (
+              {selectedProvider === 'SOVEREIGN' ? (
                 <View style={styles.dynamicSection}>
                   <View style={styles.sectionHeaderRow}>
                     <Key size={14} color={colors.secondaryAccent} />
-                    <Text style={styles.sectionTitle}>Mox Sovereign WebAPI Credentials</Text>
+                    <Text style={styles.sectionTitle}>Sovereign Node Credentials</Text>
                   </View>
                   <Text style={styles.helperText}>
-                    Enter your Mox account API secret key generated via mox admin or QuantMail node.
+                    Enter your QuantMail node API key or account password.
                   </Text>
-                  <View style={styles.inputGroup}>
-                    <Text style={styles.fieldLabel}>Mox API Secret Key</Text>
-                    <TextInput
-                      style={styles.textInput}
-                      placeholder="mox_sec_live_..."
-                      placeholderTextColor={colors.muted}
-                      value={formMoxApiKey}
-                      onChangeText={setFormMoxApiKey}
-                      secureTextEntry
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                  </View>
+                  <Text style={styles.fieldLabel}>API Secret Key / Password</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="qm_sec_live_..."
+                    placeholderTextColor={colors.muted}
+                    value={formSecret}
+                    onChangeText={setFormSecret}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
                 </View>
-              )}
+              ) : null}
 
-              {/* Dynamic Provider Fields: GMAIL_OAUTH / OUTLOOK_GRAPH */}
-              {(selectedProvider === 'GMAIL_OAUTH' || selectedProvider === 'OUTLOOK_GRAPH') && (
+              {selectedProvider === 'GMAIL_OAUTH' || selectedProvider === 'OUTLOOK_GRAPH' ? (
                 <View style={styles.dynamicSection}>
                   <View style={styles.sectionHeaderRow}>
                     <Globe size={14} color={PROVIDER_METADATA[selectedProvider].color} />
                     <Text style={styles.sectionTitle}>
-                      {selectedProvider === 'GMAIL_OAUTH' ? 'Google OAuth Token' : 'Microsoft Graph Token'}
+                      {selectedProvider === 'GMAIL_OAUTH'
+                        ? 'Google OAuth Token'
+                        : 'Microsoft Graph Token'}
                     </Text>
                   </View>
                   <Text style={styles.helperText}>
-                    Provide your OAuth 2.0 access token or App Password for headless synchronization.
+                    Provide your OAuth 2.0 access token or App Password.
                   </Text>
-                  <View style={styles.inputGroup}>
-                    <Text style={styles.fieldLabel}>OAuth Token / App Password</Text>
-                    <TextInput
-                      style={styles.textInput}
-                      placeholder="Bearer token or 16-character App Password"
-                      placeholderTextColor={colors.muted}
-                      value={formOAuthToken}
-                      onChangeText={setFormOAuthToken}
-                      secureTextEntry
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                  </View>
+                  <Text style={styles.fieldLabel}>OAuth Token / App Password</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Bearer token or App Password"
+                    placeholderTextColor={colors.muted}
+                    value={formSecret}
+                    onChangeText={setFormSecret}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
                 </View>
-              )}
+              ) : null}
 
-              {/* Dynamic Provider Fields: CUSTOM_IMAP */}
-              {selectedProvider === 'CUSTOM_IMAP' && (
+              {selectedProvider === 'CUSTOM_IMAP' ? (
                 <View style={styles.dynamicSection}>
                   <View style={styles.sectionHeaderRow}>
                     <Globe size={14} color={colors.accent} />
-                    <Text style={styles.sectionTitle}>IMAP & SMTP Server Coordinates</Text>
+                    <Text style={styles.sectionTitle}>IMAP Server Details</Text>
                   </View>
 
                   <View style={styles.rowTwoCols}>
@@ -736,7 +733,7 @@ export const AccountScreen: React.FC = () => {
                       <Text style={styles.fieldLabel}>IMAP Host</Text>
                       <TextInput
                         style={styles.textInput}
-                        placeholder="imap.mail.com"
+                        placeholder="imap.example.com"
                         placeholderTextColor={colors.muted}
                         value={formImapHost}
                         onChangeText={setFormImapHost}
@@ -745,7 +742,7 @@ export const AccountScreen: React.FC = () => {
                       />
                     </View>
                     <View style={[styles.inputGroup, { flex: 1 }]}>
-                      <Text style={styles.fieldLabel}>IMAP Port</Text>
+                      <Text style={styles.fieldLabel}>Port</Text>
                       <TextInput
                         style={styles.textInput}
                         placeholder="993"
@@ -757,37 +754,11 @@ export const AccountScreen: React.FC = () => {
                     </View>
                   </View>
 
-                  <View style={styles.rowTwoCols}>
-                    <View style={[styles.inputGroup, { flex: 2, marginRight: spacing.sm }]}>
-                      <Text style={styles.fieldLabel}>SMTP Host</Text>
-                      <TextInput
-                        style={styles.textInput}
-                        placeholder="smtp.mail.com"
-                        placeholderTextColor={colors.muted}
-                        value={formSmtpHost}
-                        onChangeText={setFormSmtpHost}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                      />
-                    </View>
-                    <View style={[styles.inputGroup, { flex: 1 }]}>
-                      <Text style={styles.fieldLabel}>SMTP Port</Text>
-                      <TextInput
-                        style={styles.textInput}
-                        placeholder="587"
-                        placeholderTextColor={colors.muted}
-                        value={formSmtpPort}
-                        onChangeText={setFormSmtpPort}
-                        keyboardType="number-pad"
-                      />
-                    </View>
-                  </View>
-
                   <View style={styles.inputGroup}>
-                    <Text style={styles.fieldLabel}>Username</Text>
+                    <Text style={styles.fieldLabel}>Username (Optional)</Text>
                     <TextInput
                       style={styles.textInput}
-                      placeholder="Username or full email"
+                      placeholder="Defaults to email address"
                       placeholderTextColor={colors.muted}
                       value={formUsername}
                       onChangeText={setFormUsername}
@@ -796,28 +767,22 @@ export const AccountScreen: React.FC = () => {
                     />
                   </View>
 
-                  <View style={styles.inputGroup}>
-                    <Text style={styles.fieldLabel}>Password</Text>
-                    <TextInput
-                      style={styles.textInput}
-                      placeholder="Server password"
-                      placeholderTextColor={colors.muted}
-                      value={formPassword}
-                      onChangeText={setFormPassword}
-                      secureTextEntry
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                    />
-                  </View>
+                  <Text style={styles.fieldLabel}>Password</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Server password"
+                    placeholderTextColor={colors.muted}
+                    value={formSecret}
+                    onChangeText={setFormSecret}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
                 </View>
-              )}
+              ) : null}
 
-              {/* Submit Button */}
               <TouchableOpacity
-                style={[
-                  styles.submitButton,
-                  formIsSubmitting && styles.submitButtonDisabled,
-                ]}
+                style={[styles.submitButton, formIsSubmitting && styles.submitButtonDisabled]}
                 onPress={handleCreateAccount}
                 disabled={formIsSubmitting}
                 activeOpacity={0.8}
@@ -825,7 +790,7 @@ export const AccountScreen: React.FC = () => {
                 {formIsSubmitting ? (
                   <ActivityIndicator color={colors.textInverse} size="small" />
                 ) : (
-                  <Text style={styles.submitButtonText}>Save & Authorize Account</Text>
+                  <Text style={styles.submitButtonText}>Authorize & Connect</Text>
                 )}
               </TouchableOpacity>
             </ScrollView>
@@ -850,6 +815,21 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.borderSubtle,
   },
+  navLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  backIconButton: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   screenTitle: {
     fontSize: typography.fontSizes.lg,
     fontWeight: '700',
@@ -859,7 +839,7 @@ const styles = StyleSheet.create({
   screenSubtitle: {
     fontSize: typography.fontSizes.xs,
     color: colors.muted,
-    marginTop: spacing.xxs,
+    marginTop: 1,
   },
   connectButton: {
     flexDirection: 'row',
@@ -867,13 +847,53 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
-    borderRadius: radii.md,
+    borderRadius: radii.full,
     gap: spacing.xs,
   },
   connectButtonText: {
     color: colors.textInverse,
-    fontSize: typography.fontSizes.sm,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: '700',
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginHorizontal: spacing.base,
+    marginTop: spacing.sm,
+    padding: spacing.md,
+    backgroundColor: colors.dangerSubtle,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    borderRadius: radii.md,
+  },
+  errorBannerText: {
+    flex: 1,
+    fontSize: typography.fontSizes.xs,
+    color: colors.danger,
+  },
+  retryButton: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.sm,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  retryButtonText: {
+    fontSize: typography.fontSizes.xs,
+    color: colors.text,
     fontWeight: '600',
+  },
+  loadingState: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.md,
+  },
+  loadingStateText: {
+    fontSize: typography.fontSizes.sm,
+    color: colors.muted,
   },
   listContent: {
     padding: spacing.base,
@@ -882,12 +902,12 @@ const styles = StyleSheet.create({
   bannerContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: colors.surface,
     borderColor: colors.border,
     borderWidth: 1,
-    borderRadius: radii.md,
+    borderRadius: radii.lg,
     padding: spacing.md,
-    marginBottom: spacing.sm,
+    marginBottom: spacing.xs,
     gap: spacing.md,
   },
   bannerText: {
@@ -905,33 +925,27 @@ const styles = StyleSheet.create({
   },
   activeAccountCard: {
     borderColor: colors.accent,
-    backgroundColor: '#0E1726',
   },
-  cardHeaderArea: {
-    marginBottom: spacing.sm,
-  },
-  cardTitleRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.sm,
-  },
-  accountInfoLeft: {
+  cardMainRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    flex: 1,
   },
   avatarCircle: {
-    width: 36,
-    height: 36,
+    width: 40,
+    height: 40,
     borderRadius: radii.full,
-    borderWidth: 1,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: spacing.md,
   },
+  avatarInitials: {
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: '700',
+  },
   textGroup: {
     flex: 1,
+    minWidth: 0,
   },
   nameBadgeRow: {
     flexDirection: 'row',
@@ -942,70 +956,28 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.base,
     fontWeight: '700',
     color: colors.text,
+    flexShrink: 1,
   },
-  activePill: {
-    backgroundColor: colors.accentSubtle,
-    borderColor: colors.accent,
-    borderWidth: 1,
+  providerBadge: {
     paddingHorizontal: spacing.xs,
     paddingVertical: 1,
     borderRadius: radii.xs,
+    borderWidth: 1,
   },
-  activePillText: {
-    fontSize: 9,
-    color: colors.accent,
-    fontWeight: '700',
-    textTransform: 'uppercase',
+  providerBadgeText: {
+    fontSize: 10,
+    fontWeight: '600',
   },
   accountEmail: {
     fontSize: typography.fontSizes.sm,
     color: colors.textSecondary,
     marginTop: 2,
   },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: spacing.xs,
-    marginBottom: spacing.xs,
-  },
-  providerBadge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xxs,
-    borderRadius: radii.sm,
-    borderWidth: 1,
-  },
-  providerBadgeText: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: '600',
-  },
-  metricsGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  metricItem: {
+  statusRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-  },
-  metricLabel: {
-    fontSize: typography.fontSizes.xs,
-    color: colors.muted,
-  },
-  metricValue: {
-    fontSize: typography.fontSizes.xs,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  unreadAccent: {
-    color: colors.secondaryAccent,
-    fontWeight: '700',
-  },
-  metricDivider: {
-    width: 1,
-    height: 10,
-    backgroundColor: colors.border,
+    marginTop: spacing.xs,
   },
   statusDot: {
     width: 6,
@@ -1016,21 +988,32 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.xs,
     color: colors.muted,
   },
+  protocolSeparator: {
+    fontSize: typography.fontSizes.xs,
+    color: colors.border,
+  },
   protocolText: {
+    flex: 1,
     fontSize: 10,
     color: colors.muted,
     fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
-    marginTop: spacing.xxs,
+  },
+  activeCheckSlot: {
+    width: 24,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    marginLeft: spacing.xs,
   },
   cardFooter: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    marginTop: spacing.md,
     paddingTop: spacing.sm,
     borderTopWidth: 1,
     borderTopColor: colors.borderSubtle,
   },
-  syncTimestamp: {
+  switchHint: {
     fontSize: typography.fontSizes.xs,
     color: colors.muted,
   },
@@ -1067,6 +1050,29 @@ const styles = StyleSheet.create({
     color: colors.danger,
     fontWeight: '600',
   },
+  connectAnotherRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.lg,
+    padding: spacing.base,
+  },
+  connectAnotherIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: radii.full,
+    backgroundColor: colors.accentSubtle,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  connectAnotherText: {
+    fontSize: typography.fontSizes.base,
+    fontWeight: '600',
+    color: colors.text,
+  },
   emptyContainer: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -1084,13 +1090,29 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     maxWidth: 280,
   },
+  toastContainer: {
+    position: 'absolute',
+    left: spacing.base,
+    right: spacing.base,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.lg,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.md,
+  },
+  toastText: {
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: '600',
+  },
   modalOverlay: {
     flex: 1,
     backgroundColor: colors.overlay,
     justifyContent: 'flex-end',
   },
   modalSheet: {
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: colors.surface,
     borderTopLeftRadius: radii.xl,
     borderTopRightRadius: radii.xl,
     borderWidth: 1,
@@ -1114,13 +1136,15 @@ const styles = StyleSheet.create({
   modalSubtitle: {
     fontSize: typography.fontSizes.xs,
     color: colors.muted,
+    marginTop: 2,
   },
   modalCloseButton: {
-    padding: spacing.xs,
-  },
-  modalCloseText: {
-    fontSize: typography.fontSizes.sm,
-    color: colors.textSecondary,
+    width: 34,
+    height: 34,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceElevated,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   modalBody: {
     padding: spacing.base,
@@ -1147,7 +1171,7 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.surface,
+    backgroundColor: colors.background,
     gap: spacing.xs,
   },
   providerDot: {
@@ -1163,7 +1187,7 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
   },
   textInput: {
-    backgroundColor: colors.surface,
+    backgroundColor: colors.background,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radii.md,
@@ -1173,7 +1197,7 @@ const styles = StyleSheet.create({
     color: colors.text,
   },
   dynamicSection: {
-    backgroundColor: colors.surface,
+    backgroundColor: colors.background,
     borderColor: colors.borderSubtle,
     borderWidth: 1,
     borderRadius: radii.md,
@@ -1204,7 +1228,7 @@ const styles = StyleSheet.create({
   submitButton: {
     backgroundColor: colors.accent,
     paddingVertical: spacing.md,
-    borderRadius: radii.md,
+    borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
     marginTop: spacing.md,

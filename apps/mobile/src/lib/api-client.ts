@@ -35,6 +35,49 @@ export interface ApiClientConfig {
   timeoutMs?: number;
 }
 
+export interface ComposeAttachmentPayload {
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  contentBase64: string;
+}
+
+export interface ComposeDraftFields {
+  accountId: string;
+  from: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject?: string;
+  body?: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
+}
+
+export interface ComposeSendPayload {
+  accountId: string;
+  from: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+  htmlBody?: string;
+  inReplyTo?: string;
+  references?: string[];
+  draftId?: string;
+  scheduledAt?: string;
+}
+
+export interface ComposeSendResult {
+  status: 'SENT' | 'SCHEDULED';
+  job?: { jobId: string; scheduledAt: string };
+  message?: { messageId?: string };
+  thread?: { threadId?: string };
+}
+
 export interface UserProfile {
   id: string;
   handle: string;
@@ -331,6 +374,69 @@ export class ApiClient {
         ownerId: ownerId ?? this.ownerId,
         ...input,
       },
+    });
+  }
+
+  // ==========================================================================
+  // Compose (rich drafts, attachments, scheduled send)
+  // ==========================================================================
+
+  /**
+   * POST /v1/mail/drafts. Creates a draft with htmlBody and references.
+   * The server ignores `attachments` on create; use updateComposeDraft for those.
+   */
+  async createComposeDraft(input: ComposeDraftFields, ownerId?: string): Promise<Draft> {
+    const res = await this.request<{ draft: Draft }>('/v1/mail/drafts', {
+      method: 'POST',
+      body: {
+        ownerId: ownerId ?? this.ownerId,
+        ...input,
+      },
+    });
+    return res.draft;
+  }
+
+  /**
+   * PATCH /v1/mail/drafts/:id. Partial update; `attachments` (base64) are accepted here
+   * and are inherited by a later POST /v1/mail/send that carries the same draftId.
+   */
+  async updateComposeDraft(
+    draftId: string,
+    patch: Partial<Omit<ComposeDraftFields, 'accountId'>> & { attachments?: ComposeAttachmentPayload[] },
+    ownerId?: string
+  ): Promise<Draft> {
+    const res = await this.request<{ draft: Draft }>(`/v1/mail/drafts/${encodeURIComponent(draftId)}`, {
+      method: 'PATCH',
+      body: {
+        ownerId: ownerId ?? this.ownerId,
+        ...patch,
+      },
+    });
+    return res.draft;
+  }
+
+  /**
+   * POST /v1/mail/send. Sends immediately, or queues when `scheduledAt` is in the future
+   * (server responds 202 with status SCHEDULED and a job). Pass `draftId` so the server
+   * removes the draft and attaches the files stored on it.
+   */
+  async sendComposeEmail(input: ComposeSendPayload, ownerId?: string): Promise<ComposeSendResult> {
+    return this.request<ComposeSendResult>('/v1/mail/send', {
+      method: 'POST',
+      body: {
+        ownerId: ownerId ?? this.ownerId,
+        ...input,
+      },
+    });
+  }
+
+  /**
+   * DELETE /v1/mail/scheduled/:jobId. Cancels a queued scheduled send (used for Undo).
+   */
+  async cancelScheduledSend(jobId: string, ownerId?: string): Promise<void> {
+    await this.request<unknown>(`/v1/mail/scheduled/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+      params: ownerId ? { ownerId } : undefined,
     });
   }
 

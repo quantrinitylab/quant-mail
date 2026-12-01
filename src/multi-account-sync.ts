@@ -7,6 +7,11 @@ import {
   parseEmailAddress,
   parseEmailAddressList,
   parseRawEmail,
+  type MoxClientPort,
+  type MoxHealthResult,
+  type MoxSendRequest,
+  type MoxSendResult,
+  type MoxSuppressionEntry,
   type ParsedRawEmail,
 } from './mox-adapter.js';
 
@@ -492,7 +497,49 @@ export type SmtpClientFactory = (options: SmtpClientFactoryOptions) => SmtpClien
 
 export interface SmtpClientLike {
   send(request: SmtpOutboundMessage): Promise<SmtpSendResult>;
+  /** Optional connection probe (connect, TLS, AUTH, QUIT) that sends no message. */
+  verify?(): Promise<void>;
 }
+
+export interface TestAccountConnectionRequest {
+  credentials: AccountCredentials;
+  /** Total budget per probe in milliseconds (default 8000). */
+  timeoutMs?: number;
+  /** Provider hint. Inferred from the credentials when omitted. */
+  provider?: MailProviderType;
+}
+
+export interface ConnectionProbeResult {
+  ok: boolean;
+  /** Stable error code only. Never contains credentials or server text. */
+  error?: string;
+}
+
+export interface TestAccountConnectionResult {
+  imap: ConnectionProbeResult;
+  smtp: ConnectionProbeResult;
+}
+
+export interface ResumeAccountResult {
+  account: RedactedMailAccount;
+  sync: LiveSyncResult | null;
+  syncError?: string;
+}
+
+export type AccountSenderSendResult = MoxSendResult & {
+  accountProvider: MailProviderType;
+  accepted: string[];
+  rejected: Array<{ recipient: string; code: string; message: string }>;
+};
+
+/** SmartInboxEngine-compatible sender (`MoxClientPort`) bound to one connected account. */
+export interface AccountSender extends MoxClientPort {
+  readonly accountId: string;
+  readonly provider: Exclude<MailProviderType, 'QUANT_MOX'>;
+  sendMessage(request: MoxSendRequest): Promise<AccountSenderSendResult>;
+}
+
+const DEFAULT_CONNECTION_TEST_TIMEOUT_MS = 8_000;
 
 export interface MoxInboxPort {
   listInbox(params: {
@@ -1106,16 +1153,7 @@ export class SmtpTlsClient implements SmtpClientLike {
     }
     const messageId = request.messageId ?? `<${randomUUID()}@${this.localDomain(request.from)}>`;
     try {
-      await this.open();
-      await this.expect(220, 'SMTP greeting');
-
-      let ehlo = await this.ehlo();
-      if (this.useStarttls) {
-        await this.expectCode(220, await this.request('STARTTLS'), 'STARTTLS');
-        await this.upgrade();
-        ehlo = await this.ehlo();
-      }
-
+      const ehlo = await this.greetAndSecure();
       if (this.username && this.password) {
         await this.authenticate(ehlo);
       }
@@ -1171,6 +1209,41 @@ export class SmtpTlsClient implements SmtpClientLike {
     } finally {
       await this.close();
     }
+  }
+
+  /**
+   * Connection probe: greeting, EHLO, STARTTLS and AUTH (when credentials are set),
+   * then QUIT. Sends no message. Auth failures surface as `SMTP_AUTH_FAILED`.
+   */
+  async verify(): Promise<void> {
+    try {
+      const ehlo = await this.greetAndSecure();
+      if (this.username && this.password) {
+        try {
+          await this.authenticate(ehlo);
+        } catch (err) {
+          if (err instanceof MultiAccountSyncError && err.code === 'SMTP_PROTOCOL_ERROR') {
+            throw new MultiAccountSyncError('SMTP_AUTH_FAILED', `SMTP authentication failed: ${err.message}`, 401);
+          }
+          throw err;
+        }
+      }
+      await this.quit();
+    } finally {
+      await this.close();
+    }
+  }
+
+  private async greetAndSecure(): Promise<string[]> {
+    await this.open();
+    await this.expect(220, 'SMTP greeting');
+    let ehlo = await this.ehlo();
+    if (this.useStarttls) {
+      await this.expectCode(220, await this.request('STARTTLS'), 'STARTTLS');
+      await this.upgrade();
+      ehlo = await this.ehlo();
+    }
+    return ehlo;
   }
 
   private localDomain(from: string): string {
@@ -1348,6 +1421,54 @@ function resolveTimeout(value: number | undefined): number {
   if (value === undefined) return DEFAULT_TIMEOUT_MS;
   if (!Number.isFinite(value)) return DEFAULT_TIMEOUT_MS;
   return Math.min(120_000, Math.max(1_000, Math.floor(value)));
+}
+
+/** Connection-test budget: default 8000 ms, capped at 120 s, no 1 s floor so tests can use short budgets. */
+function resolveProbeTimeout(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return DEFAULT_CONNECTION_TEST_TIMEOUT_MS;
+  return Math.min(120_000, Math.max(1, Math.floor(value)));
+}
+
+function inferProviderFromCredentials(credentials: AccountCredentials): MailProviderType {
+  if (credentials.moxBaseUrl?.trim()) return 'QUANT_MOX';
+  if (credentials.imapHost?.trim() || credentials.smtpHost?.trim()) return 'CUSTOM_IMAP';
+  if (credentials.accessToken?.trim() || credentials.refreshToken?.trim()) {
+    return credentials.tenantId?.trim() ? 'OUTLOOK_GRAPH' : 'GMAIL_OAUTH';
+  }
+  return 'CUSTOM_IMAP';
+}
+
+const CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN']);
+const CONNECTION_LOST_CODES = new Set(['ECONNRESET', 'EPIPE', 'ECONNABORTED']);
+
+/**
+ * Maps a transport failure to a stable connection-test error code.
+ * Only codes are returned: server text and credentials never leave this function.
+ */
+function mapProbeError(prefix: 'IMAP' | 'SMTP', stage: 'connect' | 'login', err: unknown): string {
+  if (err instanceof MultiAccountSyncError) {
+    const { code, statusCode } = err;
+    if (code === `${prefix}_AUTH_FAILED`) return code;
+    if (code.endsWith('_TIMEOUT')) return statusCode === 504 ? `${prefix}_TIMEOUT` : `${prefix}_CONNECTION_LOST`;
+    if (code === `${prefix}_CONNECT_FAILED`) return statusCode === 504 ? `${prefix}_TIMEOUT` : code;
+    if (code.endsWith('_STARTTLS_FAILED')) return `${prefix}_TLS_FAILED`;
+    if (code === 'IMAP_GREETING_REJECTED') return code;
+    if (prefix === 'IMAP' && code === 'IMAP_COMMAND_FAILED' && stage === 'login') return 'IMAP_AUTH_FAILED';
+    if (prefix === 'SMTP' && (code === 'SMTP_PROTOCOL_ERROR' || code === 'SMTP_EHLO_FAILED')) return 'SMTP_PROTOCOL_ERROR';
+    if (code === `${prefix}_NOT_CONNECTED`) return `${prefix}_CONNECTION_LOST`;
+    return `${prefix}_ERROR`;
+  }
+  const sysCode = typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code : '';
+  if (CONNECT_ERROR_CODES.has(sysCode)) return `${prefix}_CONNECT_FAILED`;
+  if (sysCode === 'ETIMEDOUT') return `${prefix}_TIMEOUT`;
+  if (CONNECTION_LOST_CODES.has(sysCode)) return `${prefix}_CONNECTION_LOST`;
+  if (/CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(sysCode)) return `${prefix}_TLS_FAILED`;
+  return `${prefix}_ERROR`;
+}
+
+function isAbortError(err: unknown): boolean {
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === 'AbortError' || name === 'TimeoutError';
 }
 
 interface GraphEmailAddress {
@@ -2073,6 +2194,261 @@ export class MultiAccountSyncEngine {
       rejected: [],
       submitId: sent.submitId,
     };
+  }
+
+  // ---- Connection test / resume / sender resolution ------------------------
+
+  /**
+   * Probes IMAP and SMTP (or the OAuth token for Gmail / Graph) for a credential set
+   * WITHOUT persisting anything. Errors are stable codes; credentials and raw server
+   * responses are never returned or logged. Each probe is bounded by `timeoutMs`
+   * (default 8000 ms).
+   */
+  async testAccountConnection(request: TestAccountConnectionRequest): Promise<TestAccountConnectionResult> {
+    const credentials = request?.credentials;
+    if (!credentials || typeof credentials !== 'object') {
+      return { imap: { ok: false, error: 'MISSING_CREDENTIALS' }, smtp: { ok: false, error: 'MISSING_CREDENTIALS' } };
+    }
+    const timeoutMs = resolveProbeTimeout(request.timeoutMs);
+    const provider = request.provider ?? inferProviderFromCredentials(credentials);
+
+    if (provider === 'GMAIL_OAUTH' || provider === 'OUTLOOK_GRAPH') {
+      const result = await this.probeOAuthToken(provider, credentials, timeoutMs);
+      return { imap: { ...result }, smtp: { ...result } };
+    }
+
+    if (provider === 'QUANT_MOX') {
+      const result = await this.probeMox(credentials, timeoutMs);
+      return { imap: { ...result }, smtp: { ...result } };
+    }
+
+    const [imap, smtp] = await Promise.all([
+      this.probeImap(credentials, timeoutMs),
+      this.probeSmtp(credentials, timeoutMs),
+    ]);
+    return { imap, smtp };
+  }
+
+  /**
+   * Returns a SYNC_ERROR / DISCONNECTED account to CONNECTED and runs one live sync pass
+   * (same semantics as `syncAccountLive`). A sync failure is reported in `syncError`
+   * instead of throwing; the account then reflects the post-sync status. The caller is
+   * responsible for ingesting `sync.messages`.
+   */
+  async resumeAccount(
+    ownerId: string,
+    accountId: string,
+    syncOptions: LiveSyncOptions = {},
+  ): Promise<ResumeAccountResult> {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    if (record.status === 'SYNC_ERROR' || record.status === 'DISCONNECTED') {
+      record.status = 'CONNECTED';
+      record.syncCursor.syncState = 'IDLE';
+      record.syncCursor.lastError = null;
+      record.updatedAt = this.now().toISOString();
+    }
+
+    let sync: LiveSyncResult | null = null;
+    let syncError: string | undefined;
+    try {
+      sync = await this.syncAccountLive(accountId, ownerId, syncOptions);
+    } catch (err) {
+      syncError = err instanceof Error ? err.message : String(err);
+    }
+
+    const account = this.toRedactedAccount(record);
+    return syncError === undefined ? { account, sync } : { account, sync, syncError };
+  }
+
+  /**
+   * Resolves a SmartInboxEngine-compatible sender (`MoxClientPort`) that delivers through the
+   * account's own transport (SMTP / Gmail REST / Graph sendMail) via `sendAccountMail`.
+   * Returns null for unknown accounts, owner mismatches, and QUANT_MOX accounts (those use
+   * the platform Mox client).
+   */
+  resolveAccountSender(accountId: string, ownerId: string): AccountSender | null {
+    const record = this.accounts.get(accountId);
+    if (!record || record.ownerId !== ownerId || record.provider === 'QUANT_MOX') {
+      return null;
+    }
+    const provider = record.provider;
+    const engine = this;
+
+    return {
+      accountId,
+      provider,
+      async sendMessage(request: MoxSendRequest): Promise<AccountSenderSendResult> {
+        const files = [...(request.AttachedFiles ?? []), ...(request.attachedFiles ?? [])];
+        const result = await engine.sendAccountMail(accountId, ownerId, {
+          from: request.from,
+          to: request.to,
+          cc: request.cc,
+          bcc: request.bcc,
+          subject: request.subject,
+          body: request.text,
+          htmlBody: request.html,
+          messageId: request.messageId,
+          inReplyTo: request.inReplyTo,
+          references: request.references,
+          headers: request.headers,
+          attachments:
+            files.length > 0
+              ? files.map((file, index) => ({
+                  filename: file.Name?.trim() || `attachment-${index + 1}`,
+                  contentType: file.ContentType,
+                  contentBase64: file.Data,
+                }))
+              : undefined,
+        });
+        return {
+          messageId: result.messageId,
+          submitId: result.submitId ?? result.messageId,
+          acceptedAt: engine.now().toISOString(),
+          status: 'ACCEPTED',
+          // MoxSendResult.provider has no external-account member; `accountProvider` carries the real transport.
+          provider: 'sovereign-smtp',
+          accountProvider: result.provider,
+          accepted: result.accepted,
+          rejected: result.rejected,
+        };
+      },
+      async getSuppressionList(): Promise<MoxSuppressionEntry[]> {
+        return [];
+      },
+      async addSuppression(): Promise<MoxSuppressionEntry> {
+        throw new MultiAccountSyncError(
+          'SUPPRESSION_UNSUPPORTED',
+          `Suppression lists are not supported for ${provider} account senders`,
+          501,
+        );
+      },
+      async healthCheck(): Promise<MoxHealthResult> {
+        const current = engine.accounts.get(accountId);
+        const baseUrl =
+          provider === 'GMAIL_OAUTH'
+            ? 'https://gmail.googleapis.com'
+            : provider === 'OUTLOOK_GRAPH'
+              ? 'https://graph.microsoft.com'
+              : 'smtp://account';
+        return { reachable: current?.status === 'CONNECTED', baseUrl };
+      },
+    };
+  }
+
+  private async probeImap(credentials: AccountCredentials, timeoutMs: number): Promise<ConnectionProbeResult> {
+    if (!credentials.imapHost?.trim() || !credentials.username?.trim() || !credentials.password) {
+      return { ok: false, error: 'IMAP_NOT_CONFIGURED' };
+    }
+    let stage: 'connect' | 'login' = 'connect';
+    let client: ImapClientLike;
+    try {
+      client = this.imapFactory({
+        host: credentials.imapHost.trim(),
+        port: credentials.imapPort ?? (credentials.tls === false ? 143 : 993),
+        username: credentials.username,
+        password: credentials.password,
+        tls: credentials.tls !== false,
+        timeoutMs,
+      });
+    } catch (err) {
+      return { ok: false, error: mapProbeError('IMAP', stage, err) };
+    }
+
+    try {
+      await withTimeout(
+        (async () => {
+          await client.connect();
+          stage = 'login';
+          await client.login();
+        })(),
+        timeoutMs,
+        'IMAP_TIMEOUT',
+        `IMAP connection test exceeded ${timeoutMs} ms`,
+      );
+    } catch (err) {
+      await client.close().catch(() => undefined);
+      return { ok: false, error: mapProbeError('IMAP', stage, err) };
+    }
+
+    await withTimeout(client.logout(), timeoutMs, 'IMAP_TIMEOUT', 'IMAP logout timed out').catch(() =>
+      client.close().catch(() => undefined),
+    );
+    return { ok: true };
+  }
+
+  private async probeSmtp(credentials: AccountCredentials, timeoutMs: number): Promise<ConnectionProbeResult> {
+    if (!credentials.smtpHost?.trim()) {
+      return { ok: false, error: 'SMTP_NOT_CONFIGURED' };
+    }
+    try {
+      const client = this.smtpFactory({
+        host: credentials.smtpHost.trim(),
+        port: credentials.smtpPort ?? (credentials.tls === false ? 25 : 587),
+        username: credentials.username,
+        password: credentials.password,
+        tls: credentials.tls !== false,
+        timeoutMs,
+      });
+      if (typeof client.verify !== 'function') {
+        return { ok: false, error: 'SMTP_PROBE_UNSUPPORTED' };
+      }
+      await withTimeout(client.verify(), timeoutMs, 'SMTP_TIMEOUT', `SMTP connection test exceeded ${timeoutMs} ms`);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapProbeError('SMTP', 'connect', err) };
+    }
+  }
+
+  private async probeOAuthToken(
+    provider: 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH',
+    credentials: AccountCredentials,
+    timeoutMs: number,
+  ): Promise<ConnectionProbeResult> {
+    const accessToken = credentials.accessToken?.trim();
+    const expiresAt = credentials.tokenExpiresAt ? Date.parse(credentials.tokenExpiresAt) : Number.NaN;
+    const unexpired = Number.isNaN(expiresAt) || expiresAt > this.now().getTime();
+    // A probe needs a usable access token. Refreshing would require persisting new tokens, which this test must not do.
+    if (!accessToken || !unexpired) {
+      return { ok: false, error: 'OAUTH_NOT_CONFIGURED' };
+    }
+
+    const url =
+      provider === 'GMAIL_OAUTH'
+        ? 'https://gmail.googleapis.com/gmail/v1/users/me/profile'
+        : 'https://graph.microsoft.com/v1.0/me?$select=id';
+    try {
+      const response = await withTimeout(
+        this.fetchImpl(url, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+          signal: AbortSignal.timeout(timeoutMs),
+        }),
+        timeoutMs,
+        'OAUTH_TIMEOUT',
+        `OAuth token probe exceeded ${timeoutMs} ms`,
+      );
+      if (response.ok) return { ok: true };
+      if (response.status === 401 || response.status === 403) return { ok: false, error: 'OAUTH_TOKEN_INVALID' };
+      return { ok: false, error: 'OAUTH_PROBE_FAILED' };
+    } catch (err) {
+      if (err instanceof MultiAccountSyncError && err.code === 'OAUTH_TIMEOUT') return { ok: false, error: 'OAUTH_TIMEOUT' };
+      if (isAbortError(err)) return { ok: false, error: 'OAUTH_TIMEOUT' };
+      return { ok: false, error: 'OAUTH_NETWORK_ERROR' };
+    }
+  }
+
+  private async probeMox(credentials: AccountCredentials, timeoutMs: number): Promise<ConnectionProbeResult> {
+    try {
+      const client = this.createMoxClient(credentials);
+      const health = await withTimeout(client.healthCheck(), timeoutMs, 'MOX_TIMEOUT', 'Mox health probe timed out');
+      return health.reachable ? { ok: true } : { ok: false, error: 'MOX_UNREACHABLE' };
+    } catch (err) {
+      if (err instanceof MultiAccountSyncError) {
+        if (err.code === 'MOX_TIMEOUT') return { ok: false, error: 'MOX_TIMEOUT' };
+        if (err.code.startsWith('INVALID_MOX')) return { ok: false, error: 'MOX_NOT_CONFIGURED' };
+      }
+      return { ok: false, error: 'MOX_UNREACHABLE' };
+    }
   }
 
   private async dispatchLiveSync(

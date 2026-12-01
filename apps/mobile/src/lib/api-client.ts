@@ -29,6 +29,22 @@ import { storage } from './storage';
 /** Production API origin used when no custom server URL is saved. */
 export const DEFAULT_API_BASE_URL = 'https://api.quantmail.in';
 
+/** Error thrown for non-2xx responses. `status` is the HTTP status; `code` is the server error code. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isApiError(err: unknown): err is ApiError {
+  return err instanceof ApiError;
+}
+
 export interface ApiClientConfig {
   baseUrl?: string;
   ownerId?: string;
@@ -221,14 +237,24 @@ export class ApiClient {
       });
 
       if (!response.ok) {
-        let errBody: { error?: string; message?: string; code?: string } = {};
+        let errBody: {
+          error?: string | { code?: string; message?: string };
+          message?: string;
+          code?: string;
+        } = {};
         try {
           errBody = await response.json();
         } catch {
           // ignore json parse error
         }
-        const message = errBody.message || errBody.error || `HTTP ${response.status} ${response.statusText}`;
-        throw new Error(message);
+        const nested = typeof errBody.error === 'object' && errBody.error !== null ? errBody.error : undefined;
+        const message =
+          nested?.message ||
+          errBody.message ||
+          (typeof errBody.error === 'string' ? errBody.error : undefined) ||
+          `HTTP ${response.status} ${response.statusText}`;
+        const code = nested?.code || errBody.code || `HTTP_${response.status}`;
+        throw new ApiError(message, response.status, code);
       }
 
       if (response.status === 204) {

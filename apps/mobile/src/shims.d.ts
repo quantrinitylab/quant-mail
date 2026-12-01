@@ -15,6 +15,9 @@ declare module 'react' {
   export const useMemo: <T>(factory: () => T, deps: readonly unknown[] | undefined) => T;
   export const useCallback: <T extends (...args: any[]) => any>(callback: T, deps: readonly unknown[]) => T;
   export const useRef: <T>(initial?: T) => { current: T };
+  export interface Context<T> { Provider: any; Consumer: any; displayName?: string; __type?: T }
+  export const createContext: <T>(defaultValue: T) => Context<T>;
+  export const useContext: <T>(context: Context<T>) => T;
   export type ReactNode = any;
   export type ReactElement = any;
   export type FC<P = {}> = (props: P) => ReactNode;
@@ -27,6 +30,8 @@ declare module 'react' {
     useMemo: typeof useMemo;
     useCallback: typeof useCallback;
     useRef: typeof useRef;
+    createContext: typeof createContext;
+    useContext: typeof useContext;
   };
   export default React;
 }
@@ -48,6 +53,7 @@ declare module 'react-native' {
   };
   export const Platform: {
     OS: 'ios' | 'android' | 'windows' | 'macos' | 'web';
+    Version: string | number;
     select: <T>(specifics: { ios?: T; android?: T; web?: T; default?: T }) => T;
   };
   export const ActivityIndicator: any;
@@ -55,6 +61,16 @@ declare module 'react-native' {
   export const Modal: any;
   export const Alert: {
     alert: (title: string, message?: string, buttons?: any[], options?: any) => void;
+  };
+  export type ColorSchemeName = 'light' | 'dark' | null | undefined;
+  export const useColorScheme: () => ColorSchemeName;
+  export const Appearance: {
+    getColorScheme: () => ColorSchemeName;
+    addChangeListener: (listener: (prefs: { colorScheme: ColorSchemeName }) => void) => { remove: () => void };
+  };
+  export const AccessibilityInfo: {
+    isHighTextContrastEnabled?: () => Promise<boolean>;
+    isReduceMotionEnabled: () => Promise<boolean>;
   };
   export type ViewStyle = any;
   export type TextStyle = any;

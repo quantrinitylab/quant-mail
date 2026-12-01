@@ -8,6 +8,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { createSovereignMailEngine, SmtpInboundServer } from './sovereign-mail-engine.js';
@@ -47,6 +48,7 @@ import {
   type ResendEmailInput,
 } from './developer-api.js';
 import { SqliteMailStore, SqliteStoreError, type SqliteUserRecord } from './sqlite-store.js';
+import { UserDataError, UserDataStore, type DevicePlatform, type UserPrefs, type ViewFilters } from './user-data-store.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -192,6 +194,9 @@ export interface QuantMailServerDeps {
   developerApi?: DeveloperApiEngine;
   sqliteStore?: SqliteMailStore;
   dbPath?: string;
+  userDataStore?: UserDataStore;
+  /** SQLite path for user data (labels, prefs, ...). Defaults next to the mail DB, or ':memory:'. */
+  userDataDbPath?: string;
   authSecret?: string;
   requireApprovalGrant?: boolean;
   smtpInbound?: { enabled?: boolean };
@@ -205,6 +210,7 @@ export interface QuantMailServerInstance {
   approvalGrants: ApprovalGrantStore;
   developerApi: DeveloperApiEngine;
   sqliteStore?: SqliteMailStore;
+  userDataStore: UserDataStore;
   issueApprovalGrant: (input: IssueApprovalGrantInput) => ApprovalGrant;
   listen: (port?: number, host?: string) => Promise<{ port: number; host: string; url: string }>;
   close: () => Promise<void>;
@@ -212,6 +218,7 @@ export interface QuantMailServerInstance {
 
 const DEFAULT_PORT = 4200;
 const MAX_BODY_BYTES = 2_097_152; // 2 MiB (accommodates raw RFC 5322 emails)
+const MAX_MAIL_BODY_BYTES = 31_457_280; // 30 MiB for send / draft bodies carrying attachments
 
 const SECURITY_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
@@ -241,20 +248,67 @@ function sendHtml(res: ServerResponse, statusCode: number, html: string): void {
   res.end();
 }
 
-async function readRawBody(req: IncomingMessage): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
+/**
+ * Reads the request body up to `maxBytes`. Oversized bodies reject with a 413
+ * QuantMailServerError. After overflow the remaining bytes are drained (up to 4x the
+ * limit) instead of destroying the socket, so the client still receives the 413.
+ */
+function readRawBody(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<Buffer> {
+  const tooLarge = (): QuantMailServerError =>
+    new QuantMailServerError(
+      'PAYLOAD_TOO_LARGE',
+      `Request body exceeds ${Math.round(maxBytes / 1_048_576)} MiB limit`,
+      413,
+    );
 
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    totalBytes += buf.length;
-    if (totalBytes > MAX_BODY_BYTES) {
-      throw new QuantMailServerError('PAYLOAD_TOO_LARGE', 'Request body exceeds 2 MiB limit', 413);
-    }
-    chunks.push(buf);
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    req.resume();
+    return Promise.reject(tooLarge());
   }
 
-  return Buffer.concat(chunks);
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let overflowed = false;
+    const drainCap = maxBytes * 4;
+
+    const cleanup = (): void => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const onData = (chunk: Buffer | string): void => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (overflowed) {
+        if (totalBytes > drainCap) {
+          req.off('data', onData);
+          req.destroy();
+        }
+        return;
+      }
+      if (totalBytes > maxBytes) {
+        overflowed = true;
+        chunks.length = 0;
+        reject(tooLarge());
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = (): void => {
+      cleanup();
+      if (!overflowed) resolve(Buffer.concat(chunks));
+    };
+    const onError = (err: Error): void => {
+      cleanup();
+      if (!overflowed) reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
 }
 
 function parseJsonBuffer<T>(rawBuffer: Buffer): T {
@@ -466,6 +520,7 @@ function createSessionToken(
       handle: user.handle,
       iat: nowSec,
       exp: nowSec + 7 * 86400,
+      jti: randomUUID(),
     }),
   ).toString('base64url');
   const sig = createHmac('sha256', secret).update(`${headerB64}.${payloadB64}`).digest('base64url');
@@ -494,6 +549,30 @@ function sanitizeUser(user: SqliteUserRecord | {
     createdAt: user.createdAt ?? (user as any).created_at ?? new Date().toISOString(),
     updatedAt: user.updatedAt ?? (user as any).updated_at ?? new Date().toISOString(),
   };
+}
+
+/**
+ * Denylist key for a session token: its `jti` claim when present, else a sha256 of the whole
+ * token. `exp` is the token's own expiry (seconds), defaulting to the 7-day session lifetime.
+ * Only meaningful for tokens that already passed verifySessionToken.
+ */
+function sessionTokenRevocationKey(token: string): { id: string; expiresAt: Date } {
+  const parts = token.split('.');
+  const payloadB64 = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : undefined;
+  let jti: string | undefined;
+  let exp: number | undefined;
+  if (payloadB64) {
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { jti?: unknown; exp?: unknown };
+      if (typeof parsed.jti === 'string' && parsed.jti.length > 0) jti = parsed.jti;
+      if (typeof parsed.exp === 'number' && Number.isFinite(parsed.exp)) exp = parsed.exp;
+    } catch {
+      // Fall through to the hash key and default expiry.
+    }
+  }
+  const id = jti ? `jti:${jti}` : `sha256:${createHash('sha256').update(token).digest('hex')}`;
+  const expiresAt = new Date((exp ?? Math.floor(Date.now() / 1000) + 7 * 86400) * 1000);
+  return { id, expiresAt };
 }
 
 function verifySessionToken(token: string, secret: string): { valid: boolean; ownerId?: string } {
@@ -553,6 +632,26 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     sqliteStore = new SqliteMailStore({ path: dbPath });
     ownsSqliteStore = true;
   }
+
+  // User data (labels, views, prefs, blocked senders, token denylist, ...). Persisted next to the
+  // mail DB (or in QUANTMAIL_DATA_DIR); in-memory when no on-disk DB is configured (tests, dev).
+  let userData: UserDataStore | undefined = deps.userDataStore;
+  let ownsUserData = false;
+  if (!userData) {
+    const dataDir = process.env['QUANTMAIL_DATA_DIR']?.trim();
+    const userDataDbPath =
+      deps.userDataDbPath ??
+      (dataDir
+        ? join(dataDir, 'user-data.sqlite')
+        : dbPath && dbPath !== ':memory:'
+          ? join(dirname(dbPath), 'user-data.sqlite')
+          : ':memory:');
+    userData = new UserDataStore({ dbPath: userDataDbPath });
+    ownsUserData = true;
+  }
+  const userDataStore: UserDataStore = userData;
+  const isSessionTokenRevoked = (token: string): boolean =>
+    userDataStore.isTokenRevoked(sessionTokenRevocationKey(token).id);
 
   const platformDkimDomain = process.env['QUANTMAIL_DKIM_DOMAIN']?.trim().toLowerCase();
   const platformDkimSelector = process.env['QUANTMAIL_DKIM_SELECTOR']?.trim();
@@ -826,6 +925,236 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   }, 15_000);
   timer.unref();
 
+  const USER_DATA_PATH = /^\/v1\/(labels|views|prefs|blocked-senders|feedback|announcements|push\/devices|referrals|support\/messages)(\/|$)/;
+  const isUserDataPath = (p: string): boolean => USER_DATA_PATH.test(p);
+
+  const readJsonObject = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+    const body = parseJsonBuffer<unknown>(await readRawBody(req));
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      throw new QuantMailServerError('INVALID_BODY', 'Request body must be a JSON object', 400);
+    }
+    return body as Record<string, unknown>;
+  };
+
+  const decodeSegment = (segment: string | undefined): string => {
+    try {
+      return decodeURIComponent(segment ?? '');
+    } catch {
+      throw new QuantMailServerError('INVALID_PATH', 'Malformed URL path segment', 400);
+    }
+  };
+
+  /** Returns true when the request was handled; false falls through to the 404 handler. */
+  const handleUserDataRoute = async (
+    method: string,
+    pathname: string,
+    ownerId: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<boolean> => {
+    // Labels
+    if (pathname === '/v1/labels') {
+      if (method === 'GET') {
+        const labels = userDataStore.listLabels(ownerId);
+        sendJson(res, 200, { labels, total: labels.length });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonObject(req);
+        const label = userDataStore.createLabel(ownerId, body as { name: string; color?: string | null });
+        sendJson(res, 201, { label });
+        return true;
+      }
+      return false;
+    }
+    const labelMatch = /^\/v1\/labels\/([^/]+)$/.exec(pathname);
+    if (labelMatch) {
+      const id = decodeSegment(labelMatch[1]);
+      if (method === 'PATCH') {
+        const body = await readJsonObject(req);
+        const label = userDataStore.updateLabel(ownerId, id, body as { name?: string; color?: string | null });
+        sendJson(res, 200, { label });
+        return true;
+      }
+      if (method === 'DELETE') {
+        if (!userDataStore.deleteLabel(ownerId, id)) {
+          sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'label not found' } });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, id });
+        return true;
+      }
+      return false;
+    }
+
+    // Saved views
+    if (pathname === '/v1/views') {
+      if (method === 'GET') {
+        const views = userDataStore.listViews(ownerId);
+        sendJson(res, 200, { views, total: views.length });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonObject(req);
+        const view = userDataStore.createView(
+          ownerId,
+          body as { name: string; icon?: string | null; filters: ViewFilters },
+        );
+        sendJson(res, 201, { view });
+        return true;
+      }
+      return false;
+    }
+    const viewMatch = /^\/v1\/views\/([^/]+)$/.exec(pathname);
+    if (viewMatch) {
+      const id = decodeSegment(viewMatch[1]);
+      if (method === 'PATCH') {
+        const body = await readJsonObject(req);
+        const view = userDataStore.updateView(
+          ownerId,
+          id,
+          body as { name?: string; icon?: string | null; filters?: ViewFilters },
+        );
+        sendJson(res, 200, { view });
+        return true;
+      }
+      if (method === 'DELETE') {
+        if (!userDataStore.deleteView(ownerId, id)) {
+          sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'view not found' } });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, id });
+        return true;
+      }
+      return false;
+    }
+
+    // Preferences
+    if (pathname === '/v1/prefs') {
+      if (method === 'GET') {
+        sendJson(res, 200, { prefs: userDataStore.getPrefs(ownerId) });
+        return true;
+      }
+      if (method === 'PUT') {
+        const body = await readJsonObject(req);
+        // Accept either the prefs object itself or { prefs: {...} }.
+        const nested = body['prefs'];
+        const partial =
+          Object.keys(body).length === 1 && nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+            ? nested
+            : body;
+        const prefs = userDataStore.putPrefs(ownerId, partial as Partial<UserPrefs>);
+        sendJson(res, 200, { prefs });
+        return true;
+      }
+      return false;
+    }
+
+    // Blocked senders
+    if (pathname === '/v1/blocked-senders') {
+      if (method === 'GET') {
+        const blockedSenders = userDataStore.listBlockedSenders(ownerId);
+        sendJson(res, 200, { blockedSenders, total: blockedSenders.length });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonObject(req);
+        const blocked = userDataStore.addBlockedSender(ownerId, body['email'] as string);
+        sendJson(res, 201, { blockedSender: blocked });
+        return true;
+      }
+      return false;
+    }
+    const blockedMatch = /^\/v1\/blocked-senders\/([^/]+)$/.exec(pathname);
+    if (blockedMatch && method === 'DELETE') {
+      const email = decodeSegment(blockedMatch[1]);
+      const removed = userDataStore.removeBlockedSender(ownerId, email);
+      if (!removed) {
+        sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'blocked sender not found' } });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, email: email.trim().toLowerCase() });
+      return true;
+    }
+
+    // Feedback
+    if (pathname === '/v1/feedback' && method === 'POST') {
+      const body = await readJsonObject(req);
+      const feedback = userDataStore.addFeedback(ownerId, {
+        kind: (body['kind'] ?? body['category']) as string,
+        message: body['message'] as string,
+        rating: body['rating'] as number | null | undefined,
+      });
+      sendJson(res, 201, { feedback });
+      return true;
+    }
+
+    // Announcements
+    if (pathname === '/v1/announcements' && method === 'GET') {
+      const announcements = userDataStore.listAnnouncements(ownerId);
+      sendJson(res, 200, {
+        announcements,
+        total: announcements.length,
+        unseen: announcements.filter((a) => !a.seen).length,
+      });
+      return true;
+    }
+    const seenMatch = /^\/v1\/announcements\/([^/]+)\/seen$/.exec(pathname);
+    if (seenMatch && method === 'POST') {
+      const id = decodeSegment(seenMatch[1]);
+      userDataStore.markAnnouncementSeen(ownerId, id);
+      sendJson(res, 200, { ok: true, id });
+      return true;
+    }
+
+    // Push devices
+    if (pathname === '/v1/push/devices' && method === 'POST') {
+      const body = await readJsonObject(req);
+      const device = userDataStore.registerDevice(ownerId, {
+        token: body['token'] as string,
+        platform: body['platform'] as DevicePlatform,
+      });
+      sendJson(res, 201, { device });
+      return true;
+    }
+    const deviceMatch = /^\/v1\/push\/devices\/([^/]+)$/.exec(pathname);
+    if (deviceMatch && method === 'DELETE') {
+      const token = decodeSegment(deviceMatch[1]);
+      if (!userDataStore.unregisterDevice(ownerId, token)) {
+        sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'device not found' } });
+        return true;
+      }
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    // Referrals
+    if (pathname === '/v1/referrals' && method === 'GET') {
+      sendJson(res, 200, { referral: userDataStore.getReferral(ownerId) });
+      return true;
+    }
+
+    // Support chat (clients can only post as the user)
+    if (pathname === '/v1/support/messages') {
+      if (method === 'GET') {
+        const messages = userDataStore.listSupportMessages(ownerId);
+        sendJson(res, 200, { messages, total: messages.length });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonObject(req);
+        const message = userDataStore.addSupportMessage(ownerId, {
+          body: (body['body'] ?? body['message']) as string,
+          from: 'user',
+        });
+        sendJson(res, 201, { message });
+        return true;
+      }
+    }
+
+    return false;
+  };
+
   const server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
@@ -918,6 +1247,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // Authentication Middleware for protected routes (/v1/*)
       let authenticatedOwnerId: string | undefined = undefined;
       let authenticatedApiKey: ApiKeyRecord | undefined = undefined;
+      let authenticatedSessionToken: string | undefined = undefined;
 
       const isPublicAuthRoute = pathname.startsWith('/v1/auth/') && pathname !== '/v1/auth/me';
 
@@ -937,18 +1267,32 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           }
         } else if (authSecret) {
           const verified = verifySessionToken(token, authSecret);
-          if (verified.valid) {
+          const revoked = verified.valid && isSessionTokenRevoked(token);
+          if (verified.valid && !revoked) {
             authenticatedOwnerId = verified.ownerId;
-          } else if (!isPublicAuthRoute) {
+            authenticatedSessionToken = token;
+          } else if (!isPublicAuthRoute || pathname === '/v1/auth/logout') {
             sendJson(res, 401, {
-              error: { code: 'INVALID_TOKEN', message: 'Invalid or expired bearer token' },
+              error: revoked
+                ? { code: 'TOKEN_REVOKED', message: 'Bearer token has been revoked' }
+                : { code: 'INVALID_TOKEN', message: 'Invalid or expired bearer token' },
             });
             return;
           }
         } else {
           const verified = verifySessionToken(token, jwtSecret);
           if (verified.valid) {
-            authenticatedOwnerId = verified.ownerId;
+            if (isSessionTokenRevoked(token)) {
+              if (!isPublicAuthRoute || pathname === '/v1/auth/logout') {
+                sendJson(res, 401, {
+                  error: { code: 'TOKEN_REVOKED', message: 'Bearer token has been revoked' },
+                });
+                return;
+              }
+            } else {
+              authenticatedOwnerId = verified.ownerId;
+              authenticatedSessionToken = token;
+            }
           }
         }
       } else if (authSecret) {
@@ -1281,6 +1625,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // POST /v1/auth/logout: revoke the presented session token until it expires.
+      if (method === 'POST' && pathname === '/v1/auth/logout') {
+        if (!authenticatedSessionToken) {
+          sendJson(res, 401, {
+            error: { code: 'UNAUTHORIZED', message: 'A valid session bearer token is required' },
+          });
+          return;
+        }
+        const { id, expiresAt } = sessionTokenRevocationKey(authenticatedSessionToken);
+        userDataStore.revokeToken(id, expiresAt);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       // GET /v1/auth/me
       if (method === 'GET' && pathname === '/v1/auth/me') {
         const header = req.headers['authorization'] || (req.headers['x-api-key'] as string | undefined);
@@ -1301,7 +1659,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           }
         } else {
           const verified = verifySessionToken(token, jwtSecret);
-          if (verified.valid) {
+          if (verified.valid && !isSessionTokenRevoked(token)) {
             ownerId = verified.ownerId;
           }
         }
@@ -1920,7 +2278,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // POST /v1/mail/drafts
       if (method === 'POST' && pathname === '/v1/mail/drafts') {
-        const rawBuf = await readRawBody(req);
+        const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
         const body = parseJsonBuffer<CreateDraftHttpBody>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
@@ -1966,7 +2324,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const singleDraftMatch = /^\/v1\/mail\/drafts\/([^/]+)$/.exec(pathname);
       if (method === 'PATCH' && singleDraftMatch) {
         const draftId = decodeURIComponent(singleDraftMatch[1] ?? '');
-        const rawBuf = await readRawBody(req);
+        const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
         const body = parseJsonBuffer<UpdateDraftInput & { ownerId?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
@@ -2016,7 +2374,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // POST /v1/mail/send
       if (method === 'POST' && pathname === '/v1/mail/send') {
-        const rawBuf = await readRawBody(req);
+        const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
         const body = parseJsonBuffer<SendEmailHttpBody>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
         if (!ownerId) {
@@ -2457,6 +2815,21 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // =========================================================================
+      // User data REST API (labels, views, prefs, blocked senders, feedback,
+      // announcements, push devices, referrals, support). Session/API-key auth only.
+      // =========================================================================
+      if (isUserDataPath(pathname)) {
+        const ownerId = authenticatedOwnerId;
+        if (!ownerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        if (await handleUserDataRoute(method, pathname, ownerId, req, res)) {
+          return;
+        }
+      }
+
       sendJson(res, 404, {
         error: {
           code: 'NOT_FOUND',
@@ -2464,6 +2837,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         },
       });
     } catch (error) {
+      if (error instanceof UserDataError) {
+        sendJson(res, error.status, { error: { code: error.code, message: error.message } });
+        return;
+      }
       if (
         error instanceof QuantMailServerError ||
         error instanceof MoxAdapterError ||
@@ -2547,6 +2924,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     if (ownsSqliteStore && sqliteStore) {
       sqliteStore.close();
     }
+    if (ownsUserData) {
+      userDataStore.close();
+    }
     await new Promise<void>((resolve, reject) => {
       server.close((err) => {
         if (err) reject(err);
@@ -2563,6 +2943,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     approvalGrants,
     developerApi,
     sqliteStore,
+    userDataStore,
     issueApprovalGrant: (input: IssueApprovalGrantInput) => approvalGrants.issueGrant(input),
     listen,
     close,

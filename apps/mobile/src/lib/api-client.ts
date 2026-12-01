@@ -3,7 +3,6 @@
  * Seamlessly connects to local development, Android emulator, iOS simulator, or production endpoints.
  */
 
-import { Platform } from 'react-native';
 import {
   Account,
   AccountCreateInput,
@@ -26,6 +25,9 @@ import {
   DomainDnsRecord,
 } from '../types';
 import { storage } from './storage';
+
+/** Production API origin used when no custom server URL is saved. */
+export const DEFAULT_API_BASE_URL = 'https://api.quantmail.in';
 
 export interface ApiClientConfig {
   baseUrl?: string;
@@ -123,13 +125,9 @@ export class ApiClient {
       return saved.trim();
     }
 
-    // Android emulator cannot access localhost directly; 10.0.2.2 routes to host machine loopback
-    if (Platform.OS === 'android') {
-      return 'http://10.0.2.2:4200';
-    }
-
-    // iOS simulator, desktop web, and node testing
-    return 'http://localhost:4200';
+    // Production API by default. For a local backend, save a custom server URL in
+    // Settings (Android emulator: http://10.0.2.2:4200, iOS simulator: http://localhost:4200).
+    return DEFAULT_API_BASE_URL;
   }
 
   setBaseUrl(url: string | null): void {

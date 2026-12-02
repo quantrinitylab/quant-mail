@@ -132,9 +132,19 @@ export async function sendMail(input: SendMailRequest): Promise<SendMailResult> 
   return normalizeSendResult(res);
 }
 
-/** Cancels a pending (undo window) or scheduled send. */
+/** Cancels a scheduled (send later) message. */
 export async function cancelScheduledSend(jobId: string): Promise<void> {
   await apiClient.call<unknown>(`/v1/mail/scheduled/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+}
+
+/** Cancels a send still inside its undo window. The server answers 409 UNDO_WINDOW_CLOSED once it has gone out. */
+export async function undoPendingSend(jobId: string): Promise<void> {
+  await apiClient.call<unknown>(`/v1/mail/send/${encodeURIComponent(jobId)}/undo`, { method: 'POST', body: {} });
+}
+
+/** True when an undo or cancel failed because the message already went out or no longer exists. */
+export function isUndoTooLateError(err: unknown): boolean {
+  return isApiError(err) && (err.status === 404 || err.status === 409 || err.code === 'UNDO_WINDOW_CLOSED');
 }
 
 /** Undo-send window in seconds from cached prefs, clamped to 0..30. */

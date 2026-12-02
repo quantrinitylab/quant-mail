@@ -25,10 +25,12 @@ import {
   describeComposeError,
   getDraft,
   isNotFoundError,
+  isUndoTooLateError,
   listTemplates,
   readUndoSendSeconds,
   searchContacts,
   sendMail,
+  undoPendingSend,
   updateDraft,
 } from '../lib/api-compose';
 import { storage } from '../lib/storage';
@@ -697,7 +699,8 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     const wasPending = Boolean(toast?.pending);
     setToast({ message: 'Undoing' });
     try {
-      await cancelScheduledSend(jobId);
+      if (wasPending) await undoPendingSend(jobId);
+      else await cancelScheduledSend(jobId);
       if (!mounted.current) return;
       closed.current = false;
       dirty.current = true;
@@ -707,7 +710,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
       setSendError(null);
     } catch (cause) {
       if (!mounted.current) return;
-      const message = isNotFoundError(cause)
+      const message = isUndoTooLateError(cause)
         ? wasPending
           ? 'Too late to undo. The email was already sent.'
           : 'This scheduled send no longer exists.'

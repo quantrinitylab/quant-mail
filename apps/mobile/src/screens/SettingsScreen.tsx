@@ -340,9 +340,9 @@ export const SettingsScreen: React.FC = () => {
   };
 
   const confirmLogout = () => {
-    Alert.alert('Log out', `Sign out of ${primaryEmail || 'QuantMail'} on this device?`, [
+    Alert.alert('Sign out', `Sign out of ${primaryEmail || 'QuantMail'} on this device?`, [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Log out', style: 'destructive', onPress: runLogout },
+      { text: 'Sign out', style: 'destructive', onPress: runLogout },
     ]);
   };
 
@@ -599,7 +599,7 @@ export const SettingsScreen: React.FC = () => {
 
         <SettingsSection>
           <SettingsRow
-            label={loggingOut ? 'Logging out…' : 'Log out'}
+            label={loggingOut ? 'Signing out…' : 'Sign out'}
             destructive
             onPress={confirmLogout}
             disabled={loggingOut}

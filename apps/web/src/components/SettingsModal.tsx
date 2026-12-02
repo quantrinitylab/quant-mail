@@ -50,7 +50,10 @@ type SettingsTab =
   | 'data';
 
 type DensityMode = 'compact' | 'cozy' | 'roomy';
-type ThemeMode = 'obsidian' | 'oled' | 'navy';
+type ThemeMode = 'system' | 'light' | 'dark';
+
+/** localStorage key read by the THEME_BOOTSTRAP script in app/layout.tsx before first paint. */
+const THEME_PREFS_KEY = 'quantmail.themePrefs';
 
 interface SignatureItem {
   id: string;
@@ -139,9 +142,9 @@ const DENSITIES: Array<{ value: DensityMode; label: string; desc: string }> = [
 ];
 
 const THEMES: Array<{ value: ThemeMode; label: string; desc: string; swatch: string }> = [
-  { value: 'obsidian', label: 'Obsidian', desc: 'Pure #000000 canvas with #16181C cards', swatch: '#000000' },
-  { value: 'oled', label: 'OLED Black', desc: 'True black surface for zero-glow displays', swatch: '#050507' },
-  { value: 'navy', label: 'Midnight Navy', desc: 'Deep slate-navy #09111E obsidian variant', swatch: '#09111E' },
+  { value: 'system', label: 'System', desc: 'Follow your device appearance setting', swatch: 'linear-gradient(90deg, #ffffff 50%, #191919 50%)' },
+  { value: 'light', label: 'Light', desc: 'Bright surfaces with dark text', swatch: '#ffffff' },
+  { value: 'dark', label: 'Dark', desc: 'Dim surfaces that are easier on the eyes at night', swatch: '#191919' },
 ];
 
 const DEFAULT_SIGNATURES: SignatureItem[] = [
@@ -154,7 +157,7 @@ const DEFAULT_SIGNATURES: SignatureItem[] = [
 
 const DEFAULT_SETTINGS: QuantMailSettings = {
   density: 'cozy',
-  theme: 'obsidian',
+  theme: 'system',
   signatures: DEFAULT_SIGNATURES,
   defaultSignatureId: 'default',
   aliases: [],
@@ -252,7 +255,8 @@ function normalizeSettings(raw: unknown): QuantMailSettings {
 
   return {
     density: data.density === 'compact' || data.density === 'cozy' || data.density === 'roomy' ? data.density : DEFAULT_SETTINGS.density,
-    theme: data.theme === 'obsidian' || data.theme === 'oled' || data.theme === 'navy' ? data.theme : DEFAULT_SETTINGS.theme,
+    // Older builds stored 'obsidian' | 'oled' | 'navy'; those fall back to following the system.
+    theme: data.theme === 'system' || data.theme === 'light' || data.theme === 'dark' ? data.theme : DEFAULT_SETTINGS.theme,
     signatures: Array.isArray(data.signatures) && data.signatures.length > 0 ? data.signatures : DEFAULT_SETTINGS.signatures,
     defaultSignatureId: typeof data.defaultSignatureId === 'string' ? data.defaultSignatureId : DEFAULT_SETTINGS.defaultSignatureId,
     aliases: normalizedAliases,
@@ -285,19 +289,21 @@ function normalizeSettings(raw: unknown): QuantMailSettings {
 function applyThemeToDocument(theme: ThemeMode): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  root.setAttribute('data-theme', theme);
-  if (theme === 'navy') {
-    root.style.setProperty('--obsidian', '#09111E');
-    root.style.setProperty('--card', '#111C2E');
-    root.style.setProperty('--border', '#25354D');
-  } else if (theme === 'oled') {
-    root.style.setProperty('--obsidian', '#000000');
-    root.style.setProperty('--card', '#0B0C0E');
-    root.style.setProperty('--border', '#22262B');
+  // Token values come only from globals.css (:root, [data-theme=dark], and the OS preference
+  // when no data-theme is set). Clear anything an older build wrote inline.
+  ['--obsidian', '--card', '--border'].forEach((name) => root.style.removeProperty(name));
+  if (theme === 'light' || theme === 'dark') {
+    root.setAttribute('data-theme', theme);
   } else {
-    root.style.setProperty('--obsidian', '#000000');
-    root.style.setProperty('--card', '#16181C');
-    root.style.setProperty('--border', '#2F3336');
+    root.removeAttribute('data-theme');
+  }
+  try {
+    const prefs = JSON.parse(window.localStorage.getItem(THEME_PREFS_KEY) || '{}') as Record<string, unknown>;
+    if (theme === 'system') delete prefs.theme;
+    else prefs.theme = theme;
+    window.localStorage.setItem(THEME_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Storage unavailable: the theme still applies for this page load.
   }
 }
 
@@ -830,15 +836,15 @@ export default function SettingsModal({
   const sectionHeadingStyle: React.CSSProperties = {
     fontSize: 11,
     fontWeight: 700,
-    color: '#71767B',
+    color: 'var(--muted)',
     textTransform: 'uppercase',
     letterSpacing: '0.08em',
     margin: 0,
   };
 
   const panelCardStyle: React.CSSProperties = {
-    background: '#16181C',
-    border: '1px solid #2F3336',
+    background: 'var(--card)',
+    border: '1px solid var(--border)',
     borderRadius: 10,
     padding: 14,
   };
@@ -852,29 +858,29 @@ export default function SettingsModal({
               <h3 style={sectionHeadingStyle}>Sovereign Identity</h3>
               <div className="field">
                 <label htmlFor="settings-handle">User Handle</label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: '#000000', border: '1px solid #2F3336', borderRadius: 8, padding: '0 12px' }}>
-                  <User size={15} color="#71767B" />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'var(--obsidian)', border: '1px solid var(--border)', borderRadius: 8, padding: '0 12px' }}>
+                  <User size={15} color="var(--muted)" />
                   <input
                     id="settings-handle"
                     className="input mono"
                     value={cleanHandle}
                     readOnly
-                    style={{ border: 0, background: 'transparent', padding: '9px 0', color: '#EFF3F4' }}
+                    style={{ border: 0, background: 'transparent', padding: '9px 0', color: 'var(--text)' }}
                   />
-                  <span className="mono" style={{ color: '#71767B' }}>.quantmail.in</span>
+                  <span className="mono" style={{ color: 'var(--muted)' }}>.quantmail.in</span>
                 </div>
               </div>
 
               <div className="field">
                 <label htmlFor="settings-sovereign-email">Sovereign Email</label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: '#000000', border: '1px solid #2F3336', borderRadius: 8, padding: '0 12px' }}>
-                  <Mail size={15} color="#1D9BF0" />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'var(--obsidian)', border: '1px solid var(--border)', borderRadius: 8, padding: '0 12px' }}>
+                  <Mail size={15} color="var(--accent)" />
                   <input
                     id="settings-sovereign-email"
                     className="input mono"
                     value={`${cleanHandle}@${cleanHandle}.quantmail.in`}
                     readOnly
-                    style={{ border: 0, background: 'transparent', padding: '9px 0', color: '#EFF3F4' }}
+                    style={{ border: 0, background: 'transparent', padding: '9px 0', color: 'var(--text)' }}
                   />
                   <button
                     type="button"
@@ -887,7 +893,7 @@ export default function SettingsModal({
                   </button>
                 </div>
                 <span className="hint">
-                  Sovereign domain: <span className="mono" style={{ color: '#EFF3F4' }}>{sovereignDomainEmail}</span> (Active: {primaryAddress})
+                  Sovereign domain: <span className="mono" style={{ color: 'var(--text)' }}>{sovereignDomainEmail}</span> (Active: {primaryAddress})
                 </span>
               </div>
             </section>
@@ -895,8 +901,8 @@ export default function SettingsModal({
             <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <h3 style={sectionHeadingStyle}>Connected Email Accounts</h3>
               {accounts.length === 0 ? (
-                <div style={{ ...panelCardStyle, textAlign: 'center', color: '#71767B' }}>
-                  No external accounts connected. Active sovereign mailbox: <span className="mono" style={{ color: '#EFF3F4' }}>{primaryAddress}</span>
+                <div style={{ ...panelCardStyle, textAlign: 'center', color: 'var(--muted)' }}>
+                  No external accounts connected. Active sovereign mailbox: <span className="mono" style={{ color: 'var(--text)' }}>{primaryAddress}</span>
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -912,14 +918,14 @@ export default function SettingsModal({
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
-                        <div style={{ width: 32, height: 32, borderRadius: 8, background: '#000000', border: '1px solid #2F3336', display: 'grid', placeItems: 'center', color: '#1D9BF0', flex: 'none' }}>
+                        <div style={{ width: 32, height: 32, borderRadius: 8, background: 'var(--obsidian)', border: '1px solid var(--border)', display: 'grid', placeItems: 'center', color: 'var(--accent)', flex: 'none' }}>
                           <Mail size={15} />
                         </div>
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, color: '#EFF3F4', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <div style={{ fontWeight: 600, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {account.displayName || account.email}
                           </div>
-                          <div className="mono" style={{ fontSize: 11, color: '#71767B' }}>{account.email}</div>
+                          <div className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>{account.email}</div>
                         </div>
                       </div>
                       <span className="badge accent">Connected</span>
@@ -929,7 +935,7 @@ export default function SettingsModal({
               )}
             </section>
 
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 12, borderTop: '1px solid #2F3336' }}>
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
               <h3 style={sectionHeadingStyle}>Password Reset & Session</h3>
               <div style={{ ...panelCardStyle, display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <input
@@ -938,7 +944,7 @@ export default function SettingsModal({
                   placeholder="Current password"
                   value={password.current}
                   onChange={(e) => setPassword({ ...password, current: e.target.value })}
-                  style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                  style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                 />
                 <div className="form-grid">
                   <input
@@ -947,7 +953,7 @@ export default function SettingsModal({
                     placeholder="New password (min 8 chars)"
                     value={password.next}
                     onChange={(e) => setPassword({ ...password, next: e.target.value })}
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                   <input
                     className="input"
@@ -955,7 +961,7 @@ export default function SettingsModal({
                     placeholder="Confirm new password"
                     value={password.confirm}
                     onChange={(e) => setPassword({ ...password, confirm: e.target.value })}
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
@@ -988,18 +994,18 @@ export default function SettingsModal({
                       onClick={() => handleDensityChange(density.value)}
                       style={{
                         padding: 16,
-                        background: selected ? 'rgba(29, 155, 240, 0.12)' : '#16181C',
-                        border: `1.5px solid ${selected ? '#1D9BF0' : '#2F3336'}`,
+                        background: selected ? 'var(--accent-soft)' : 'var(--card)',
+                        border: `1.5px solid ${selected ? 'var(--accent)' : 'var(--border)'}`,
                         borderRadius: 10,
                         textAlign: 'left',
                         transition: 'border-color 140ms ease, background 140ms ease',
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                        <span style={{ fontWeight: 700, color: selected ? '#1D9BF0' : '#EFF3F4' }}>{density.label}</span>
-                        {selected ? <Check size={14} color="#1D9BF0" /> : null}
+                        <span style={{ fontWeight: 700, color: selected ? 'var(--accent)' : 'var(--text)' }}>{density.label}</span>
+                        {selected ? <Check size={14} color="var(--accent)" /> : null}
                       </div>
-                      <div style={{ fontSize: 12, color: '#71767B', lineHeight: 1.4 }}>{density.desc}</div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.4 }}>{density.desc}</div>
                     </button>
                   );
                 })}
@@ -1007,7 +1013,7 @@ export default function SettingsModal({
             </section>
 
             <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <h3 style={sectionHeadingStyle}>Obsidian Theme</h3>
+              <h3 style={sectionHeadingStyle}>Appearance</h3>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
                 {THEMES.map((theme) => {
                   const selected = settings.theme === theme.value;
@@ -1018,8 +1024,8 @@ export default function SettingsModal({
                       onClick={() => handleThemeChange(theme.value)}
                       style={{
                         padding: 16,
-                        background: selected ? 'rgba(29, 155, 240, 0.12)' : '#16181C',
-                        border: `1.5px solid ${selected ? '#1D9BF0' : '#2F3336'}`,
+                        background: selected ? 'var(--accent-soft)' : 'var(--card)',
+                        border: `1.5px solid ${selected ? 'var(--accent)' : 'var(--border)'}`,
                         borderRadius: 10,
                         textAlign: 'left',
                         transition: 'border-color 140ms ease, background 140ms ease',
@@ -1033,15 +1039,15 @@ export default function SettingsModal({
                               height: 14,
                               borderRadius: 999,
                               background: theme.swatch,
-                              border: '1px solid #2F3336',
+                              border: '1px solid var(--border)',
                               display: 'inline-block',
                             }}
                           />
-                          <span style={{ fontWeight: 700, color: selected ? '#1D9BF0' : '#EFF3F4' }}>{theme.label}</span>
+                          <span style={{ fontWeight: 700, color: selected ? 'var(--accent)' : 'var(--text)' }}>{theme.label}</span>
                         </div>
-                        {selected ? <Check size={14} color="#1D9BF0" /> : null}
+                        {selected ? <Check size={14} color="var(--accent)" /> : null}
                       </div>
-                      <div style={{ fontSize: 12, color: '#71767B', lineHeight: 1.4 }}>{theme.desc}</div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.4 }}>{theme.desc}</div>
                     </button>
                   );
                 })}
@@ -1072,7 +1078,7 @@ export default function SettingsModal({
                     setSettings((prev) => ({ ...prev, defaultSignatureId: e.target.value }));
                     showToast('Default signature updated');
                   }}
-                  style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                  style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                 >
                   <option value="">None (No automatic signature)</option>
                   {settings.signatures.map((sig) => (
@@ -1087,7 +1093,7 @@ export default function SettingsModal({
             <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <h3 style={sectionHeadingStyle}>Saved Signatures ({settings.signatures.length})</h3>
               {settings.signatures.length === 0 ? (
-                <div style={{ ...panelCardStyle, textAlign: 'center', color: '#71767B' }}>
+                <div style={{ ...panelCardStyle, textAlign: 'center', color: 'var(--muted)' }}>
                   No signatures configured. Create a rich HTML signature below.
                 </div>
               ) : (
@@ -1098,7 +1104,7 @@ export default function SettingsModal({
                       key={sig.id}
                       style={{
                         ...panelCardStyle,
-                        borderColor: isDefault ? '#1D9BF0' : '#2F3336',
+                        borderColor: isDefault ? 'var(--accent)' : 'var(--border)',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
@@ -1107,10 +1113,10 @@ export default function SettingsModal({
                     >
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <span style={{ fontWeight: 600, color: '#EFF3F4' }}>{sig.name}</span>
+                          <span style={{ fontWeight: 600, color: 'var(--text)' }}>{sig.name}</span>
                           {isDefault ? <span className="badge accent">Default</span> : null}
                         </div>
-                        <div className="mono" style={{ fontSize: 11, color: '#71767B', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 3 }}>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 3 }}>
                           {sig.html}
                         </div>
                       </div>
@@ -1175,11 +1181,11 @@ export default function SettingsModal({
                     value={sigDraft.name}
                     onChange={(e) => setSigDraft((prev) => ({ ...prev, name: e.target.value }))}
                     placeholder="Executive Signature"
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', background: '#000000', border: '1px solid #2F3336', borderRadius: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', background: 'var(--obsidian)', border: '1px solid var(--border)', borderRadius: 8 }}>
                   <button type="button" className="tool" onClick={() => applyHtmlFormat('<strong>', '</strong>')} title="Bold">
                     <Bold size={13} />
                     Bold
@@ -1216,22 +1222,22 @@ export default function SettingsModal({
                       value={sigDraft.html}
                       onChange={(e) => setSigDraft((prev) => ({ ...prev, html: e.target.value }))}
                       placeholder="<p>--<br><strong>Your Name</strong></p>"
-                      style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4', minHeight: 130, fontSize: 12 }}
+                      style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)', minHeight: 130, fontSize: 12 }}
                     />
                   ) : null}
                   {sigPreviewMode !== 'code' ? (
                     <div
                       style={{
-                        background: '#000000',
-                        border: '1px solid #2F3336',
+                        background: 'var(--obsidian)',
+                        border: '1px solid var(--border)',
                         borderRadius: 8,
                         padding: 12,
                         minHeight: 130,
-                        color: '#EFF3F4',
+                        color: 'var(--text)',
                         fontSize: 13,
                         overflow: 'auto',
                       }}
-                      dangerouslySetInnerHTML={{ __html: sanitizeHtmlPreview(sigDraft.html) || '<span style="color:#71767B">Live HTML preview</span>' }}
+                      dangerouslySetInnerHTML={{ __html: sanitizeHtmlPreview(sigDraft.html) || '<span style="color:var(--muted)">Live HTML preview</span>' }}
                     />
                   ) : null}
                 </div>
@@ -1274,11 +1280,11 @@ export default function SettingsModal({
               </div>
 
               <div style={{ ...panelCardStyle, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <label htmlFor="alias-prefix-input" style={{ fontSize: 11, fontWeight: 700, color: '#71767B', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                <label htmlFor="alias-prefix-input" style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
                   Custom Prefix on {sovereignDomainEmail}
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', background: '#000000', border: '1px solid #2F3336', borderRadius: 8, padding: '0 10px' }}>
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', background: 'var(--obsidian)', border: '1px solid var(--border)', borderRadius: 8, padding: '0 10px' }}>
                     <input
                       id="alias-prefix-input"
                       className="input mono"
@@ -1291,9 +1297,9 @@ export default function SettingsModal({
                         }
                       }}
                       placeholder="newsletter, receipts, github"
-                      style={{ border: 0, background: 'transparent', padding: '8px 0', color: '#EFF3F4' }}
+                      style={{ border: 0, background: 'transparent', padding: '8px 0', color: 'var(--text)' }}
                     />
-                    <span className="mono" style={{ color: '#71767B', whiteSpace: 'nowrap' }}>{sovereignDomainEmail}</span>
+                    <span className="mono" style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{sovereignDomainEmail}</span>
                   </div>
                   <button
                     type="button"
@@ -1314,7 +1320,7 @@ export default function SettingsModal({
             <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <h3 style={sectionHeadingStyle}>Active Aliases ({settings.aliases.length})</h3>
               {settings.aliases.length === 0 ? (
-                <div style={{ ...panelCardStyle, textAlign: 'center', color: '#71767B' }}>
+                <div style={{ ...panelCardStyle, textAlign: 'center', color: 'var(--muted)' }}>
                   No aliases created yet. Enter a custom prefix or click Generate Random Alias.
                 </div>
               ) : (
@@ -1330,8 +1336,8 @@ export default function SettingsModal({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                      <AtSign size={14} color={alias.active ? '#1D9BF0' : '#71767B'} />
-                      <span className="mono" style={{ color: alias.active ? '#EFF3F4' : '#71767B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <AtSign size={14} color={alias.active ? 'var(--accent)' : 'var(--muted)'} />
+                      <span className="mono" style={{ color: alias.active ? 'var(--text)' : 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {alias.address}
                       </span>
                       <span className={`badge ${alias.active ? 'accent' : 'neutral'}`}>
@@ -1381,15 +1387,15 @@ export default function SettingsModal({
                       rulesAutomation: { ...prev.rulesAutomation, autoArchiveNewsletters: e.target.checked },
                     }))
                   }
-                  style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                  style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
                 />
                 <div style={{ flex: 1 }}>
-                  <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Auto-archive newsletters</div>
-                  <div style={{ fontSize: 12, color: '#71767B' }}>
+                  <div style={{ fontWeight: 600, color: 'var(--text)' }}>Auto-archive newsletters</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                     Automatically move bulk mailing lists and newsletters out of Focused Inbox
                   </div>
                 </div>
-                <Sliders size={16} color="#1D9BF0" />
+                <Sliders size={16} color="var(--accent)" />
               </label>
 
               <label style={{ ...panelCardStyle, display: 'flex', alignItems: 'center', gap: 12, cursor: 'pointer' }}>
@@ -1402,26 +1408,26 @@ export default function SettingsModal({
                       rulesAutomation: { ...prev.rulesAutomation, autoTagVip: e.target.checked },
                     }))
                   }
-                  style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                  style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
                 />
                 <div style={{ flex: 1 }}>
-                  <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Auto-tag VIP</div>
-                  <div style={{ fontSize: 12, color: '#71767B' }}>
+                  <div style={{ fontWeight: 600, color: 'var(--text)' }}>Auto-tag VIP</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                     Pin and elevate messages from designated VIP domains and contacts
                   </div>
                 </div>
-                <ShieldCheck size={16} color="#1D9BF0" />
+                <ShieldCheck size={16} color="var(--accent)" />
               </label>
 
               <div style={{ ...panelCardStyle, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, color: '#EFF3F4' }}>VIP Senders</div>
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>VIP Senders</div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
                     className="input mono"
                     value={newVipSender}
                     onChange={(e) => setNewVipSender(e.target.value)}
                     placeholder="vip@company.com or @domain.com"
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                   <button type="button" className="btn primary sm" onClick={handleAddVipSender} disabled={!newVipSender.trim()}>
                     Add VIP
@@ -1449,20 +1455,20 @@ export default function SettingsModal({
                     placeholder="Rule name"
                     value={newRule.name}
                     onChange={(e) => setNewRule((prev) => ({ ...prev, name: e.target.value }))}
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                   <input
                     className="input mono"
                     placeholder="from:digest@"
                     value={newRule.condition}
                     onChange={(e) => setNewRule((prev) => ({ ...prev, condition: e.target.value }))}
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                   <select
                     className="select"
                     value={newRule.action}
                     onChange={(e) => setNewRule((prev) => ({ ...prev, action: e.target.value }))}
-                    style={{ background: '#000000', borderColor: '#2F3336', color: '#EFF3F4' }}
+                    style={{ background: 'var(--obsidian)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   >
                     <option value="">Select action</option>
                     <option value="archive">Archive</option>
@@ -1499,9 +1505,9 @@ export default function SettingsModal({
                       type="checkbox"
                       checked={rule.enabled}
                       onChange={() => handleToggleRule(rule.id)}
-                      style={{ accentColor: '#1D9BF0' }}
+                      style={{ accentColor: 'var(--accent)' }}
                     />
-                    <span style={{ fontWeight: 600, color: rule.enabled ? '#EFF3F4' : '#71767B' }}>{rule.name}</span>
+                    <span style={{ fontWeight: 600, color: rule.enabled ? 'var(--text)' : 'var(--muted)' }}>{rule.name}</span>
                     <span className="badge neutral mono">{rule.condition}</span>
                     <span className="badge accent">{rule.action}</span>
                   </div>
@@ -1512,7 +1518,7 @@ export default function SettingsModal({
               ))}
             </section>
 
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid #2F3336' }}>
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <h3 style={sectionHeadingStyle}>Spam Blocklist</h3>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
@@ -1526,7 +1532,7 @@ export default function SettingsModal({
                     }
                   }}
                   placeholder="sender@spam.domain or @blocked-domain.com"
-                  style={{ background: '#16181C', borderColor: '#2F3336', color: '#EFF3F4' }}
+                  style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--text)' }}
                 />
                 <button type="button" className="btn danger sm" onClick={handleAddBlocklist} disabled={!newBlockEntry.trim()}>
                   <ShieldAlert size={13} />
@@ -1534,14 +1540,14 @@ export default function SettingsModal({
                 </button>
               </div>
               {settings.spamBlocklist.length === 0 ? (
-                <div style={{ ...panelCardStyle, textAlign: 'center', color: '#71767B' }}>
+                <div style={{ ...panelCardStyle, textAlign: 'center', color: 'var(--muted)' }}>
                   No blocked senders or domains
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {settings.spamBlocklist.map((entry) => (
                     <div key={entry} style={{ ...panelCardStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px' }}>
-                      <span className="mono" style={{ color: '#EFF3F4' }}>{entry}</span>
+                      <span className="mono" style={{ color: 'var(--text)' }}>{entry}</span>
                       <button type="button" className="btn ghost sm danger" onClick={() => handleRemoveBlocklist(entry)}>
                         <Trash2 size={12} />
                         Unblock
@@ -1562,10 +1568,10 @@ export default function SettingsModal({
               <div style={{ ...panelCardStyle, display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                   <div>
-                    <div style={{ fontWeight: 600, color: '#EFF3F4' }}>
+                    <div style={{ fontWeight: 600, color: 'var(--text)' }}>
                       {settings.security.dkimSelector}._domainkey.{cleanHandle}.quantmail.in
                     </div>
-                    <div className="mono" style={{ fontSize: 11, color: '#71767B', marginTop: 2, wordBreak: 'break-all' }}>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2, wordBreak: 'break-all' }}>
                       {settings.security.dkimFingerprint}
                     </div>
                   </div>
@@ -1585,7 +1591,7 @@ export default function SettingsModal({
                     Rotate DKIM Key
                   </button>
                 </div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 8, borderTop: '1px solid #2F3336', cursor: 'pointer' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 8, borderTop: '1px solid var(--border)', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
                     checked={settings.security.dkimEnabled}
@@ -1595,9 +1601,9 @@ export default function SettingsModal({
                         security: { ...prev.security, dkimEnabled: e.target.checked },
                       }))
                     }
-                    style={{ width: 16, height: 16, accentColor: '#1D9BF0' }}
+                    style={{ width: 16, height: 16, accentColor: 'var(--accent)' }}
                   />
-                  <span style={{ fontSize: 13, color: '#EFF3F4' }}>Sign all outbound mail with DKIM</span>
+                  <span style={{ fontSize: 13, color: 'var(--text)' }}>Sign all outbound mail with DKIM</span>
                 </label>
               </div>
             </section>
@@ -1614,13 +1620,13 @@ export default function SettingsModal({
                       security: { ...prev.security, encryptionEnabled: e.target.checked },
                     }))
                   }
-                  style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                  style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
                 />
                 <div style={{ flex: 1 }}>
-                  <div style={{ fontWeight: 600, color: '#EFF3F4' }}>AES-256-GCM Vault Encryption</div>
-                  <div style={{ fontSize: 12, color: '#71767B' }}>Status: Active at rest in SQLite WAL + TLS 1.3 transport</div>
+                  <div style={{ fontWeight: 600, color: 'var(--text)' }}>AES-256-GCM Vault Encryption</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>Status: Active at rest in SQLite WAL + TLS 1.3 transport</div>
                 </div>
-                <Lock size={16} color="#1D9BF0" />
+                <Lock size={16} color="var(--accent)" />
               </label>
 
               <label style={{ ...panelCardStyle, display: 'flex', alignItems: 'center', gap: 12, cursor: 'pointer' }}>
@@ -1633,27 +1639,27 @@ export default function SettingsModal({
                       security: { ...prev.security, trackerBlocking: e.target.checked },
                     }))
                   }
-                  style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                  style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
                 />
                 <div style={{ flex: 1 }}>
-                  <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Tracker Blocking</div>
-                  <div style={{ fontSize: 12, color: '#71767B' }}>Strip 1x1 read-receipt pixels and proxy remote image loads</div>
+                  <div style={{ fontWeight: 600, color: 'var(--text)' }}>Tracker Blocking</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>Strip 1x1 read-receipt pixels and proxy remote image loads</div>
                 </div>
-                <WifiOff size={16} color="#1D9BF0" />
+                <WifiOff size={16} color="var(--accent)" />
               </label>
             </section>
 
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid #2F3336' }}>
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <h3 style={sectionHeadingStyle}>Active Sessions ({settings.security.sessions.length})</h3>
               {settings.security.sessions.map((session) => (
                 <div key={session.id} style={{ ...panelCardStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                    <div style={{ width: 32, height: 32, borderRadius: 8, background: '#000000', border: '1px solid #2F3336', display: 'grid', placeItems: 'center', color: '#1D9BF0' }}>
+                    <div style={{ width: 32, height: 32, borderRadius: 8, background: 'var(--obsidian)', border: '1px solid var(--border)', display: 'grid', placeItems: 'center', color: 'var(--accent)' }}>
                       <Monitor size={15} />
                     </div>
                     <div>
-                      <div style={{ fontWeight: 600, color: '#EFF3F4' }}>{session.device}</div>
-                      <div style={{ fontSize: 11, color: '#71767B' }}>
+                      <div style={{ fontWeight: 600, color: 'var(--text)' }}>{session.device}</div>
+                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>
                         {session.location} - {session.lastActive}
                       </div>
                     </div>
@@ -1686,13 +1692,13 @@ export default function SettingsModal({
                     notifications: { ...prev.notifications, sound: e.target.checked },
                   }))
                 }
-                style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
               />
               <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Sound Alert</div>
-                <div style={{ fontSize: 12, color: '#71767B' }}>Play a subtle chime when Focused mail arrives</div>
+                <div style={{ fontWeight: 600, color: 'var(--text)' }}>Sound Alert</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)' }}>Play a subtle chime when Focused mail arrives</div>
               </div>
-              <Volume2 size={17} color="#1D9BF0" />
+              <Volume2 size={17} color="var(--accent)" />
             </label>
 
             <label style={{ ...panelCardStyle, display: 'flex', alignItems: 'center', gap: 12, cursor: 'pointer' }}>
@@ -1700,13 +1706,13 @@ export default function SettingsModal({
                 type="checkbox"
                 checked={settings.notifications.desktop}
                 onChange={(e) => void handleDesktopNotifToggle(e.target.checked)}
-                style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
               />
               <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Desktop Notifications</div>
-                <div style={{ fontSize: 12, color: '#71767B' }}>Show OS notifications for incoming priority threads</div>
+                <div style={{ fontWeight: 600, color: 'var(--text)' }}>Desktop Notifications</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)' }}>Show OS notifications for incoming priority threads</div>
               </div>
-              <Monitor size={17} color="#1D9BF0" />
+              <Monitor size={17} color="var(--accent)" />
             </label>
 
             <label style={{ ...panelCardStyle, display: 'flex', alignItems: 'center', gap: 12, cursor: 'pointer' }}>
@@ -1719,13 +1725,13 @@ export default function SettingsModal({
                     notifications: { ...prev.notifications, badge: e.target.checked },
                   }))
                 }
-                style={{ width: 17, height: 17, accentColor: '#1D9BF0' }}
+                style={{ width: 17, height: 17, accentColor: 'var(--accent)' }}
               />
               <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Unread Badge Count</div>
-                <div style={{ fontSize: 12, color: '#71767B' }}>Display live unread thread count in the navigation rail and tab title</div>
+                <div style={{ fontWeight: 600, color: 'var(--text)' }}>Unread Badge Count</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)' }}>Display live unread thread count in the navigation rail and tab title</div>
               </div>
-              <Hash size={17} color="#1D9BF0" />
+              <Hash size={17} color="var(--accent)" />
             </label>
           </div>
         );
@@ -1739,13 +1745,13 @@ export default function SettingsModal({
                 type="button"
                 className="btn ghost"
                 onClick={handleExportMbox}
-                style={{ width: '100%', justifyContent: 'space-between', height: 'auto', padding: 12, borderRadius: 10, background: '#16181C', borderColor: '#2F3336' }}
+                style={{ width: '100%', justifyContent: 'space-between', height: 'auto', padding: 12, borderRadius: 10, background: 'var(--card)', borderColor: 'var(--border)' }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, textAlign: 'left' }}>
-                  <FileText size={16} color="#1D9BF0" />
+                  <FileText size={16} color="var(--accent)" />
                   <div>
-                    <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Export as MBOX</div>
-                    <div style={{ fontSize: 12, color: '#71767B' }}>Download full sovereign mailbox archive (.mbox)</div>
+                    <div style={{ fontWeight: 600, color: 'var(--text)' }}>Export as MBOX</div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>Download full sovereign mailbox archive (.mbox)</div>
                   </div>
                 </div>
                 <span className="badge accent">MBOX</span>
@@ -1755,20 +1761,20 @@ export default function SettingsModal({
                 type="button"
                 className="btn ghost"
                 onClick={handleExportEml}
-                style={{ width: '100%', justifyContent: 'space-between', height: 'auto', padding: 12, borderRadius: 10, background: '#16181C', borderColor: '#2F3336' }}
+                style={{ width: '100%', justifyContent: 'space-between', height: 'auto', padding: 12, borderRadius: 10, background: 'var(--card)', borderColor: 'var(--border)' }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, textAlign: 'left' }}>
-                  <FileText size={16} color="#1D9BF0" />
+                  <FileText size={16} color="var(--accent)" />
                   <div>
-                    <div style={{ fontWeight: 600, color: '#EFF3F4' }}>Export as EML</div>
-                    <div style={{ fontSize: 12, color: '#71767B' }}>Download RFC 5322 individual message bundle (.eml)</div>
+                    <div style={{ fontWeight: 600, color: 'var(--text)' }}>Export as EML</div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>Download RFC 5322 individual message bundle (.eml)</div>
                   </div>
                 </div>
                 <span className="badge neutral">EML</span>
               </button>
             </section>
 
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid #2F3336' }}>
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <h3 style={sectionHeadingStyle}>Local Storage Maintenance</h3>
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                 <button type="button" className="btn danger" onClick={handleClearCache}>
@@ -1797,7 +1803,7 @@ export default function SettingsModal({
       className="overlay"
       onMouseDown={handleOverlayMouseDown}
       role="presentation"
-      style={{ background: 'rgba(0, 0, 0, 0.78)' }}
+      style={{ background: 'var(--overlay)' }}
     >
       <div
         ref={modalRef}
@@ -1806,16 +1812,16 @@ export default function SettingsModal({
           maxWidth: 940,
           height: '82vh',
           maxHeight: 760,
-          background: '#000000',
-          border: '1px solid #2F3336',
-          color: '#EFF3F4',
+          background: 'var(--obsidian)',
+          border: '1px solid var(--border)',
+          color: 'var(--text)',
         }}
         role="dialog"
         aria-modal="true"
         aria-label="QuantMail Settings"
       >
-        <div className="modal-head" style={{ borderBottom: '1px solid #2F3336', background: '#000000' }}>
-          <h2 className="modal-title" style={{ color: '#EFF3F4' }}>Settings</h2>
+        <div className="modal-head" style={{ borderBottom: '1px solid var(--border)', background: 'var(--obsidian)' }}>
+          <h2 className="modal-title" style={{ color: 'var(--text)' }}>Settings</h2>
           <span className="badge neutral mono">{cleanHandle}</span>
           <button type="button" className="act" onClick={onClose} aria-label="Close settings">
             <X size={16} />
@@ -1829,8 +1835,8 @@ export default function SettingsModal({
             style={{
               width: 224,
               minWidth: 224,
-              borderRight: '1px solid #2F3336',
-              background: '#000000',
+              borderRight: '1px solid var(--border)',
+              background: 'var(--obsidian)',
               padding: '12px 10px',
               display: 'flex',
               flexDirection: 'column',
@@ -1858,14 +1864,14 @@ export default function SettingsModal({
                     fontSize: 13,
                     fontWeight: isActive ? 600 : 500,
                     textAlign: 'left',
-                    color: isActive ? '#EFF3F4' : '#71767B',
-                    background: isActive ? '#16181C' : 'transparent',
-                    border: isActive ? '1px solid #2F3336' : '1px solid transparent',
+                    color: isActive ? 'var(--text)' : 'var(--muted)',
+                    background: isActive ? 'var(--card)' : 'transparent',
+                    border: isActive ? '1px solid var(--border)' : '1px solid transparent',
                     cursor: 'pointer',
                     transition: 'background 120ms ease, color 120ms ease',
                   }}
                 >
-                  <Icon size={15} aria-hidden style={{ color: isActive ? '#1D9BF0' : '#71767B', flex: 'none' }} />
+                  <Icon size={15} aria-hidden style={{ color: isActive ? 'var(--accent)' : 'var(--muted)', flex: 'none' }} />
                   <span style={{ flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {tab.label}
                   </span>
@@ -1874,13 +1880,13 @@ export default function SettingsModal({
             })}
           </nav>
 
-          <div style={{ flex: 1, minWidth: 0, overflowY: 'auto', padding: '22px 28px', background: '#000000' }}>
+          <div style={{ flex: 1, minWidth: 0, overflowY: 'auto', padding: '22px 28px', background: 'var(--obsidian)' }}>
             {renderTabContent()}
           </div>
         </div>
 
-        <div className="modal-foot" style={{ borderTop: '1px solid #2F3336', background: '#000000' }}>
-          <span className="hint" style={{ color: '#71767B' }}>Changes sync automatically to localStorage</span>
+        <div className="modal-foot" style={{ borderTop: '1px solid var(--border)', background: 'var(--obsidian)' }}>
+          <span className="hint" style={{ color: 'var(--muted)' }}>Changes sync automatically to localStorage</span>
           <span className="act-spacer" />
           <button type="button" className="btn ghost" onClick={onClose} disabled={saving}>
             Close

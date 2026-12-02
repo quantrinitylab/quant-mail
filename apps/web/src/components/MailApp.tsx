@@ -78,7 +78,8 @@ import {
   type ThreadFilters,
   type ViewSort,
 } from '@/lib/api-mail';
-import ComposeModal, { type ComposePrefill } from './ComposeModal';
+import { composeErrorMessage, undoPendingSend } from '@/lib/api-compose';
+import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
 import CommandPalette from './CommandPalette';
 import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
 
@@ -120,10 +121,16 @@ const PROVIDERS: Array<{ value: MailProviderType; label: string }> = [
   { value: 'CUSTOM_IMAP', label: 'Custom IMAP / SMTP' },
 ];
 
+interface ToastAction {
+  label: string;
+  run: () => void | Promise<void>;
+}
+
 interface Toast {
   id: number;
   message: string;
   kind: NotifyKind;
+  action?: ToastAction;
 }
 
 function folderToFolder(key: FolderKey): MailFolder {
@@ -236,14 +243,19 @@ export default function MailApp() {
   const toastSeq = useRef(0);
   const listSeq = useRef(0);
 
-  const notify = useCallback((message: string, kind: NotifyKind = 'info') => {
-    toastSeq.current += 1;
-    const id = toastSeq.current;
-    setToasts((current) => [...current.slice(-2), { id, message, kind }]);
-    window.setTimeout(() => {
-      setToasts((current) => current.filter((toast) => toast.id !== id));
-    }, 3800);
+  const dismissToast = useCallback((id: number) => {
+    setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
+
+  const notify = useCallback(
+    (message: string, kind: NotifyKind = 'info', action?: ToastAction, ttlMs = 3800) => {
+      toastSeq.current += 1;
+      const id = toastSeq.current;
+      setToasts((current) => [...current.slice(-2), { id, message, kind, action }]);
+      window.setTimeout(() => dismissToast(id), ttlMs);
+    },
+    [dismissToast],
+  );
 
   const resetMailboxState = useCallback(() => {
     setIdentityReady(false);
@@ -1491,8 +1503,30 @@ export default function MailApp() {
         accounts={accounts}
         defaultFrom={defaultFrom}
         onClose={() => setComposeOpen(false)}
-        onSent={(message) => {
-          notify(message, 'ok');
+        onSent={(message: string, undo?: ComposeUndo) => {
+          if (undo) {
+            notify(
+              'Sending message',
+              'info',
+              {
+                label: 'Undo',
+                run: async () => {
+                  try {
+                    await undoPendingSend(undo.jobId);
+                    openCompose(undo.restore);
+                    notify('Send cancelled. Your message is back in the editor.', 'ok');
+                  } catch (cause) {
+                    notify(composeErrorMessage(cause, 'Too late to undo. The message was sent.'), 'error');
+                  } finally {
+                    reloadAll();
+                  }
+                },
+              },
+              Math.max(undo.seconds, 1) * 1000,
+            );
+          } else {
+            notify(message, 'ok');
+          }
           reloadAll();
         }}
         notify={notify}
@@ -1582,6 +1616,18 @@ export default function MailApp() {
           <div key={toast.id} className={`toast${toast.kind === 'error' ? ' error' : toast.kind === 'ok' ? ' ok' : ''}`}>
             {toast.kind === 'error' ? <ShieldAlert size={13} aria-hidden /> : null}
             {toast.message}
+            {toast.action ? (
+              <button
+                type="button"
+                className="toast-action"
+                onClick={() => {
+                  dismissToast(toast.id);
+                  void toast.action?.run();
+                }}
+              >
+                {toast.action.label}
+              </button>
+            ) : null}
           </div>
         ))}
       </div>

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AtSign,
   Bell,
@@ -810,15 +810,8 @@ export default function SettingsModal({
       keysToRemove.forEach((key) => window.localStorage.removeItem(key));
     }
     setSettings((prev) => ({ ...prev, cacheClearedAt: new Date().toISOString() }));
-    showToast('Local SQLite WAL cache cleared');
+    showToast('Local cache cleared');
   }, [showToast]);
-
-  const cacheStats = useMemo(() => {
-    if (settings.cacheClearedAt) {
-      return { wal: '0.0 MB', attachments: '0.0 MB', index: '12 KB' };
-    }
-    return { wal: '2.4 GB', attachments: '847 MB', index: '1.1 GB' };
-  }, [settings.cacheClearedAt]);
 
   const handleSave = useCallback(async () => {
     setSaving(true);
@@ -1776,24 +1769,6 @@ export default function SettingsModal({
             </section>
 
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid #2F3336' }}>
-              <h3 style={sectionHeadingStyle}>SQLite WAL Cache Statistics</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10 }}>
-                <div style={{ ...panelCardStyle, textAlign: 'center' }}>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 800, color: '#1D9BF0' }}>{cacheStats.wal}</div>
-                  <div style={{ fontSize: 11, color: '#71767B', marginTop: 4 }}>SQLite WAL Cache</div>
-                </div>
-                <div style={{ ...panelCardStyle, textAlign: 'center' }}>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 800, color: '#EFF3F4' }}>{cacheStats.attachments}</div>
-                  <div style={{ fontSize: 11, color: '#71767B', marginTop: 4 }}>Encrypted Blobs</div>
-                </div>
-                <div style={{ ...panelCardStyle, textAlign: 'center' }}>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 800, color: '#EFF3F4' }}>{cacheStats.index}</div>
-                  <div style={{ fontSize: 11, color: '#71767B', marginTop: 4 }}>FTS5 Search Index</div>
-                </div>
-              </div>
-            </section>
-
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid #2F3336' }}>
               <h3 style={sectionHeadingStyle}>Local Storage Maintenance</h3>
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                 <button type="button" className="btn danger" onClick={handleClearCache}>
@@ -1805,7 +1780,7 @@ export default function SettingsModal({
                 ) : null}
               </div>
               <p className="hint" style={{ margin: 0 }}>
-                Purges cached message bodies and search indices while preserving your sovereign identity and settings.
+                Clears locally cached view state in this browser. Your mailbox, sign-in and saved settings are not affected.
               </p>
             </section>
           </div>

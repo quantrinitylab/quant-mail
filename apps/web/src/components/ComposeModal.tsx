@@ -13,11 +13,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   aiRewrite,
   createDraft,
-  sendMail,
   type MailAccount,
   type RewriteStyle,
   type SendPayload,
 } from '@/lib/api';
+import { composeErrorMessage, getComposePrefs, sendComposedMail } from '@/lib/api-compose';
 import type { NotifyKind } from './ThreadView';
 
 export interface ComposeAttachment {
@@ -46,8 +46,15 @@ interface ComposeModalProps {
   accounts: MailAccount[];
   defaultFrom: string;
   onClose: () => void;
-  onSent: (message: string) => void;
+  onSent: (message: string, undo?: ComposeUndo) => void;
   notify: (message: string, kind?: NotifyKind) => void;
+}
+
+/** Describes a held (undo-send) message so the host can offer "Undo". */
+export interface ComposeUndo {
+  jobId: string;
+  seconds: number;
+  restore: ComposePrefill;
 }
 
 type ScheduleMode = 'now' | 'plus1h' | 'tomorrow' | 'custom';
@@ -195,16 +202,48 @@ export default function ComposeModal({
     setSending(true);
     setError(null);
     try {
-      const result = await sendMail(payload);
-      const when = payload.scheduledAt ? new Date(payload.scheduledAt).toLocaleString() : null;
-      onSent(when ? `Scheduled for ${when}` : result.status === 'SCHEDULED' ? 'Scheduled' : 'Message sent');
+      let undoSendSeconds = 0;
+      if (!payload.scheduledAt) {
+        try {
+          undoSendSeconds = (await getComposePrefs()).undoSendSeconds;
+        } catch {
+          undoSendSeconds = 0;
+        }
+      }
+      const outcome = await sendComposedMail({
+        ...payload,
+        undoSendSeconds: undoSendSeconds > 0 ? undoSendSeconds : undefined,
+      });
+      if (outcome.kind === 'pending') {
+        onSent('Sending...', {
+          jobId: outcome.jobId,
+          seconds: undoSendSeconds,
+          restore: {
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            body: payload.body,
+            inReplyTo: payload.inReplyTo,
+            references: payload.references,
+            draftId: payload.draftId,
+            threadId: prefill?.threadId,
+            attachments: payload.attachments,
+          },
+        });
+      } else if (outcome.kind === 'scheduled' || payload.scheduledAt) {
+        const when = payload.scheduledAt ? new Date(payload.scheduledAt).toLocaleString() : null;
+        onSent(when ? `Scheduled for ${when}` : 'Scheduled');
+      } else {
+        onSent('Message sent');
+      }
       onClose();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Send failed');
+      setError(composeErrorMessage(cause, 'Send failed'));
     } finally {
       setSending(false);
     }
-  }, [buildPayload, onClose, onSent, sending]);
+  }, [buildPayload, onClose, onSent, prefill?.threadId, sending]);
 
   const handleDraft = useCallback(async () => {
     if (sending) return;

@@ -194,6 +194,14 @@ export async function sendComposedMail(payload: ComposeSendPayload): Promise<Com
   };
 }
 
+/** Cancels a message held by undo-send before the server dispatches it. */
+export async function undoPendingSend(jobId: string): Promise<void> {
+  await request(`/v1/mail/send/${encodeURIComponent(jobId)}/undo`, {
+    method: 'POST',
+    body: { ownerId: getOwnerId() },
+  });
+}
+
 export async function cancelScheduledSend(jobId: string): Promise<void> {
   await request(`/v1/mail/scheduled/${encodeURIComponent(jobId)}`, {
     method: 'DELETE',

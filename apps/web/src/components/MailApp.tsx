@@ -226,6 +226,7 @@ export default function MailApp() {
   const [activeAccountId, setActiveAccount] = useState<string | undefined>(undefined);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [railMenuOpen, setRailMenuOpen] = useState(false);
+  const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
 
   const [counts, setCounts] = useState<{ inboxUnread: number; flagged: number }>({ inboxUnread: 0, flagged: 0 });
@@ -1164,9 +1165,12 @@ export default function MailApp() {
 
   return (
     <div
-      className={`app${readerOpen ? ' reader-open' : ''}${sidebarHidden ? ' nav-hidden' : ''}`}
+      className={`app${readerOpen ? ' reader-open' : ''}${sidebarHidden ? ' nav-hidden' : ''}${navDrawerOpen ? ' nav-drawer-open' : ''}`}
       data-view={view}
     >
+      {navDrawerOpen ? (
+        <div className="nav-scrim" onClick={() => setNavDrawerOpen(false)} aria-hidden />
+      ) : null}
       <nav className="rail" aria-label="Primary">
         <div className="rail-top">
           <span className="rail-mark" title="QuantMail">
@@ -1206,6 +1210,15 @@ export default function MailApp() {
               title="Refresh"
             >
               <RefreshCw size={17} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="rail-btn rail-folders"
+              onClick={() => setNavDrawerOpen(true)}
+              aria-label="Folders"
+              title="Folders"
+            >
+              <PanelLeft size={17} aria-hidden />
             </button>
             <span className="rail-divider" aria-hidden />
             <button
@@ -1290,7 +1303,12 @@ export default function MailApp() {
           {accountMenuOpen ? renderAccountMenu() : null}
         </div>
 
-        <div className="nav-scroll">
+        <div
+          className="nav-scroll"
+          onClick={(event) => {
+            if ((event.target as HTMLElement).closest('.nav-item')) setNavDrawerOpen(false);
+          }}
+        >
           <div className="nav-section">
             <div className="nav-label">Mailbox</div>
             {FOLDERS.map((item) => {
@@ -1438,6 +1456,36 @@ export default function MailApp() {
           </span>
         </div>
       </aside>
+
+      {view === 'mail' ? (
+        <header className="m-bar">
+          <button
+            type="button"
+            className="avatar mox m-bar-avatar"
+            onClick={() => setNavDrawerOpen(true)}
+            aria-label="Open folders and accounts"
+            title={userName || activeAccount?.email || 'Folders'}
+          >
+            {avatarLabel}
+          </button>
+          <span className="m-bar-title">{listTitle}</span>
+          <button type="button" className="m-bar-btn" onClick={focusSearch} aria-label="Search" title="Search">
+            <Search size={19} aria-hidden />
+          </button>
+        </header>
+      ) : null}
+
+      {view === 'mail' ? (
+        <button
+          type="button"
+          className="m-fab"
+          onClick={() => openCompose(null)}
+          aria-label="Compose"
+        >
+          <Plus size={20} aria-hidden />
+          <span>New mail</span>
+        </button>
+      ) : null}
 
       {view === 'mail' ? (
         <>

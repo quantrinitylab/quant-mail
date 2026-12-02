@@ -2707,6 +2707,128 @@ a:hover {
   }
 }
 
+/* Mobile chrome: hidden on desktop, folder drawer on <=1080px. */
+.m-bar,
+.m-fab,
+.nav-scrim,
+.rail-folders {
+  display: none;
+}
+
+@media (max-width: 1080px) {
+  .rail-folders {
+    display: grid;
+  }
+  .nav-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: var(--overlay);
+  }
+  .app .nav {
+    display: flex;
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(300px, 84vw);
+    z-index: 60;
+    transform: translateX(-102%);
+    transition: transform 0.18s ease;
+    box-shadow: none;
+  }
+  .app.nav-drawer-open .nav {
+    transform: none;
+    box-shadow: 0 0 40px var(--overlay);
+  }
+}
+
+@media (max-width: 840px) {
+  .app {
+    display: flex;
+    flex-direction: column;
+  }
+  .app .rail {
+    display: none;
+  }
+  .app .list,
+  .app .reader {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    border-right: 0;
+  }
+  .app.reader-open .m-bar,
+  .app.reader-open .m-fab {
+    display: none;
+  }
+  .m-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    height: 52px;
+    padding: 0 10px 0 12px;
+    background: var(--obsidian);
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .m-bar-avatar {
+    flex: none;
+    cursor: pointer;
+    padding: 0;
+  }
+  .m-bar-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .m-bar-btn {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .m-bar-btn:hover {
+    background: var(--card);
+  }
+  .m-fab {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    position: fixed;
+    right: 16px;
+    bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+    z-index: 30;
+    height: 52px;
+    padding: 0 20px 0 16px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  }
+  .m-fab:active {
+    transform: scale(0.97);
+  }
+  .list-title-row {
+    display: none;
+  }
+}
+
 @media (max-width: 560px) {
   .rail {
     padding: 10px 0 12px;

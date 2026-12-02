@@ -801,6 +801,7 @@ export default function SettingsModal({
     if (typeof window !== 'undefined') {
       const preserved = new Set([
         STORAGE_KEY,
+        THEME_PREFS_KEY,
         'quantmail.ownerId',
         'quantmail.accountId',
         'quantmail.sessionToken',

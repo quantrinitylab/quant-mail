@@ -103,6 +103,72 @@ function bodyFor(message: StoredMailMessage): { mode: 'html' | 'text'; content: 
   return { mode: 'text', content: text };
 }
 
+/**
+ * Sandboxed HTML body that sizes itself to its content, like Gmail/Outlook.
+ * `allow-same-origin` without `allow-scripts` lets the parent measure the document while
+ * the message itself still cannot run any script or submit forms. Content wider than the
+ * frame (fixed-width newsletters) is scaled down instead of scrolling sideways.
+ */
+function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
+  const [height, setHeight] = useState(240);
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return undefined;
+    let observer: ResizeObserver | null = null;
+
+    const fit = (): void => {
+      const doc = frame.contentDocument;
+      if (!doc?.body || !doc.documentElement) return;
+      const body = doc.body;
+      body.style.removeProperty('zoom');
+      const available = frame.clientWidth;
+      const contentWidth = doc.documentElement.scrollWidth;
+      if (available > 0 && contentWidth > available + 1) {
+        body.style.setProperty('zoom', String(Math.max(0.4, available / contentWidth)));
+      }
+      // documentElement.scrollHeight never drops below the frame's own height, so it can
+      // only grow. The body's rendered box shrinks too, and reflects the zoom applied above.
+      const next = Math.ceil(body.getBoundingClientRect().height);
+      if (next > 0) setHeight((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+    };
+
+    const onLoad = (): void => {
+      fit();
+      const doc = frame.contentDocument;
+      observer?.disconnect();
+      observer = new ResizeObserver(() => fit());
+      observer.observe(frame);
+      if (doc?.body) observer.observe(doc.body);
+      // Images load after the document; re-measure as each one arrives.
+      doc?.querySelectorAll('img').forEach((img) => {
+        if (!img.complete) img.addEventListener('load', fit, { once: true });
+      });
+    };
+
+    frame.addEventListener('load', onLoad);
+    if (frame.contentDocument?.readyState === 'complete') onLoad();
+    return () => {
+      frame.removeEventListener('load', onLoad);
+      observer?.disconnect();
+    };
+  }, [srcDoc]);
+
+  return (
+    <iframe
+      ref={frameRef}
+      className="mail-frame"
+      sandbox="allow-popups allow-same-origin"
+      referrerPolicy="no-referrer"
+      title={title}
+      srcDoc={srcDoc}
+      scrolling="no"
+      style={{ height }}
+    />
+  );
+}
+
 function auditClass(thread: MailThreadSummary): 'safe' | 'warn' | 'danger' {
   if (thread.phishingVerdict === 'PHISHING') return 'danger';
   if (thread.phishingVerdict === 'SUSPICIOUS' || thread.highestPhishingRiskScore >= 45) return 'warn';
@@ -493,14 +559,7 @@ export default function ThreadView({
                 </div>
                 {rendered.mode === 'html' ? (
                   <div className="msg-body-html frame-wrap">
-                    <iframe
-                      className="mail-frame"
-                      sandbox="allow-popups"
-                      referrerPolicy="no-referrer"
-                      title={`Message body from ${message.from.address}`}
-                      srcDoc={rendered.content}
-                      style={{ height: 340 }}
-                    />
+                    <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} />
                   </div>
                 ) : (
                   <div className="msg-body">{rendered.content}</div>

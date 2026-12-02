@@ -17,6 +17,7 @@ import {
   Minus,
   Paperclip,
   Plus,
+  RefreshCw,
   Search,
   SearchX,
   ShieldAlert,
@@ -185,6 +186,11 @@ function senderTone(name: string): number {
 }
 
 function senderInitials(name: string): string {
+  const trimmed = name.trim();
+  // A bare address ("alice@example.com") gets one letter from the local part, like Gmail/Outlook.
+  if (/^[^\s@<>]+@[^\s@<>]+$/.test(trimmed)) {
+    return trimmed.charAt(0).toUpperCase() || '?';
+  }
   const words = name
     .replace(/["'<>]/g, ' ')
     .split(/[\s._@-]+/)
@@ -1259,6 +1265,16 @@ export default function MailList({
               <span className="list-count">
                 {loading ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
               </span>
+              <button
+                type="button"
+                className="list-refresh"
+                onClick={onRefresh}
+                disabled={loading}
+                aria-label="Refresh"
+                title="Refresh"
+              >
+                <RefreshCw size={14} aria-hidden />
+              </button>
             </div>
 
             <div className="search">

@@ -330,42 +330,6 @@
   color: var(--dim);
 }
 
-/* Sidebar hidden (prefs.sidebarHidden): drop the folder pane column in mail view. */
-.app.nav-hidden[data-view='mail'] {
-  grid-template-columns: var(--rail) var(--list) minmax(0, 1fr);
-}
-
-.app.nav-hidden[data-view='mail'] .nav {
-  display: none;
-}
-
-@media (max-width: 1240px) {
-  .app.nav-hidden[data-view='mail'] {
-    grid-template-columns: var(--rail) 320px minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 840px) {
-  .app.nav-hidden[data-view='mail'] {
-    grid-template-columns: var(--rail) minmax(0, 1fr);
-  }
-}
-
-.rail-collapse {
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  background: transparent;
-}
-
-.rail-collapse:hover {
-  background: var(--card-hover);
-  color: var(--text);
-}
-
 /* Create label / view dialog -------------------------------------- */
 
 .mail-dialog-field {
@@ -459,5 +423,244 @@
   .row-actions,
   .nav-section-toggle svg {
     transition: none;
+  }
+}
+
+/* List head refresh ------------------------------------------------ */
+
+.list-title-row {
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.list-refresh {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.list-refresh:hover:not(:disabled) {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.list-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Desktop (>=1024px): compact list head and single-line 38px rows. */
+@media (min-width: 1024px) {
+  .list-head {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 14px 20px 10px;
+  }
+  .list-head > .list-title-row,
+  .list-head > .batch-bar,
+  .list-head > .filter-bar {
+    flex: 1 1 100%;
+  }
+  .list-head > .search {
+    flex: 1 1 280px;
+    max-width: 520px;
+    height: 32px;
+  }
+  .list-head > .focus-tabs {
+    flex: none;
+  }
+  .list-head .focus-tab {
+    flex: none;
+    padding: 4px 12px;
+  }
+  .list-head > .filter-bar {
+    padding: 0;
+  }
+  .list-title {
+    font-size: 18px;
+    font-weight: 700;
+  }
+
+  .thread-row {
+    grid-template-columns: 18px 200px fit-content(55%) minmax(0, 1fr) auto auto 22px;
+    grid-template-rows: 38px;
+    align-items: center;
+    column-gap: 10px;
+    row-gap: 0;
+    padding: 0 14px 0 16px;
+  }
+  .thread-row > *,
+  .thread-row .thread-top > *,
+  .thread-row .thread-subject-row > *,
+  .thread-row .thread-body > * {
+    grid-row: 1;
+  }
+  .thread-row .thread-body,
+  .thread-row .thread-top,
+  .thread-row .thread-subject-row {
+    display: contents;
+  }
+  .thread-row .thread-avatar,
+  .thread-row .participant-pill,
+  .thread-row .security-icon,
+  .thread-row .thread-bottom .cat-chip {
+    display: none;
+  }
+  .thread-row .select-check {
+    grid-column: 1;
+    margin-top: 0;
+    justify-self: center;
+  }
+  .thread-row .unread-dot {
+    grid-column: 1;
+    justify-self: center;
+  }
+  .thread-row:hover .unread-dot,
+  .thread-row.is-selected .unread-dot {
+    visibility: hidden;
+  }
+  .thread-row .thread-sender {
+    grid-column: 2;
+    font-size: 13px;
+  }
+  .thread-row .thread-subject {
+    grid-column: 3;
+  }
+  .thread-row .thread-snippet {
+    grid-column: 4;
+    display: block;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 13px;
+    color: var(--dim);
+  }
+  .thread-row .thread-bottom {
+    grid-column: 5;
+    margin-top: 0;
+    flex-wrap: nowrap;
+    max-width: 260px;
+    overflow: hidden;
+  }
+  .thread-row .thread-time {
+    grid-column: 6;
+    font-size: 12px;
+    text-align: right;
+  }
+  .thread-row .thread-star {
+    grid-column: 7;
+    margin-top: 0;
+  }
+  .thread-row .row-actions {
+    top: 50%;
+    right: 40px;
+    transform: translateY(-50%);
+  }
+  .thread-row:hover .row-actions,
+  .thread-row:focus-within .row-actions,
+  .thread-row .row-actions.pinned {
+    transform: translateY(-50%);
+  }
+}
+
+/* Below 1024px: mobile mail rows (40px avatar, two-line preview). */
+@media (max-width: 1023px) {
+  .thread-row {
+    grid-template-columns: 40px minmax(0, 1fr) 22px;
+    gap: 12px;
+    padding: 12px 14px;
+  }
+  .thread-row .select-check {
+    display: none;
+  }
+  .thread-row .thread-avatar {
+    grid-column: 1;
+    width: 40px;
+    height: 40px;
+    border-radius: 999px;
+    font-size: 13px;
+  }
+  .thread-row .thread-body {
+    grid-column: 2;
+  }
+  .thread-row .thread-star {
+    grid-column: 3;
+  }
+  .thread-row .thread-sender {
+    font-size: 15px;
+  }
+  .thread-row .thread-time {
+    font-size: 12px;
+  }
+  .thread-row .thread-subject {
+    font-size: 14px;
+  }
+  .thread-row .thread-snippet {
+    font-size: 13px;
+  }
+  .thread-row .security-icon.safe {
+    display: none;
+  }
+}
+/* Reader head: close + prev/next ---------------------------------- */
+
+.reader-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.reader-step:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.reader-close .icon-wide {
+  display: none;
+}
+
+@media (min-width: 1024px) {
+  .reader-close .icon-narrow {
+    display: none;
+  }
+  .reader-close .icon-wide {
+    display: block;
+  }
+  .app.reader-open .reader .reader-title {
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+}
+
+@media (max-width: 1023px) {
+  .reader-step {
+    display: none;
+  }
+  .app.reader-open .reader .reader-title {
+    font-size: 20px;
+    font-weight: 600;
+  }
+}
+/* Solid reader header at every width (the translucent overlay read as a grey band). */
+.reader-head {
+  background: var(--obsidian);
+  backdrop-filter: none;
+}
+
+@media (max-width: 1023px) {
+  .thread-row .thread-bottom .cat-chip {
+    display: none;
+  }
+  .thread-row .thread-bottom:empty {
+    display: none;
   }
 }

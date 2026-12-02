@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Theme tokens. Light is the default (matches the reference layout).
  * Dark: <html data-theme="dark">, or no data-theme + OS dark preference.
  * Force light: <html data-theme="light">. High contrast: <html data-contrast="high">.
@@ -34,7 +34,6 @@
   --shadow-sm: 0 1px 4px rgba(15, 15, 15, 0.08);
   --radius: 12px;
   --radius-sm: 8px;
-  --rail: 64px;
   --nav: 228px;
   --list: 360px;
   --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
@@ -224,7 +223,7 @@ a:hover {
 
 .app {
   display: grid;
-  grid-template-columns: var(--rail) var(--nav) var(--list) minmax(0, 1fr);
+  grid-template-columns: var(--nav) minmax(0, 1fr);
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
@@ -232,7 +231,7 @@ a:hover {
 }
 
 .app[data-view='dev'] {
-  grid-template-columns: var(--rail) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .app[data-view='dev'] .nav,
@@ -251,105 +250,6 @@ a:hover {
   display: flex;
   flex-direction: column;
   background: var(--obsidian);
-}
-
-/* ------------------------------------------------------------------ */
-/* Left rail                                                          */
-/* ------------------------------------------------------------------ */
-
-.rail {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 0 16px;
-  border-right: 1px solid var(--border-soft);
-  background: var(--obsidian);
-  z-index: 3;
-}
-
-.rail-top,
-.rail-bottom,
-.rail-nav {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-}
-
-.rail-mark {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--accent) 4%, transparent));
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  color: var(--accent);
-  margin-bottom: 6px;
-  box-shadow: inset 0 0 18px color-mix(in srgb, var(--accent) 12%, transparent);
-}
-
-.rail-compose {
-  width: 44px;
-  height: 44px;
-  border-radius: 999px;
-  display: grid;
-  place-items: center;
-  background: var(--accent);
-  color: #ffffff;
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
-  transition: transform 0.14s ease, background 0.14s ease;
-  margin-bottom: 8px;
-}
-
-.rail-compose:hover {
-  background: var(--accent-hover);
-  transform: translateY(-1px);
-}
-
-.rail-compose:active {
-  transform: translateY(0) scale(0.97);
-}
-
-.rail-btn {
-  position: relative;
-  width: 42px;
-  height: 42px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  transition: color 0.12s ease, background 0.12s ease;
-}
-
-.rail-btn:hover {
-  color: var(--text);
-  background: var(--card);
-}
-
-.rail-btn[aria-current='true'] {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.rail-btn[aria-current='true']::before {
-  content: '';
-  position: absolute;
-  left: -11px;
-  top: 10px;
-  bottom: 10px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--accent);
-}
-
-.rail-divider {
-  width: 26px;
-  height: 1px;
-  background: var(--border-soft);
-  margin: 4px 0;
 }
 
 .avatar {
@@ -463,22 +363,6 @@ a:hover {
   color: var(--text);
 }
 
-/* Rail avatar popover: the only account menu when the sidebar is hidden. */
-.account-menu-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-}
-
-.account-list-rail {
-  position: absolute;
-  left: calc(100% + 8px);
-  bottom: 0;
-  z-index: 61;
-  width: 260px;
-  box-shadow: var(--shadow-lg);
-}
-
 .account-list-head {
   display: flex;
   flex-direction: column;
@@ -494,6 +378,100 @@ a:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.nav-head-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nav-head-row .account-switcher {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.nav-head-row .account-switcher:hover {
+  border-color: transparent;
+  background: var(--card-hover);
+}
+
+.nav-head-row .account-switcher .avatar {
+  width: 28px;
+  height: 28px;
+  font-size: 11px;
+}
+
+.nav-compose {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-soft);
+  background: var(--card);
+  color: var(--text);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.nav-compose:hover {
+  background: var(--card-hover);
+  border-color: var(--border);
+}
+
+.nav-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+}
+
+.nav-search span {
+  flex: 1;
+}
+
+.nav-search:hover {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.nav-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.nav-tool {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.nav-tool:hover {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.nav-tool-hide {
+  margin-left: auto;
+}
+
+.nav-reveal {
+  display: none;
 }
 
 .nav-scroll {
@@ -619,11 +597,9 @@ a:hover {
   outline: none;
 }
 
-.rail-owner {
-  font-size: 10px;
+.nav-owner {
+  font-size: 11px;
   color: var(--dim);
-  text-align: center;
-  word-break: break-all;
 }
 
 /* ------------------------------------------------------------------ */
@@ -950,6 +926,15 @@ a:hover {
 
 .reader {
   background: var(--obsidian);
+}
+
+.app .reader,
+.reader-scrim {
+  display: none;
+}
+
+.app.reader-open .reader {
+  display: flex;
 }
 
 .reader-empty {
@@ -2641,40 +2626,7 @@ a:hover {
 /* Responsive                                                         */
 /* ------------------------------------------------------------------ */
 
-@media (max-width: 1240px) {
-  .app {
-    grid-template-columns: var(--rail) var(--nav) 320px minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 1080px) {
-  .app {
-    grid-template-columns: var(--rail) 320px minmax(0, 1fr);
-  }
-  .app .nav {
-    display: none;
-  }
-  .app[data-view='dev'] {
-    grid-template-columns: var(--rail) minmax(0, 1fr);
-  }
-}
-
 @media (max-width: 840px) {
-  .app {
-    grid-template-columns: var(--rail) minmax(0, 1fr);
-  }
-  .app .list {
-    display: flex;
-  }
-  .app .reader {
-    display: none;
-  }
-  .app.reader-open .list {
-    display: none;
-  }
-  .app.reader-open .reader {
-    display: flex;
-  }
   .dev-inner {
     padding: 20px 16px 50px;
   }
@@ -2707,18 +2659,72 @@ a:hover {
   }
 }
 
-/* Mobile chrome: hidden on desktop, folder drawer on <=1080px. */
+/* Desktop (>=1024px): fixed nav + full-width list, thread opens as a centred sheet. */
 .m-bar,
 .m-fab,
-.nav-scrim,
-.rail-folders {
+.nav-scrim {
   display: none;
 }
 
-@media (max-width: 1080px) {
-  .rail-folders {
-    display: grid;
+@media (min-width: 1024px) {
+  .app .list {
+    border-right: 0;
   }
+  .app.nav-hidden[data-view='mail'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .app.nav-hidden[data-view='mail'] .nav {
+    display: none;
+  }
+  .app.nav-hidden .nav-reveal {
+    display: grid;
+    place-items: center;
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    z-index: 20;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-soft);
+    background: var(--card);
+    color: var(--muted);
+  }
+  .app.nav-hidden .nav-reveal:hover {
+    color: var(--text);
+    background: var(--card-hover);
+  }
+  .app.nav-hidden .list-title-row {
+    padding-left: 42px;
+  }
+  .app.reader-open .reader-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: var(--overlay);
+  }
+  .app.reader-open .reader {
+    position: fixed;
+    z-index: 41;
+    top: 28px;
+    bottom: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(860px, calc(100vw - 56px));
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+  }
+  .app.reader-open .reader .reader-head {
+    background: var(--obsidian);
+    backdrop-filter: none;
+  }
+}
+
+/* Below 1024px: folder drawer, header bar, New mail button, full-screen thread. */
+@media (max-width: 1023px) {
   .nav-scrim {
     display: block;
     position: fixed;
@@ -2742,15 +2748,12 @@ a:hover {
     transform: none;
     box-shadow: 0 0 40px var(--overlay);
   }
-}
-
-@media (max-width: 840px) {
+  .nav-tool-hide {
+    display: none;
+  }
   .app {
     display: flex;
     flex-direction: column;
-  }
-  .app .rail {
-    display: none;
   }
   .app .list,
   .app .reader {
@@ -2758,6 +2761,9 @@ a:hover {
     min-height: 0;
     width: 100%;
     border-right: 0;
+  }
+  .app.reader-open .list {
+    display: none;
   }
   .app.reader-open .m-bar,
   .app.reader-open .m-fab {
@@ -2830,9 +2836,6 @@ a:hover {
 }
 
 @media (max-width: 560px) {
-  .rail {
-    padding: 10px 0 12px;
-  }
   .list-head {
     padding: 10px 10px 8px;
   }

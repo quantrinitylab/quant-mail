@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowLeft,
   ChevronDown,
+  ChevronUp,
   Clock3,
   Download,
   FileText,
@@ -38,6 +39,9 @@ interface ThreadViewProps {
   error: string | null;
   category: MailCategory | '';
   onBack: () => void;
+  /** Open the previous / next conversation in the list; undefined at the ends. */
+  onPrev?: () => void;
+  onNext?: () => void;
   onPatch: (patch: { unread?: boolean; flagged?: boolean }, message: string) => void;
   onArchive: () => void;
   onDelete: () => void;
@@ -111,6 +115,8 @@ export default function ThreadView({
   error,
   category,
   onBack,
+  onPrev,
+  onNext,
   onPatch,
   onArchive,
   onDelete,
@@ -219,8 +225,9 @@ export default function ThreadView({
       <section className="pane reader" aria-label="Reading pane">
         <div className="reader-head">
           <div className="reader-head-top">
-            <button type="button" className="act" onClick={onBack} aria-label="Back to list">
-              <ArrowLeft size={16} aria-hidden />
+            <button type="button" className="act reader-close" onClick={onBack} aria-label="Close" title="Close (Esc)">
+              <ArrowLeft size={16} className="icon-narrow" aria-hidden />
+              <X size={16} className="icon-wide" aria-hidden />
             </button>
             <div className="reader-title-wrap">
               <div className="skeleton" style={{ height: 16, width: '55%', borderRadius: 4 }} />
@@ -261,10 +268,7 @@ export default function ThreadView({
             <Mail size={26} aria-hidden />
           </div>
           <h2>Select a thread</h2>
-          <p>
-            Sovereign Obsidian reading pane. Messages render in a sandboxed frame and every thread carries a
-            phishing audit verdict before you open it.
-          </p>
+          <p>Select a message to read it.</p>
           <div className="reader-kbd">
             <span>
               <kbd>c</kbd> compose
@@ -296,9 +300,32 @@ export default function ThreadView({
     <section className="pane reader" aria-label="Reading pane">
       <div className="reader-head">
         <div className="reader-head-top">
-          <button type="button" className="act" onClick={onBack} aria-label="Back to list">
-            <ArrowLeft size={16} aria-hidden />
-          </button>
+          <div className="reader-nav">
+            <button type="button" className="act reader-close" onClick={onBack} aria-label="Close" title="Close (Esc)">
+              <ArrowLeft size={16} className="icon-narrow" aria-hidden />
+              <X size={16} className="icon-wide" aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="act reader-step"
+              onClick={onPrev}
+              disabled={!onPrev}
+              aria-label="Previous conversation"
+              title="Previous conversation (k)"
+            >
+              <ChevronUp size={16} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="act reader-step"
+              onClick={onNext}
+              disabled={!onNext}
+              aria-label="Next conversation"
+              title="Next conversation (j)"
+            >
+              <ChevronDown size={16} aria-hidden />
+            </button>
+          </div>
           <div className="reader-title-wrap">
             <h2 className="reader-title" title={subject}>
               {subject}
@@ -427,7 +454,7 @@ export default function ThreadView({
             <div className="reply-body">
               <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: 'var(--muted)' }}>{summary.summary}</p>
               {summary.keyPoints.length > 0 ? (
-                <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, color: '#c9ced3' }}>
+                <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--text)' }}>
                   {summary.keyPoints.map((point, index) => (
                     <li key={`${index}-${point.slice(0, 12)}`}>{point}</li>
                   ))}

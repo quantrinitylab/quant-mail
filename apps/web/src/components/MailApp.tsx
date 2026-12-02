@@ -225,7 +225,6 @@ export default function MailApp() {
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [activeAccountId, setActiveAccount] = useState<string | undefined>(undefined);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [railMenuOpen, setRailMenuOpen] = useState(false);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
 
@@ -272,7 +271,6 @@ export default function MailApp() {
     setThread(null);
     setReaderOpen(false);
     setAccountMenuOpen(false);
-    setRailMenuOpen(false);
     setSettingsOpen(false);
     setComposeOpen(false);
     setConnectOpen(false);
@@ -599,6 +597,12 @@ export default function MailApp() {
     },
     [threads, openThread],
   );
+
+  const closeReader = useCallback(() => {
+    setReaderOpen(false);
+    setSelectedId(null);
+    setThread(null);
+  }, []);
 
   const refreshThread = useCallback(async () => {
     if (!selectedId) return;
@@ -997,9 +1001,16 @@ export default function MailApp() {
       }
 
       if (event.key === 'Escape') {
-        setPaletteOpen(false);
-        setAccountMenuOpen(false);
-        setDialog(null);
+        if (paletteOpen || accountMenuOpen || dialog || navDrawerOpen) {
+          setPaletteOpen(false);
+          setAccountMenuOpen(false);
+          setDialog(null);
+          setNavDrawerOpen(false);
+          return;
+        }
+        if (readerOpen && !composeOpen && !connectOpen && !settingsOpen && !isEditable(event.target)) {
+          closeReader();
+        }
         return;
       }
 
@@ -1044,16 +1055,22 @@ export default function MailApp() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    accountMenuOpen,
     archiveCurrent,
+    closeReader,
     composeOpen,
     connectOpen,
     deleteCurrent,
     dialog,
     displayThreads,
     focusSearch,
+    navDrawerOpen,
     openCompose,
     openThread,
+    paletteOpen,
+    readerOpen,
     selectedId,
+    settingsOpen,
     shortcutsOn,
     view,
   ]);
@@ -1085,19 +1102,10 @@ export default function MailApp() {
         : folder.label;
   const listSubtitle = activeLabel ? 'label' : activeView ? 'view' : category ? 'category' : folder.short;
 
-  // One account menu, opened from the sidebar switcher or the rail avatar.
-  const renderAccountMenu = (variant: 'nav' | 'rail' = 'nav') => (
-    <div
-      className={`account-list${variant === 'rail' ? ' account-list-rail' : ''}`}
-      role="menu"
-      aria-label="Accounts"
-    >
-      {variant === 'rail' ? (
-        <div className="account-list-head">
-          <span className="account-name">{userName || activeAccount?.displayName || 'Signed in'}</span>
-          <span className="account-addr">{activeAccount?.email || defaultFrom}</span>
-        </div>
-      ) : null}
+  // Account menu, opened from the sidebar switcher.
+  const readerIndex = selectedId ? displayThreads.findIndex((entry) => entry.threadId === selectedId) : -1;
+  const renderAccountMenu = () => (
+    <div className="account-list" role="menu" aria-label="Accounts">
       {accounts.length === 0 ? (
         <span className="account-option" style={{ cursor: 'default' }}>
           No accounts connected
@@ -1113,7 +1121,6 @@ export default function MailApp() {
             className="account-option"
             onClick={() => {
               setAccountMenuOpen(false);
-              setRailMenuOpen(false);
               handleAccountSelect(account);
             }}
           >
@@ -1128,7 +1135,6 @@ export default function MailApp() {
         className="account-option"
         onClick={() => {
           setAccountMenuOpen(false);
-          setRailMenuOpen(false);
           setConnectOpen(true);
         }}
       >
@@ -1141,7 +1147,6 @@ export default function MailApp() {
         className="account-option"
         onClick={() => {
           setAccountMenuOpen(false);
-          setRailMenuOpen(false);
           void signOut();
         }}
       >
@@ -1171,37 +1176,71 @@ export default function MailApp() {
       {navDrawerOpen ? (
         <div className="nav-scrim" onClick={() => setNavDrawerOpen(false)} aria-hidden />
       ) : null}
-      <nav className="rail" aria-label="Primary">
-        <div className="rail-top">
-          <span className="rail-mark" title="QuantMail">
-            <Mail size={18} aria-hidden />
-          </span>
-          <button type="button" className="rail-compose" onClick={() => openCompose(null)} aria-label="Compose (c)" title="Compose (c)">
-            <Plus size={19} aria-hidden />
+
+      {sidebarHidden ? (
+        <button
+          type="button"
+          className="nav-reveal"
+          onClick={toggleSidebar}
+          aria-label="Show sidebar"
+          title="Show sidebar"
+        >
+          <PanelLeft size={16} aria-hidden />
+        </button>
+      ) : null}
+
+      <aside className="pane nav" aria-label="Folders">
+        <div className="nav-head">
+          <div className="nav-head-row">
+            <button
+              type="button"
+              className="account-switcher"
+              onClick={() => setAccountMenuOpen((open) => !open)}
+              aria-expanded={accountMenuOpen}
+              aria-haspopup="menu"
+            >
+              <span className="avatar" aria-hidden>
+                {avatarLabel}
+              </span>
+              <span className="account-meta">
+                <span className="account-name">{userName || activeAccount?.displayName || 'Owner inbox'}</span>
+                <span className="account-addr">{activeAccount?.email || defaultFrom}</span>
+              </span>
+              <ChevronDown size={14} aria-hidden style={{ color: 'var(--dim)' }} />
+            </button>
+            <button
+              type="button"
+              className="nav-compose"
+              onClick={() => {
+                setNavDrawerOpen(false);
+                openCompose(null);
+              }}
+              aria-label="Compose (c)"
+              title="Compose (c)"
+            >
+              <Plus size={17} aria-hidden />
+            </button>
+          </div>
+
+          {accountMenuOpen ? renderAccountMenu() : null}
+
+          <button
+            type="button"
+            className="nav-search"
+            onClick={() => {
+              setNavDrawerOpen(false);
+              focusSearch();
+            }}
+          >
+            <Search size={14} aria-hidden />
+            <span>Search</span>
+            <kbd className="kbd">/</kbd>
           </button>
-          <div className="rail-nav">
+
+          <div className="nav-tools">
             <button
               type="button"
-              className="rail-btn"
-              aria-current={view === 'mail'}
-              onClick={() => setView('mail')}
-              aria-label="Mailbox"
-              title="Mailbox"
-            >
-              <Inbox size={19} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={focusSearch}
-              aria-label="Search"
-              title="Search (/)"
-            >
-              <Search size={18} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
+              className="nav-tool"
               onClick={() => {
                 reloadAll();
                 notify('Inbox synced.', 'ok');
@@ -1209,98 +1248,27 @@ export default function MailApp() {
               aria-label="Refresh"
               title="Refresh"
             >
-              <RefreshCw size={17} aria-hidden />
+              <RefreshCw size={15} aria-hidden />
             </button>
             <button
               type="button"
-              className="rail-btn rail-folders"
-              onClick={() => setNavDrawerOpen(true)}
-              aria-label="Folders"
-              title="Folders"
-            >
-              <PanelLeft size={17} aria-hidden />
-            </button>
-            <span className="rail-divider" aria-hidden />
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={toggleSidebar}
-              aria-label={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
-              aria-pressed={!sidebarHidden}
-              title={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
-            >
-              <PanelLeft size={17} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
+              className="nav-tool"
               onClick={() => setPaletteOpen(true)}
               aria-label="Command palette"
               title="Command palette (Ctrl+K)"
             >
-              <Sparkles size={17} aria-hidden />
+              <Sparkles size={15} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="nav-tool nav-tool-hide"
+              onClick={toggleSidebar}
+              aria-label="Hide sidebar"
+              title="Hide sidebar"
+            >
+              <PanelLeft size={15} aria-hidden />
             </button>
           </div>
-        </div>
-        <div className="rail-bottom" style={{ position: 'relative' }}>
-          <button
-            type="button"
-            className="rail-btn"
-            onClick={() => setSettingsOpen(true)}
-            aria-label="Settings"
-            title="Settings (,)"
-            style={{ marginBottom: 8 }}
-          >
-            <Settings size={18} aria-hidden />
-          </button>
-          <button
-            type="button"
-            className="avatar mox"
-            onClick={() => {
-              setAccountMenuOpen(false);
-              setRailMenuOpen((open) => !open);
-            }}
-            title={`${userName || activeAccount?.email || 'Account'} - Accounts`}
-            aria-label="Accounts"
-            aria-haspopup="menu"
-            aria-expanded={railMenuOpen}
-            style={{ cursor: 'pointer', border: 'none', background: 'transparent', padding: 0 }}
-          >
-            {avatarLabel}
-          </button>
-          {railMenuOpen ? (
-            <>
-              <div className="account-menu-scrim" onClick={() => setRailMenuOpen(false)} aria-hidden />
-              {renderAccountMenu('rail')}
-            </>
-          ) : null}
-        </div>
-      </nav>
-
-      <aside className="pane nav" aria-label="Folders">
-        <div className="nav-head">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
-            <span style={{ fontWeight: 800, fontSize: 14, letterSpacing: '-0.02em' }}>QuantMail</span>
-            <span className="badge mox">sovereign</span>
-          </div>
-
-          <button
-            type="button"
-            className="account-switcher"
-            onClick={() => setAccountMenuOpen((open) => !open)}
-            aria-expanded={accountMenuOpen}
-          >
-            <span className="avatar" aria-hidden>
-              {avatarLabel}
-            </span>
-            <span className="account-meta">
-              <span className="account-name">{activeAccount?.displayName || 'Owner inbox'}</span>
-              <span className="account-addr">{activeAccount?.email || defaultFrom}</span>
-            </span>
-            <ChevronDown size={14} aria-hidden style={{ color: 'var(--dim)' }} />
-          </button>
-
-          {accountMenuOpen ? renderAccountMenu() : null}
         </div>
 
         <div
@@ -1451,7 +1419,7 @@ export default function MailApp() {
         </div>
 
         <div className="nav-foot">
-          <span className="rail-owner">
+          <span className="nav-owner">
             {accounts.length} account{accounts.length === 1 ? '' : 's'}
           </span>
         </div>
@@ -1523,16 +1491,20 @@ export default function MailApp() {
             emptyHint={folderKey === 'SNOOZED' && !activeLabel && !activeView ? 'Snoozed threads come back here when they wake up.' : undefined}
           />
 
+          {readerOpen ? <div className="reader-scrim" onClick={closeReader} aria-hidden /> : null}
+
           <ThreadView
             thread={thread}
             loading={threadLoading}
             error={threadError}
             category={category}
-            onBack={() => {
-              setReaderOpen(false);
-              setSelectedId(null);
-              setThread(null);
-            }}
+            onBack={closeReader}
+            onPrev={readerIndex > 0 ? () => void openThread(displayThreads[readerIndex - 1]) : undefined}
+            onNext={
+              readerIndex >= 0 && readerIndex < displayThreads.length - 1
+                ? () => void openThread(displayThreads[readerIndex + 1])
+                : undefined
+            }
             onPatch={(patch, message) => void mutateThread(patch, message)}
             onArchive={archiveCurrent}
             onDelete={deleteCurrent}

@@ -1,6 +1,7 @@
 ﻿import React, { useEffect, useMemo, useRef } from 'react';
 import { Alert, StyleSheet, Text, View } from 'react-native';
-import { sanitizeMailHtml } from '@quant-os/quant-mail';
+// Deep import: the package entry also exports Node-only modules (node:sqlite).
+import { sanitizeMailHtml } from '@quant-os/quant-mail/src/html-sanitizer';
 import { colors } from '../theme/colors';
 import { radii, spacing, typography } from '../theme/spacing';
 import { openExternalUrl, rn } from '../lib/mail-utils';

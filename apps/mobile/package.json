@@ -4,7 +4,7 @@
   "description": "QuantMail Sovereign Cross-Platform Mobile Client",
   "private": true,
   "license": "MIT",
-  "main": "App.tsx",
+  "main": "index.ts",
   "scripts": {
     "start": "expo start",
     "android": "expo start --android",

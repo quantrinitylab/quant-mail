@@ -1,3 +1,4 @@
+import * as ReactNative from 'react-native';
 import { colors } from '../theme/colors';
 import { Message, MessageAttachment, Thread } from '../types';
 
@@ -18,9 +19,9 @@ export interface NativeRuntime {
   Dimensions: { get: (dimension: 'window' | 'screen') => { width: number; height: number } };
 }
 
-const nativeRuntime = (): NativeRuntime => eval('require')('react-native') as NativeRuntime;
-
-export const rn: NativeRuntime = nativeRuntime();
+// Static import so Metro bundles react-native (or react-native-web) normally.
+// The namespace is typed loosely through shims.d.ts, hence the cast.
+export const rn: NativeRuntime = ReactNative as unknown as NativeRuntime;
 
 export type AddressLike =
   | string

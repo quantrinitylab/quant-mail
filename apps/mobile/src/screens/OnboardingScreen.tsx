@@ -1,2108 +1,760 @@
 /**
- * QuantMail Mobile - Notion Mail-Style 11-Screen Onboarding Stepper
- * Pure Obsidian dark UI (#000000, #16181C, #2F3336, #1D9BF0, #EFF3F4, #71767B)
- * Sovereign onboarding experience with zero emojis and Lucide icons.
+ * QuantMail Mobile - Sign in and account creation (DESIGN.md section 3, AUTH-1..8).
+ * One question per page, ported from the web AuthFlow. iOS follows Outlook iOS (large left title,
+ * filled fields); Android follows Material (outlined fields, pill buttons).
+ *
+ * A session exists only after the server returns a real token. Sign-in stores it right away;
+ * account creation stores it when the user taps "Open inbox". Storing the token notifies the
+ * root navigator, which switches to the app.
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  View,
+  ActivityIndicator,
+  BackHandler,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
   Text,
   TextInput,
   TouchableOpacity,
-  ScrollView,
-  StyleSheet,
-  ActivityIndicator,
-  Platform,
-  Alert,
-  Modal,
+  View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as Clipboard from 'expo-clipboard';
-import * as Haptics from 'expo-haptics';
-import * as LucideIcons from 'lucide-react-native';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, Mail } from 'lucide-react-native';
+import { ApiError, apiClient, AuthSessionResponse } from '../lib/api-client';
+import { errorText } from '../lib/api-settings';
+import { isValidEmail } from '../lib/mail-utils';
+import { makeStyles, useTheme } from '../theme/ThemeProvider';
+import { radii, spacing, typography } from '../theme/spacing';
 
-import { colors } from '../theme/colors';
-import { spacing, radii, typography } from '../theme/spacing';
-import { apiClient } from '../lib/api-client';
+type Step =
+  | 'welcome'
+  | 'signin-id'
+  | 'signin-password'
+  | 'su-handle'
+  | 'su-email'
+  | 'su-code'
+  | 'su-name'
+  | 'su-password'
+  | 'su-done';
 
-const {
-  Flame = LucideIcons.Sparkles,
-  Mail = LucideIcons.Mail,
-  ArrowLeft = LucideIcons.ArrowLeft,
-  ArrowRight = LucideIcons.ChevronRight,
-  CheckCircle = LucideIcons.CheckCircle,
-  XCircle = LucideIcons.XCircle,
-  AlertCircle = LucideIcons.AlertTriangle,
-  Eye = LucideIcons.Info,
-  EyeOff = LucideIcons.Info,
-  Sparkles = LucideIcons.Sparkles,
-  ShieldCheck = LucideIcons.ShieldCheck,
-  Bell = LucideIcons.Bell,
-  Copy = LucideIcons.Copy,
-  Lock = LucideIcons.Key,
-  User = LucideIcons.User,
-  Server = LucideIcons.Server,
-  Globe = LucideIcons.Globe,
-  Zap = LucideIcons.Sparkles,
-  Check = LucideIcons.Check,
-  Layers = LucideIcons.Sliders,
-} = LucideIcons as any;
+const QUANT_DOMAIN = 'quantmail.in';
+const MIN_PASSWORD_LENGTH = 8;
+const RESEND_SECONDS = 30;
+const HANDLE_RE = /^[a-z0-9](?:[a-z0-9._-]{1,28}[a-z0-9])$/;
 
-export interface OnboardingScreenProps {
-  onComplete: () => void;
+const PREVIOUS: Partial<Record<Step, Step>> = {
+  'signin-id': 'welcome',
+  'signin-password': 'signin-id',
+  'su-handle': 'welcome',
+  'su-email': 'su-handle',
+  'su-code': 'su-email',
+  'su-name': 'su-code',
+  'su-password': 'su-name',
+};
+
+const HELP: Record<Step, string> = {
+  welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
+  'signin-id': 'Enter your QuantMail address (name@quantmail.in), your username, or the email you signed up with.',
+  'signin-password': 'Passwords are case sensitive. Password reset is not available yet.',
+  'su-handle':
+    'Your address can use 3 to 30 lowercase letters, numbers, dots, dashes or underscores. It must start and end with a letter or number.',
+  'su-email': 'We send a one-time code to this email to confirm you are a real person. It becomes your recovery email.',
+  'su-code': 'The code expires after 15 minutes. Check your spam folder, or go back and use a different email.',
+  'su-name': 'This name appears as the sender name on mail you send.',
+  'su-password': `Use at least ${MIN_PASSWORD_LENGTH} characters. Mixing letters, numbers and symbols makes it harder to guess.`,
+  'su-done': 'Your mailbox is ready. You can add other mail accounts later from Settings.',
+};
+
+/** A message written for this screen, shown as-is. */
+class FlowError extends Error {}
+
+function normalizeHandle(value: string): string {
+  return value.trim().replace(/^@/, '').replace(/@quantmail\.in$/i, '').toLowerCase();
 }
 
-export type OnboardingStep =
-  | 1 // Welcome Splash
-  | 2 // Enter Email
-  | 3 // 6-Digit Code Verification
-  | 4 // Claim Sovereign Handle
-  | 5 // Name & Password
-  | 6 // Connect Secondary Accounts
-  | 7 // Quanty AI Superpowers Tour
-  | 8 // Notifications & Permissions
-  | 9 // Value Proposition Carousel
-  | 10 // Ready / Drop into Inbox
-  | 11; // Sign In Mode
+function serverMessage(err: unknown): string {
+  if (err instanceof FlowError) return err.message;
+  if (err instanceof ApiError) {
+    if (err.status === 429) return 'Too many attempts. Wait a moment and try again.';
+    if (err.code === 'INVALID_VERIFICATION_CODE') return 'That code is incorrect or has expired.';
+    if (err.code === 'INVALID_EMAIL') return 'Enter a valid email address.';
+    if (err.status >= 500) return 'QuantMail had a problem. Try again in a moment.';
+  }
+  return errorText(err, 'Something went wrong. Try again.');
+}
 
-export function OnboardingScreen({ onComplete }: OnboardingScreenProps) {
+export function OnboardingScreen(): React.ReactNode {
+  const styles = useStyles();
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const [step, setStep] = useState<OnboardingStep>(1);
 
-  // Form states
-  const [email, setEmail] = useState('');
-  const [codeDigits, setCodeDigits] = useState<string[]>(['', '', '', '', '', '']);
-  const [verificationToken, setVerificationToken] = useState('');
+  const [step, setStep] = useState<Step>('welcome');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  const [identifier, setIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
   const [handle, setHandle] = useState('');
-  const [handleStatus, setHandleStatus] = useState<'idle' | 'checking' | 'available' | 'taken' | 'invalid'>('idle');
-  const [handleMessage, setHandleMessage] = useState('');
-  const [displayName, setDisplayName] = useState('');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [verificationToken, setVerificationToken] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [resendIn, setResendIn] = useState(0);
+  const [session, setSession] = useState<AuthSessionResponse | null>(null);
 
-  // Screen 6: Secondary accounts
-  const [connectedSecondary, setConnectedSecondary] = useState<{
-    google: boolean;
-    microsoft: boolean;
-    imap: boolean;
-  }>({
-    google: false,
-    microsoft: false,
-    imap: false,
-  });
-
-  // Screen 8: Notifications
-  const [notificationsGranted, setNotificationsGranted] = useState(false);
-
-  // Screen 9: Carousel
-  const [carouselIndex, setCarouselIndex] = useState(0);
-
-  // Screen 11: Sign In Mode
-  const [loginIdentifier, setLoginIdentifier] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [showLoginPassword, setShowLoginPassword] = useState(false);
-
-  // UI status
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [resendCountdown, setResendCountdown] = useState(60);
-
-  // Code input refs
-  const codeRefs = useRef<Array<any>>([]);
-  const handleCheckTimer = useRef<NodeJS.Timeout | null>(null);
-
-  // Resend code countdown timer
   useEffect(() => {
-    let interval: NodeJS.Timeout | null = null;
-    if (step === 3 && resendCountdown > 0) {
-      interval = setInterval(() => {
-        setResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-      }, 1000);
+    if (resendIn <= 0) return;
+    const timer = setTimeout(() => setResendIn((value) => value - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [resendIn]);
+
+  const go = (next: Step) => {
+    setError(null);
+    setHelpOpen(false);
+    setShowPassword(false);
+    setStep(next);
+  };
+
+  const previous = PREVIOUS[step];
+  const back = () => {
+    if (previous && !busy) go(previous);
+  };
+
+  // Android hardware back walks the flow instead of closing the app.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!previous) return false;
+      if (!busy) go(previous);
+      return true;
+    });
+    return () => sub.remove();
+  }, [previous, busy]);
+
+  const run = async (task: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await task();
+    } catch (err) {
+      setError(serverMessage(err));
+    } finally {
+      setBusy(false);
     }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [step, resendCountdown]);
+  };
 
-  // Debounced handle availability check
-  useEffect(() => {
-    if (step !== 4) return;
+  const cleanHandle = normalizeHandle(handle);
+  const newAddress = `${cleanHandle}@${QUANT_DOMAIN}`;
+  const signinChip = identifier.includes('@')
+    ? identifier.trim().toLowerCase()
+    : `${normalizeHandle(identifier)}@${QUANT_DOMAIN}`;
 
-    const trimmed = handle.trim().toLowerCase().replace(/^@/, '');
-    if (!trimmed) {
-      setHandleStatus('idle');
-      setHandleMessage('');
+  const submitSigninId = () => {
+    if (!identifier.trim()) {
+      setError('Enter your QuantMail address, username or email.');
       return;
     }
+    go('signin-password');
+  };
 
-    if (trimmed.length < 3) {
-      setHandleStatus('invalid');
-      setHandleMessage('Handle must be at least 3 characters.');
-      return;
-    }
-
-    setHandleStatus('checking');
-    if (handleCheckTimer.current) clearTimeout(handleCheckTimer.current);
-
-    handleCheckTimer.current = setTimeout(async () => {
+  const submitSigninPassword = () =>
+    run(async () => {
+      if (!loginPassword) throw new FlowError('Enter your password.');
       try {
-        const check = await apiClient.checkHandle(trimmed);
-        if (check.available) {
-          setHandleStatus('available');
-          setHandleMessage('Available');
-        } else {
-          setHandleStatus('taken');
-          setHandleMessage(check.message || 'Handle is already taken or reserved.');
+        await apiClient.login(identifier.trim().toLowerCase(), loginPassword);
+        setLoginPassword('');
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
+          throw new FlowError('Your account or password is incorrect.');
         }
-      } catch (err: any) {
-        setHandleStatus('available');
-        setHandleMessage('Available');
+        throw err;
       }
-    }, 350);
+    });
 
-    return () => {
-      if (handleCheckTimer.current) clearTimeout(handleCheckTimer.current);
-    };
-  }, [handle, step]);
+  const submitHandle = () =>
+    run(async () => {
+      if (!HANDLE_RE.test(cleanHandle)) throw new FlowError(HELP['su-handle']);
+      const result = await apiClient.checkHandle(cleanHandle);
+      if (!result.available) throw new FlowError(`${newAddress} is taken. Try another address.`);
+      go('su-email');
+    });
 
-  const goToStep = (nextStep: OnboardingStep) => {
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setError(null);
-    setStep(nextStep);
-  };
-
-  // --------------------------------------------------------------------------
-  // Step 2: Email Submission
-  // --------------------------------------------------------------------------
-  const handleEmailSubmit = async () => {
-    const trimmed = email.trim().toLowerCase();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(trimmed)) {
-      setError('Please provide a valid email address.');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    try {
-      await apiClient.startSignup(trimmed);
-      setResendCountdown(60);
-      goToStep(3);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to dispatch verification code.');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // --------------------------------------------------------------------------
-  // Step 3: Verification Code Logic
-  // --------------------------------------------------------------------------
-  const handleDigitChange = (value: string, index: number) => {
-    const sanitized = value.replace(/[^0-9]/g, '');
-    const newDigits = [...codeDigits];
-
-    if (sanitized.length > 1) {
-      // Pasted multi-digit input
-      const chars = sanitized.slice(0, 6).split('');
-      chars.forEach((char: string, i: number) => {
-        if (i < 6) newDigits[i] = char;
-      });
-      setCodeDigits(newDigits);
-      if (chars.length >= 6) {
-        handleVerifyCode(newDigits.join(''));
-      } else {
-        codeRefs.current[chars.length]?.focus();
+  const sendCode = () =>
+    run(async () => {
+      const email = recoveryEmail.trim().toLowerCase();
+      if (!isValidEmail(email)) throw new FlowError('Enter a valid email address.');
+      if (email.endsWith(`@${QUANT_DOMAIN}`)) {
+        throw new FlowError('Use an email you can already read, such as Gmail or Outlook.');
       }
-      return;
-    }
-
-    newDigits[index] = sanitized;
-    setCodeDigits(newDigits);
-
-    if (sanitized !== '' && index < 5) {
-      codeRefs.current[index + 1]?.focus();
-    }
-
-    const fullCode = newDigits.join('');
-    if (fullCode.length === 6) {
-      handleVerifyCode(fullCode);
-    }
-  };
-
-  const handleKeyPress = (e: any, index: number) => {
-    if (e.nativeEvent?.key === 'Backspace' && codeDigits[index] === '' && index > 0) {
-      codeRefs.current[index - 1]?.focus();
-    }
-  };
-
-  const handlePasteCode = async () => {
-    try {
-      const text = await Clipboard.getStringAsync();
-      const digits = text.replace(/[^0-9]/g, '').slice(0, 6);
-      if (digits.length > 0) {
-        const newDigits = [...codeDigits];
-        digits.split('').forEach((d: string, i: number) => {
-          newDigits[i] = d;
-        });
-        setCodeDigits(newDigits);
-        if (digits.length === 6) {
-          handleVerifyCode(newDigits.join(''));
-        } else {
-          codeRefs.current[digits.length]?.focus();
-        }
-      }
-    } catch {
-      // Ignored
-    }
-  };
-
-  const handleVerifyCode = async (codeToVerify?: string) => {
-    const fullCode = codeToVerify || codeDigits.join('');
-    if (fullCode.length < 6) {
-      setError('Please enter all 6 digits.');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiClient.verifySignup(email, fullCode);
-      setVerificationToken(res.verificationToken);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      goToStep(4);
-    } catch (err: any) {
-      setError(err?.message || 'Invalid or expired verification code.');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleResendCode = async () => {
-    if (resendCountdown > 0) return;
-    setLoading(true);
-    try {
       await apiClient.startSignup(email);
-      setResendCountdown(60);
-      setCodeDigits(['', '', '', '', '', '']);
-      codeRefs.current[0]?.focus();
-      Alert.alert('Verification Code Sent', `A new verification code was sent to ${email}`);
-    } catch (err: any) {
-      Alert.alert('Error', err?.message || 'Could not resend code');
-    } finally {
-      setLoading(false);
-    }
-  };
+      setCode('');
+      setResendIn(RESEND_SECONDS);
+      if (step !== 'su-code') go('su-code');
+    });
 
-  // --------------------------------------------------------------------------
-  // Step 4: Handle Selection
-  // --------------------------------------------------------------------------
-  const handleContinueHandle = () => {
-    const trimmed = handle.trim().toLowerCase().replace(/^@/, '');
-    if (handleStatus !== 'available' || trimmed.length < 3) {
-      setError('Please select an available sovereign handle.');
+  const submitCode = () =>
+    run(async () => {
+      if (code.length !== 6) throw new FlowError('Enter the 6-digit code.');
+      const res = await apiClient.verifySignup(recoveryEmail, code);
+      if (!res?.verificationToken) throw new FlowError('That code is incorrect or has expired.');
+      setVerificationToken(res.verificationToken);
+      go('su-name');
+    });
+
+  const submitName = () => {
+    if (!firstName.trim()) {
+      setError('Enter your first name.');
       return;
     }
-    goToStep(5);
+    go('su-password');
   };
 
-  // --------------------------------------------------------------------------
-  // Step 5: Complete Registration
-  // --------------------------------------------------------------------------
-  const handleProfileSubmit = async () => {
-    if (!displayName.trim()) {
-      setError('Please enter your full name.');
-      return;
-    }
-    if (!password || password.length < 8) {
-      setError('Password must be at least 8 characters long.');
-      return;
-    }
+  const submitPassword = () =>
+    run(async () => {
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
+      }
+      try {
+        const result = await apiClient.completeSignup({
+          verificationToken,
+          handle: cleanHandle,
+          displayName: `${firstName.trim()} ${lastName.trim()}`.trim(),
+          password,
+        });
+        setPassword('');
+        setSession(result);
+        go('su-done');
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'INVALID_TOKEN') {
+          setVerificationToken('');
+          setStep('su-email');
+          throw new FlowError('Your verification expired. Send a new code.');
+        }
+        if (err instanceof ApiError && err.code === 'HANDLE_UNAVAILABLE') {
+          setStep('su-handle');
+          throw new FlowError(`${newAddress} was just taken. Choose another address.`);
+        }
+        if (err instanceof ApiError && err.code === 'USER_EXISTS') {
+          throw new FlowError('An account already uses that recovery email. Sign in instead.');
+        }
+        throw err;
+      }
+    });
 
-    setLoading(true);
-    setError(null);
-    try {
-      await apiClient.completeSignup({
-        verificationToken,
-        handle: handle.trim().toLowerCase().replace(/^@/, ''),
-        displayName: displayName.trim(),
-        password,
-      });
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      goToStep(6);
-    } catch (err: any) {
-      setError(err?.message || 'Account registration failed.');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const openInbox = () =>
+    run(async () => {
+      if (!session) throw new FlowError('Your session was not created. Sign in with your new address.');
+      await apiClient.startSession(session);
+    });
 
-  // --------------------------------------------------------------------------
-  // Step 11: Sign In Mode Logic
-  // --------------------------------------------------------------------------
-  const handleLoginSubmit = async () => {
-    if (!loginIdentifier.trim()) {
-      setError('Please enter your email or sovereign handle.');
-      return;
-    }
-    if (!loginPassword) {
-      setError('Please enter your password.');
-      return;
-    }
+  const chip =
+    step === 'signin-password'
+      ? signinChip
+      : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
+        ? newAddress
+        : null;
 
-    setLoading(true);
-    setError(null);
-    try {
-      await apiClient.login(loginIdentifier.trim(), loginPassword);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      onComplete();
-    } catch (err: any) {
-      setError(err?.message || 'Invalid credentials. Please verify your handle and password.');
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // --------------------------------------------------------------------------
-  // Render Progress Indicator (Steps 2-9)
-  // --------------------------------------------------------------------------
-  const renderProgressBar = () => {
-    if (step < 2 || step > 9) return null;
-    const totalSubSteps = 8; // steps 2 through 9
-    const currentSubStep = step - 1;
-    const progressPercent = (currentSubStep / totalSubSteps) * 100;
-
-    return (
-      <View style={styles.progressBarBackground}>
-        <View style={[styles.progressBarFill, { width: `${progressPercent}%` }]} />
-      </View>
-    );
-  };
-
-  // --------------------------------------------------------------------------
-  // Screen 1: Welcome Splash
-  // --------------------------------------------------------------------------
-  const [providerSheetOpen, setProviderSheetOpen] = useState(false);
-
-  const renderWelcomeSplash = () => (
-    <View style={styles.splashContainer}>
-      <View style={styles.splashTop}>
-        <View style={styles.logoBadge}>
-          <Mail size={40} color={colors.accent} />
-        </View>
-
-        <Text style={styles.brandTitle}>Welcome to QuantMail</Text>
-        <Text style={styles.brandSubtitle}>Continue with a QuantMail account</Text>
-      </View>
-
-      <View style={styles.splashBottom}>
-        <TouchableOpacity
-          style={styles.pillButtonPrimary}
-          activeOpacity={0.85}
-          onPress={() => setProviderSheetOpen(true)}
-        >
-          <Text style={styles.pillButtonPrimaryText}>Get started</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.pillButtonOutline}
-          activeOpacity={0.8}
-          onPress={() => goToStep(11)}
-        >
-          <Text style={styles.pillButtonOutlineText}>Sign in</Text>
-        </TouchableOpacity>
-
-        <Text style={styles.termsNote}>
-          By continuing, you agree to the QuantMail Terms and Privacy Policy.
-        </Text>
-      </View>
-
-      <Modal
-        visible={providerSheetOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setProviderSheetOpen(false)}
-      >
-        <TouchableOpacity
-          style={styles.sheetBackdrop}
-          activeOpacity={1}
-          onPress={() => setProviderSheetOpen(false)}
-        />
-        <View style={[styles.sheet, { paddingBottom: insets.bottom + spacing.lg }]}>
-          <Text style={styles.sheetTitle}>Add an account</Text>
-          {[
-            { key: 'apple', label: 'Continue with Apple', icon: Globe, action: () => undefined },
-            { key: 'microsoft', label: 'Continue with Microsoft', icon: Server, action: () => undefined },
-            { key: 'passkey', label: 'Continue with Passkey', icon: Lock, action: () => undefined },
-            { key: 'sso', label: 'Continue with SSO', icon: Layers, action: () => undefined },
-            {
-              key: 'email',
-              label: 'Continue with Email',
-              icon: Mail,
-              action: () => {
-                setProviderSheetOpen(false);
-                goToStep(2);
-              },
-            },
-          ].map((item) => {
-            const Icon = item.icon;
-            return (
-              <TouchableOpacity
-                key={item.key}
-                style={styles.sheetRow}
-                activeOpacity={0.8}
-                onPress={item.action}
-              >
-                <Icon size={18} color={colors.text} />
-                <Text style={styles.sheetRowText}>{item.label}</Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </Modal>
-    </View>
+  const reveal = (
+    <TouchableOpacity
+      onPress={() => setShowPassword((v) => !v)}
+      accessibilityRole="button"
+      accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+      style={styles.trailing}
+    >
+      {showPassword ? <EyeOff size={20} color={colors.muted} /> : <Eye size={20} color={colors.muted} />}
+    </TouchableOpacity>
   );
-
-  // --------------------------------------------------------------------------
-  // Screen 2: Enter Email
-  // --------------------------------------------------------------------------
-  const renderEnterEmail = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner} keyboardShouldPersistTaps="handled">
-        <View style={styles.stepHeader}>
-          <View style={styles.stepIconWrap}>
-            <Mail size={28} color={colors.accent} />
-          </View>
-          <Text style={styles.stepTitle}>Continue with email</Text>
-          <Text style={styles.stepSubtitle}>
-            We'll email you a verification code to sign in to QuantMail.
-          </Text>
-        </View>
-
-        <View style={styles.inputCard}>
-          <Text style={styles.fieldLabel}>Existing Email Address</Text>
-          <TextInput
-            style={styles.textInput}
-            placeholder="alex@example.com"
-            placeholderTextColor={colors.muted}
-            value={email}
-            onChangeText={(txt: string) => {
-              setEmail(txt);
-              setError(null);
-            }}
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoFocus
-          />
-        </View>
-
-        {error && (
-          <View style={styles.errorAlert}>
-            <AlertCircle size={16} color={colors.danger} />
-            <Text style={styles.errorAlertText}>{error}</Text>
-          </View>
-        )}
-
-        <TouchableOpacity
-          style={[styles.pillButtonPrimary, loading && styles.buttonDisabled]}
-          onPress={handleEmailSubmit}
-          disabled={loading}
-          activeOpacity={0.85}
-        >
-          {loading ? (
-            <ActivityIndicator size="small" color={colors.textInverse} />
-          ) : (
-            <>
-              <Text style={styles.pillButtonPrimaryText}>Continue</Text>
-              <ArrowRight size={18} color={colors.textInverse} />
-            </>
-          )}
-        </TouchableOpacity>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Screen 3: 6-Digit Code Verification
-  // --------------------------------------------------------------------------
-  const renderVerificationCode = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner} keyboardShouldPersistTaps="handled">
-        <View style={styles.stepHeader}>
-          <View style={styles.stepIconWrap}>
-            <Lock size={28} color={colors.accent} />
-          </View>
-          <Text style={styles.stepTitle}>Verification code</Text>
-          <Text style={styles.stepSubtitle}>
-            Enter the 6-digit code sent to <Text style={styles.textHighlight}>{email}</Text>
-          </Text>
-        </View>
-
-        {/* 6 Code Boxes */}
-        <View style={styles.codeRow}>
-          {codeDigits.map((digit: string, idx: number) => (
-            <TextInput
-              key={idx}
-              ref={(ref: any) => {
-                codeRefs.current[idx] = ref;
-              }}
-              style={[styles.codeBox, digit !== '' && styles.codeBoxFilled]}
-              value={digit}
-              onChangeText={(val: string) => handleDigitChange(val, idx)}
-              onKeyPress={(e: any) => handleKeyPress(e, idx)}
-              keyboardType="number-pad"
-              maxLength={6}
-              textAlign="center"
-              selectTextOnFocus
-              autoFocus={idx === 0}
-            />
-          ))}
-        </View>
-
-        <TouchableOpacity style={styles.pasteButton} onPress={handlePasteCode}>
-          <Copy size={16} color={colors.accent} />
-          <Text style={styles.pasteButtonText}>Paste code from clipboard</Text>
-        </TouchableOpacity>
-
-        {error && (
-          <View style={styles.errorAlert}>
-            <AlertCircle size={16} color={colors.danger} />
-            <Text style={styles.errorAlertText}>{error}</Text>
-          </View>
-        )}
-
-        <TouchableOpacity
-          style={[styles.pillButtonPrimary, loading && styles.buttonDisabled]}
-          onPress={() => handleVerifyCode()}
-          disabled={loading}
-          activeOpacity={0.85}
-        >
-          {loading ? (
-            <ActivityIndicator size="small" color={colors.textInverse} />
-          ) : (
-            <>
-              <Text style={styles.pillButtonPrimaryText}>Verify Email</Text>
-              <ArrowRight size={18} color={colors.textInverse} />
-            </>
-          )}
-        </TouchableOpacity>
-
-        <View style={styles.resendRow}>
-          <Text style={styles.resendNoticeText}>Didn't receive the code?</Text>
-          {resendCountdown > 0 ? (
-            <Text style={styles.resendTimerText}>Resend in {resendCountdown}s</Text>
-          ) : (
-            <TouchableOpacity onPress={handleResendCode} disabled={loading}>
-              <Text style={styles.resendLinkText}>Resend code</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Screen 4: Claim Your Sovereign Handle
-  // --------------------------------------------------------------------------
-  const renderClaimHandle = () => {
-    const isAvail = handleStatus === 'available';
-    const isTaken = handleStatus === 'taken' || handleStatus === 'invalid';
-    const isChecking = handleStatus === 'checking';
-
-    return (
-      <View style={styles.stepContent}>
-        <ScrollView contentContainerStyle={styles.scrollInner} keyboardShouldPersistTaps="handled">
-          <View style={styles.stepHeader}>
-            <View style={styles.stepIconWrap}>
-              <Flame size={28} color={colors.secondaryAccent} />
-            </View>
-            <Text style={styles.stepTitle}>Claim your sovereign handle</Text>
-            <Text style={styles.stepSubtitle}>
-              Your permanent, censorship-resistant email identity on the QuantMail sovereign network.
-            </Text>
-          </View>
-
-          <View style={styles.handleCard}>
-            <Text style={styles.fieldLabel}>QuantMail Address</Text>
-            <View style={styles.handleInputRow}>
-              <TextInput
-                style={styles.handleInput}
-                placeholder="handle"
-                placeholderTextColor={colors.muted}
-                value={handle}
-                onChangeText={(txt: string) => {
-                  setHandle(txt.replace(/[^a-zA-Z0-9._-]/g, ''));
-                  setError(null);
-                }}
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoFocus
-              />
-              <Text style={styles.handleDomainSuffix}>.quantmail.in</Text>
-            </View>
-
-            {/* Handle Status Badge */}
-            <View style={styles.handleStatusContainer}>
-              {isChecking && (
-                <View style={styles.statusCheckingRow}>
-                  <ActivityIndicator size="small" color={colors.accent} />
-                  <Text style={styles.statusCheckingText}>Checking availability...</Text>
-                </View>
-              )}
-              {isAvail && (
-                <View style={styles.statusAvailableBadge}>
-                  <CheckCircle size={14} color={colors.success} />
-                  <Text style={styles.statusAvailableText}>Available</Text>
-                </View>
-              )}
-              {isTaken && (
-                <View style={styles.statusTakenBadge}>
-                  <XCircle size={14} color={colors.danger} />
-                  <Text style={styles.statusTakenText}>{handleMessage || 'Unavailable'}</Text>
-                </View>
-              )}
-            </View>
-          </View>
-
-          {error && (
-            <View style={styles.errorAlert}>
-              <AlertCircle size={16} color={colors.danger} />
-              <Text style={styles.errorAlertText}>{error}</Text>
-            </View>
-          )}
-
-          <TouchableOpacity
-            style={[
-              styles.pillButtonPrimary,
-              (!isAvail || handle.trim().length < 3) && styles.buttonDisabled,
-            ]}
-            onPress={handleContinueHandle}
-            disabled={!isAvail || handle.trim().length < 3}
-            activeOpacity={0.85}
-          >
-            <Text style={styles.pillButtonPrimaryText}>Claim {handle ? `@${handle}` : 'Handle'}</Text>
-            <ArrowRight size={18} color={colors.textInverse} />
-          </TouchableOpacity>
-        </ScrollView>
-      </View>
-    );
-  };
-
-  // --------------------------------------------------------------------------
-  // Screen 5: Name & Password
-  // --------------------------------------------------------------------------
-  const renderNameAndPassword = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner} keyboardShouldPersistTaps="handled">
-        <View style={styles.stepHeader}>
-          <View style={styles.stepIconWrap}>
-            <User size={28} color={colors.accent} />
-          </View>
-          <Text style={styles.stepTitle}>Setup your profile</Text>
-          <Text style={styles.stepSubtitle}>
-            Personalize your sovereign mailbox and secure your account.
-          </Text>
-        </View>
-
-        <View style={styles.inputCard}>
-          <Text style={styles.fieldLabel}>Full Display Name</Text>
-          <TextInput
-            style={styles.textInput}
-            placeholder="Alex Turing"
-            placeholderTextColor={colors.muted}
-            value={displayName}
-            onChangeText={(txt: string) => {
-              setDisplayName(txt);
-              setError(null);
-            }}
-            autoFocus
-          />
-
-          <View style={styles.inputDivider} />
-
-          <Text style={styles.fieldLabel}>Master Password</Text>
-          <View style={styles.passwordRow}>
-            <TextInput
-              style={[styles.textInput, { flex: 1, borderWidth: 0, paddingHorizontal: 0 }]}
-              placeholder="Minimum 8 characters"
-              placeholderTextColor={colors.muted}
-              value={password}
-              onChangeText={(txt: string) => {
-                setPassword(txt);
-                setError(null);
-              }}
-              secureTextEntry={!showPassword}
-              autoCapitalize="none"
-            />
-            <TouchableOpacity
-              onPress={() => setShowPassword(!showPassword)}
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            >
-              {showPassword ? (
-                <EyeOff size={18} color={colors.muted} />
-              ) : (
-                <Eye size={18} color={colors.muted} />
-              )}
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <View style={styles.securityPillRow}>
-          <ShieldCheck size={14} color={colors.security.legitimate} />
-          <Text style={styles.securityPillText}>
-            Protected with Argon2id and client-side AES-256-GCM
-          </Text>
-        </View>
-
-        {error && (
-          <View style={styles.errorAlert}>
-            <AlertCircle size={16} color={colors.danger} />
-            <Text style={styles.errorAlertText}>{error}</Text>
-          </View>
-        )}
-
-        <TouchableOpacity
-          style={[styles.pillButtonPrimary, loading && styles.buttonDisabled]}
-          onPress={handleProfileSubmit}
-          disabled={loading}
-          activeOpacity={0.85}
-        >
-          {loading ? (
-            <ActivityIndicator size="small" color={colors.textInverse} />
-          ) : (
-            <>
-              <Text style={styles.pillButtonPrimaryText}>Create Sovereign Account</Text>
-              <ArrowRight size={18} color={colors.textInverse} />
-            </>
-          )}
-        </TouchableOpacity>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Screen 6: Connect Secondary Accounts (Optional)
-  // --------------------------------------------------------------------------
-  const renderConnectSecondary = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner}>
-        <View style={styles.stepHeader}>
-          <View style={styles.stepIconWrap}>
-            <Layers size={28} color={colors.secondaryAccent} />
-          </View>
-          <Text style={styles.stepTitle}>Connect your mail accounts</Text>
-          <Text style={styles.stepSubtitle}>
-            Bring Gmail, Outlook, or IMAP mail into QuantMail so every mailbox lives in one place.
-          </Text>
-        </View>
-
-        <View style={styles.connectCardsList}>
-          {/* Google */}
-          <TouchableOpacity
-            style={[
-              styles.connectCard,
-              connectedSecondary.google && styles.connectCardSelected,
-            ]}
-            activeOpacity={0.8}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setConnectedSecondary((prev) => ({ ...prev, google: !prev.google }));
-            }}
-          >
-            <View style={styles.connectCardLeft}>
-              <View style={styles.providerIconBadge}>
-                <Mail size={20} color={colors.accent} />
-              </View>
-              <View>
-                <Text style={styles.connectCardTitle}>Google Workspace / Gmail</Text>
-                <Text style={styles.connectCardDesc}>OAuth 2.0 with zero storage leakage</Text>
-              </View>
-            </View>
-            <View
-              style={[
-                styles.checkboxRing,
-                connectedSecondary.google && styles.checkboxRingChecked,
-              ]}
-            >
-              {connectedSecondary.google && <Check size={14} color={colors.textInverse} />}
-            </View>
-          </TouchableOpacity>
-
-          {/* Microsoft */}
-          <TouchableOpacity
-            style={[
-              styles.connectCard,
-              connectedSecondary.microsoft && styles.connectCardSelected,
-            ]}
-            activeOpacity={0.8}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setConnectedSecondary((prev) => ({ ...prev, microsoft: !prev.microsoft }));
-            }}
-          >
-            <View style={styles.connectCardLeft}>
-              <View style={styles.providerIconBadge}>
-                <Globe size={20} color={colors.secondaryAccent} />
-              </View>
-              <View>
-                <Text style={styles.connectCardTitle}>Microsoft 365 / Outlook</Text>
-                <Text style={styles.connectCardDesc}>Corporate Exchange and Outlook sync</Text>
-              </View>
-            </View>
-            <View
-              style={[
-                styles.checkboxRing,
-                connectedSecondary.microsoft && styles.checkboxRingChecked,
-              ]}
-            >
-              {connectedSecondary.microsoft && <Check size={14} color={colors.textInverse} />}
-            </View>
-          </TouchableOpacity>
-
-          {/* Custom IMAP */}
-          <TouchableOpacity
-            style={[
-              styles.connectCard,
-              connectedSecondary.imap && styles.connectCardSelected,
-            ]}
-            activeOpacity={0.8}
-            onPress={() => {
-              Haptics.selectionAsync();
-              setConnectedSecondary((prev) => ({ ...prev, imap: !prev.imap }));
-            }}
-          >
-            <View style={styles.connectCardLeft}>
-              <View style={styles.providerIconBadge}>
-                <Server size={20} color={colors.muted} />
-              </View>
-              <View>
-                <Text style={styles.connectCardTitle}>Custom IMAP / SMTP</Text>
-                <Text style={styles.connectCardDesc}>Fastmail, ProtonBridge, or self-hosted</Text>
-              </View>
-            </View>
-            <View
-              style={[
-                styles.checkboxRing,
-                connectedSecondary.imap && styles.checkboxRingChecked,
-              ]}
-            >
-              {connectedSecondary.imap && <Check size={14} color={colors.textInverse} />}
-            </View>
-          </TouchableOpacity>
-        </View>
-
-        <TouchableOpacity
-          style={styles.pillButtonPrimary}
-          onPress={() => goToStep(7)}
-          activeOpacity={0.85}
-        >
-          <Text style={styles.pillButtonPrimaryText}>
-            {connectedSecondary.google || connectedSecondary.microsoft || connectedSecondary.imap
-              ? 'Connect & Continue'
-              : 'Skip for now, use my @quantmail.in mailbox'}
-          </Text>
-          <ArrowRight size={18} color={colors.textInverse} />
-        </TouchableOpacity>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Screen 7: Quanty AI Superpowers Tour
-  // --------------------------------------------------------------------------
-  const renderAiSuperpowers = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner}>
-        <View style={styles.stepHeader}>
-          <View style={[styles.stepIconWrap, { backgroundColor: colors.secondaryAccentSubtle }]}>
-            <Sparkles size={28} color={colors.secondaryAccent} />
-          </View>
-          <Text style={styles.stepTitle}>Quanty AI Superpowers</Text>
-          <Text style={styles.stepSubtitle}>
-            Privacy-first intelligent assistants that run on-device and in private enclaves.
-          </Text>
-        </View>
-
-        <View style={styles.superpowersList}>
-          {/* Card 1: Auto Categorization */}
-          <View style={styles.featureCard}>
-            <View style={styles.featureCardHeader}>
-              <Layers size={18} color={colors.accent} />
-              <Text style={styles.featureCardTitle}>Smart Auto-Categorization</Text>
-            </View>
-            <Text style={styles.featureCardDesc}>
-              Incoming mail automatically partitions into Focus channels with zero manual filtering.
-            </Text>
-            <View style={styles.demoCategoryChips}>
-              <View style={[styles.demoPill, { backgroundColor: colors.categories.PRIMARY }]}>
-                <Text style={styles.demoPillText}>Primary</Text>
-              </View>
-              <View style={[styles.demoPill, { backgroundColor: colors.categories.UPDATES }]}>
-                <Text style={styles.demoPillText}>Updates</Text>
-              </View>
-              <View style={[styles.demoPill, { backgroundColor: colors.categories.SOCIAL }]}>
-                <Text style={styles.demoPillText}>Social</Text>
-              </View>
-              <View style={[styles.demoPill, { backgroundColor: colors.categories.PROMOTIONS }]}>
-                <Text style={styles.demoPillText}>Promotions</Text>
-              </View>
-            </View>
-          </View>
-
-          {/* Card 2: 1-Tap Smart Reply */}
-          <View style={styles.featureCard}>
-            <View style={styles.featureCardHeader}>
-              <Zap size={18} color={colors.secondaryAccent} />
-              <Text style={styles.featureCardTitle}>1-Tap Smart Reply</Text>
-            </View>
-            <Text style={styles.featureCardDesc}>
-              Context-aware, sovereign draft predictions ready to send with a single touch.
-            </Text>
-            <View style={styles.demoSmartReplies}>
-              <View style={styles.replyChip}>
-                <Text style={styles.replyChipText}>Sounds great, let's connect Thursday</Text>
-              </View>
-              <View style={styles.replyChip}>
-                <Text style={styles.replyChipText}>Will review and send feedback today</Text>
-              </View>
-            </View>
-          </View>
-
-          {/* Card 3: 1x1 Pixel Tracker Shield */}
-          <View style={styles.featureCard}>
-            <View style={styles.featureCardHeader}>
-              <ShieldCheck size={18} color={colors.success} />
-              <Text style={styles.featureCardTitle}>1x1 Pixel Tracker Shield</Text>
-            </View>
-            <Text style={styles.featureCardDesc}>
-              Neutralizes spyware web beacons, tracking pixels, and unauthorized read-receipt pings.
-            </Text>
-            <View style={styles.shieldMetricRow}>
-              <ShieldCheck size={16} color={colors.success} />
-              <Text style={styles.shieldMetricText}>100% of spy pixels blocked automatically</Text>
-            </View>
-          </View>
-        </View>
-
-        <TouchableOpacity
-          style={styles.pillButtonPrimary}
-          onPress={() => goToStep(8)}
-          activeOpacity={0.85}
-        >
-          <Text style={styles.pillButtonPrimaryText}>Enable AI Superpowers</Text>
-          <ArrowRight size={18} color={colors.textInverse} />
-        </TouchableOpacity>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Screen 8: Notifications & Permissions
-  // --------------------------------------------------------------------------
-  const renderNotifications = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner}>
-        <View style={styles.stepHeader}>
-          <View style={[styles.stepIconWrap, { backgroundColor: colors.accentSubtle }]}>
-            <Bell size={28} color={colors.accent} />
-          </View>
-          <Text style={styles.stepTitle}>Enable push notifications</Text>
-          <Text style={styles.stepSubtitle}>
-            Get notified only for priority mail and VIP senders, so nothing important is missed.
-          </Text>
-        </View>
-
-        <View style={styles.permissionsCard}>
-          <View style={styles.permissionItem}>
-            <View style={styles.permissionIconCircle}>
-              <Mail size={18} color={colors.accent} />
-            </View>
-            <View style={styles.permissionDetails}>
-              <Text style={styles.permissionTitle}>Founder · Welcome to QuantMail</Text>
-              <Text style={styles.permissionDesc}>Your first message is waiting in your inbox.</Text>
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.permissionsCard}>
-          <View style={styles.permissionItem}>
-            <View style={styles.permissionIconCircle}>
-              <ShieldCheck size={18} color={colors.success} />
-            </View>
-            <View style={styles.permissionDetails}>
-              <Text style={styles.permissionTitle}>VIP Alerts Only</Text>
-              <Text style={styles.permissionDesc}>
-                Marketing newsletters and spam will never buzz your pocket.
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.permissionItem}>
-            <View style={styles.permissionIconCircle}>
-              <Lock size={18} color={colors.secondaryAccent} />
-            </View>
-            <View style={styles.permissionDetails}>
-              <Text style={styles.permissionTitle}>Zero Third-Party Relays</Text>
-              <Text style={styles.permissionDesc}>
-                Encrypted push payloads are sent directly to your device.
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.permissionItem}>
-            <View style={styles.permissionIconCircle}>
-              <Flame size={18} color={colors.accent} />
-            </View>
-            <View style={styles.permissionDetails}>
-              <Text style={styles.permissionTitle}>Custom Quiet Hours</Text>
-              <Text style={styles.permissionDesc}>
-                Silent mode respects your evening and weekend focus blocks.
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <TouchableOpacity
-          style={styles.pillButtonPrimary}
-          onPress={() => {
-            setNotificationsGranted(true);
-            goToStep(9);
-          }}
-          activeOpacity={0.85}
-        >
-          <Text style={styles.pillButtonPrimaryText}>Continue</Text>
-          <ArrowRight size={18} color={colors.textInverse} />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.pillButtonGhost}
-          onPress={() => goToStep(9)}
-          activeOpacity={0.7}
-        >
-          <Text style={styles.pillButtonGhostText}>Maybe Later</Text>
-        </TouchableOpacity>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Screen 9: Value Proposition Carousel
-  // --------------------------------------------------------------------------
-  const renderValueCarousel = () => {
-    const slides = [
-      {
-        icon: <Zap size={36} color={colors.accent} />,
-        title: 'Obsidian Fast',
-        badge: 'Sub-50ms Local Index',
-        description:
-          'Native SQLite FTS5 search engine delivers instant query matches through your entire email archive without network delay.',
-      },
-      {
-        icon: <ShieldCheck size={36} color={colors.success} />,
-        title: 'Zero Tracking',
-        badge: '100% Private',
-        description:
-          'No third-party trackers, no behavioral advertisement profiling, and zero data mining. Your inbox belongs solely to you.',
-      },
-      {
-        icon: <Lock size={36} color={colors.secondaryAccent} />,
-        title: 'Sovereign Encryption',
-        badge: 'RFC 5322 & DKIM',
-        description:
-          'Outgoing mail is DKIM-signed by QuantMail itself, with AES-256-GCM encryption for every stored credential.',
-      },
-    ];
-
-    const currentSlide = slides[carouselIndex];
-
-    return (
-      <View style={styles.stepContent}>
-        <View style={styles.carouselContainer}>
-          <View style={styles.carouselSlideCard}>
-            <View style={styles.carouselIconWrap}>{currentSlide.icon}</View>
-            <View style={styles.carouselBadge}>
-              <Text style={styles.carouselBadgeText}>{currentSlide.badge}</Text>
-            </View>
-            <Text style={styles.carouselTitle}>{currentSlide.title}</Text>
-            <Text style={styles.carouselDesc}>{currentSlide.description}</Text>
-          </View>
-
-          {/* Carousel Dot Indicators */}
-          <View style={styles.carouselDotsRow}>
-            {slides.map((_, i) => (
-              <TouchableOpacity
-                key={i}
-                onPress={() => {
-                  Haptics.selectionAsync();
-                  setCarouselIndex(i);
-                }}
-                style={[
-                  styles.carouselDot,
-                  carouselIndex === i && styles.carouselDotActive,
-                ]}
-              />
-            ))}
-          </View>
-        </View>
-
-        <View style={styles.carouselActions}>
-          <TouchableOpacity
-            style={styles.pillButtonPrimary}
-            onPress={() => {
-              if (carouselIndex < slides.length - 1) {
-                setCarouselIndex(carouselIndex + 1);
-                Haptics.selectionAsync();
-              } else {
-                goToStep(10);
-              }
-            }}
-            activeOpacity={0.85}
-          >
-            <Text style={styles.pillButtonPrimaryText}>
-              {carouselIndex < slides.length - 1 ? 'Next' : 'Continue'}
-            </Text>
-            <ArrowRight size={18} color={colors.textInverse} />
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  };
-
-  // --------------------------------------------------------------------------
-  // Screen 10: Ready / Drop into Inbox
-  // --------------------------------------------------------------------------
-  const renderReadyScreen = () => {
-    const sovereignHandle = handle.trim().toLowerCase().replace(/^@/, '') || 'user';
-    const emailAddress = `${sovereignHandle}@quantmail.in`;
-
-    return (
-      <View style={styles.splashContainer}>
-        <View style={styles.splashTop}>
-          <View style={[styles.logoBadge, { borderColor: colors.success }]}>
-            <CheckCircle size={44} color={colors.success} />
-          </View>
-
-          <Text style={styles.brandTitle}>You're all set, {displayName || 'Alex'}!</Text>
-          <Text style={styles.brandSubtitle}>
-            Your sovereign mailbox <Text style={styles.textHighlight}>{emailAddress}</Text> is ready.
-          </Text>
-
-          <View style={styles.readySpecsCard}>
-            <View style={styles.readySpecRow}>
-              <Text style={styles.readySpecLabel}>Mailbox Address</Text>
-              <Text style={styles.readySpecValue} numberOfLines={1}>
-                {emailAddress}
-              </Text>
-            </View>
-
-            <View style={styles.readySpecDivider} />
-
-            <View style={styles.readySpecRow}>
-              <Text style={styles.readySpecLabel}>Engine Protocol</Text>
-              <Text style={styles.readySpecValue}>QuantMail Sovereign SMTP</Text>
-            </View>
-
-            <View style={styles.readySpecDivider} />
-
-            <View style={styles.readySpecRow}>
-              <Text style={styles.readySpecLabel}>Credential Vault</Text>
-              <Text style={[styles.readySpecValue, { color: colors.success }]}>
-                AES-256-GCM Encrypted
-              </Text>
-            </View>
-
-            <View style={styles.readySpecDivider} />
-
-            <View style={styles.readySpecRow}>
-              <Text style={styles.readySpecLabel}>AI Assistant</Text>
-              <Text style={[styles.readySpecValue, { color: colors.secondaryAccent }]}>
-                Quanty AI Active
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.splashBottom}>
-          <TouchableOpacity
-            style={styles.pillButtonPrimary}
-            activeOpacity={0.85}
-            onPress={() => {
-              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-              onComplete();
-            }}
-          >
-            <Text style={styles.pillButtonPrimaryText}>Open My Mailbox</Text>
-            <ArrowRight size={18} color={colors.textInverse} />
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  };
-
-  // --------------------------------------------------------------------------
-  // Screen 11: Sign In Mode (for existing users)
-  // --------------------------------------------------------------------------
-  const renderSignInMode = () => (
-    <View style={styles.stepContent}>
-      <ScrollView contentContainerStyle={styles.scrollInner} keyboardShouldPersistTaps="handled">
-        <View style={styles.stepHeader}>
-          <View style={styles.stepIconWrap}>
-            <User size={28} color={colors.accent} />
-          </View>
-          <Text style={styles.stepTitle}>Welcome back</Text>
-          <Text style={styles.stepSubtitle}>
-            Sign in to your QuantMail sovereign account.
-          </Text>
-        </View>
-
-        <View style={styles.inputCard}>
-          <Text style={styles.fieldLabel}>Email or @handle</Text>
-          <TextInput
-            style={styles.textInput}
-            placeholder="alex@quantmail.in or alex"
-            placeholderTextColor={colors.muted}
-            value={loginIdentifier}
-            onChangeText={(txt: string) => {
-              setLoginIdentifier(txt);
-              setError(null);
-            }}
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoFocus
-          />
-
-          <View style={styles.inputDivider} />
-
-          <Text style={styles.fieldLabel}>Master Password</Text>
-          <View style={styles.passwordRow}>
-            <TextInput
-              style={[styles.textInput, { flex: 1, borderWidth: 0, paddingHorizontal: 0 }]}
-              placeholder="Enter your password"
-              placeholderTextColor={colors.muted}
-              value={loginPassword}
-              onChangeText={(txt: string) => {
-                setLoginPassword(txt);
-                setError(null);
-              }}
-              secureTextEntry={!showLoginPassword}
-              autoCapitalize="none"
-            />
-            <TouchableOpacity
-              onPress={() => setShowLoginPassword(!showLoginPassword)}
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            >
-              {showLoginPassword ? (
-                <EyeOff size={18} color={colors.muted} />
-              ) : (
-                <Eye size={18} color={colors.muted} />
-              )}
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {error && (
-          <View style={styles.errorAlert}>
-            <AlertCircle size={16} color={colors.danger} />
-            <Text style={styles.errorAlertText}>{error}</Text>
-          </View>
-        )}
-
-        <TouchableOpacity
-          style={[styles.pillButtonPrimary, loading && styles.buttonDisabled]}
-          onPress={handleLoginSubmit}
-          disabled={loading}
-          activeOpacity={0.85}
-        >
-          {loading ? (
-            <ActivityIndicator size="small" color={colors.textInverse} />
-          ) : (
-            <>
-              <Text style={styles.pillButtonPrimaryText}>Sign In</Text>
-              <ArrowRight size={18} color={colors.textInverse} />
-            </>
-          )}
-        </TouchableOpacity>
-
-        <View style={styles.resendRow}>
-          <Text style={styles.resendNoticeText}>Don't have an account?</Text>
-          <TouchableOpacity onPress={() => goToStep(2)}>
-            <Text style={styles.resendLinkText}>Create account</Text>
-          </TouchableOpacity>
-        </View>
-      </ScrollView>
-    </View>
-  );
-
-  // --------------------------------------------------------------------------
-  // Top Header Navigation Bar
-  // --------------------------------------------------------------------------
-  const showBackButton = step > 1 && step !== 10;
-  const handleBack = () => {
-    if (step === 11) {
-      goToStep(1);
-    } else if (step > 1) {
-      goToStep((step - 1) as OnboardingStep);
-    }
-  };
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-      {/* Top Header & Progress */}
-      {step !== 1 && (
-        <View style={styles.topNavigation}>
-          {showBackButton ? (
-            <TouchableOpacity
-              onPress={handleBack}
-              style={styles.backButton}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-            >
-              <ArrowLeft size={20} color={colors.text} />
-            </TouchableOpacity>
-          ) : (
-            <View style={{ width: 40 }} />
-          )}
+    <KeyboardAvoidingView
+      style={styles.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <View style={[styles.topbar, { paddingTop: insets.top + spacing.xs }]}>
+        <TouchableOpacity
+          onPress={back}
+          disabled={!previous}
+          accessibilityRole="button"
+          accessibilityLabel="Back"
+          style={[styles.iconBtn, !previous && styles.hidden]}
+        >
+          <ChevronLeft size={26} color={colors.text} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={() => setHelpOpen((open) => !open)}
+          accessibilityRole="button"
+          accessibilityLabel="Help"
+          style={styles.iconBtn}
+        >
+          <CircleHelp size={22} color={colors.text} />
+        </TouchableOpacity>
+      </View>
 
-          <View style={styles.topTitleBox}>
-            <Text style={styles.stepCounterText}>
-              {step === 11 ? 'Sign In' : `Step ${step} of 10`}
+      <ScrollView
+        contentContainerStyle={[styles.body, { paddingBottom: insets.bottom + spacing.xl }]}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.brand}>
+          <View style={styles.logo}>
+            <Mail size={16} color="#FFFFFF" />
+          </View>
+          <Text style={styles.wordmark}>QuantMail</Text>
+        </View>
+
+        {chip ? (
+          <View style={styles.chip}>
+            <Text style={styles.chipText} numberOfLines={1}>
+              {chip}
             </Text>
           </View>
+        ) : null}
 
-          <View style={{ width: 40 }} />
-        </View>
-      )}
+        {helpOpen ? (
+          <View style={styles.help} accessibilityRole="text">
+            <Text style={styles.helpText}>{HELP[step]}</Text>
+          </View>
+        ) : null}
 
-      {renderProgressBar()}
+        {step === 'welcome' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Welcome to QuantMail
+            </Text>
+            <Text style={styles.helper}>Private, fast email with your own @{QUANT_DOMAIN} address.</Text>
+            <View style={styles.stack}>
+              <Primary label="Create account" onPress={() => go('su-handle')} />
+              <Secondary label="Sign in" onPress={() => go('signin-id')} />
+            </View>
+          </>
+        ) : null}
 
-      {/* Screen Render Switch */}
-      {step === 1 && renderWelcomeSplash()}
-      {step === 2 && renderEnterEmail()}
-      {step === 3 && renderVerificationCode()}
-      {step === 4 && renderClaimHandle()}
-      {step === 5 && renderNameAndPassword()}
-      {step === 6 && renderConnectSecondary()}
-      {step === 7 && renderAiSuperpowers()}
-      {step === 8 && renderNotifications()}
-      {step === 9 && renderValueCarousel()}
-      {step === 10 && renderReadyScreen()}
-      {step === 11 && renderSignInMode()}
+        {step === 'signin-id' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Sign in
+            </Text>
+            <Field
+              label="Email or username"
+              value={identifier}
+              onChangeText={setIdentifier}
+              keyboardType="email-address"
+              textContentType="username"
+              autoComplete="username"
+              onSubmitEditing={submitSigninId}
+            />
+            <ErrorLine message={error} />
+            <LinkRow prefix="No account?" label="Create one!" onPress={() => go('su-handle')} />
+            <Primary label="Next" busy={busy} onPress={submitSigninId} />
+          </>
+        ) : null}
+
+        {step === 'signin-password' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Enter password
+            </Text>
+            <Field
+              label="Password"
+              value={loginPassword}
+              onChangeText={setLoginPassword}
+              secureTextEntry={!showPassword}
+              textContentType="password"
+              autoComplete="password"
+              trailing={reveal}
+              onSubmitEditing={() => void submitSigninPassword()}
+            />
+            <ErrorLine message={error} />
+            <Primary label="Sign in" busy={busy} onPress={() => void submitSigninPassword()} />
+          </>
+        ) : null}
+
+        {step === 'su-handle' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Create your address
+            </Text>
+            <Text style={styles.helper}>This is the email address people will use to reach you.</Text>
+            <Field
+              label="New email"
+              value={handle}
+              onChangeText={(value) => setHandle(value.replace(/\s/g, '').toLowerCase())}
+              suffix={`@${QUANT_DOMAIN}`}
+              autoComplete="off"
+              onSubmitEditing={() => void submitHandle()}
+            />
+            <ErrorLine message={error} />
+            <LinkRow prefix="Already have an account?" label="Sign in" onPress={() => go('signin-id')} />
+            <Primary label="Next" busy={busy} onPress={() => void submitHandle()} />
+          </>
+        ) : null}
+
+        {step === 'su-email' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Add a recovery email
+            </Text>
+            <Text style={styles.helper}>We'll send a code to this email to confirm it's you.</Text>
+            <Field
+              label="Recovery email"
+              value={recoveryEmail}
+              onChangeText={setRecoveryEmail}
+              keyboardType="email-address"
+              textContentType="emailAddress"
+              autoComplete="email"
+              onSubmitEditing={() => void sendCode()}
+            />
+            <ErrorLine message={error} />
+            <Primary label="Send code" busy={busy} onPress={() => void sendCode()} />
+          </>
+        ) : null}
+
+        {step === 'su-code' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Enter code
+            </Text>
+            <Text style={styles.helper}>
+              We sent a 6-digit code to <Text style={styles.strong}>{recoveryEmail.trim().toLowerCase()}</Text>.
+            </Text>
+            <Field
+              label="Code"
+              value={code}
+              onChangeText={(value) => setCode(value.replace(/\D/g, '').slice(0, 6))}
+              keyboardType="number-pad"
+              textContentType="oneTimeCode"
+              autoComplete="sms-otp"
+              maxLength={6}
+              code
+              onSubmitEditing={() => void submitCode()}
+            />
+            <ErrorLine message={error} />
+            <View style={styles.linkRow}>
+              {resendIn > 0 ? (
+                <Text style={styles.muted}>Resend code in {resendIn}s</Text>
+              ) : (
+                <TouchableOpacity onPress={() => void sendCode()} disabled={busy} accessibilityRole="button">
+                  <Text style={styles.link}>Resend code</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            <Primary label="Verify" busy={busy} disabled={code.length !== 6} onPress={() => void submitCode()} />
+          </>
+        ) : null}
+
+        {step === 'su-name' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              What's your name?
+            </Text>
+            <Text style={styles.helper}>This appears on mail you send.</Text>
+            <Field
+              label="First name"
+              value={firstName}
+              onChangeText={setFirstName}
+              autoCapitalize="words"
+              textContentType="givenName"
+              autoComplete="name-given"
+            />
+            <Field
+              label="Last name (optional)"
+              value={lastName}
+              onChangeText={setLastName}
+              autoCapitalize="words"
+              textContentType="familyName"
+              autoComplete="name-family"
+              autoFocus={false}
+              onSubmitEditing={submitName}
+            />
+            <ErrorLine message={error} />
+            <Primary label="Next" onPress={submitName} />
+          </>
+        ) : null}
+
+        {step === 'su-password' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Create a password
+            </Text>
+            <Text style={styles.helper}>Enter the password you would like to use with your account.</Text>
+            <Field
+              label="Create password"
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry={!showPassword}
+              textContentType="newPassword"
+              autoComplete="password-new"
+              trailing={reveal}
+              onSubmitEditing={() => void submitPassword()}
+            />
+            <Text style={styles.small}>At least {MIN_PASSWORD_LENGTH} characters.</Text>
+            <ErrorLine message={error} />
+            <Primary label="Create account" busy={busy} onPress={() => void submitPassword()} />
+          </>
+        ) : null}
+
+        {step === 'su-done' ? (
+          <>
+            <View style={styles.doneMark}>
+              <Check size={28} color={colors.success} />
+            </View>
+            <Text style={styles.h1} accessibilityRole="header">
+              You're all set
+            </Text>
+            <Text style={styles.helper}>
+              {firstName.trim() ? `${firstName.trim()}, your` : 'Your'} new address is ready. A welcome email is waiting in
+              your inbox.
+            </Text>
+            <ErrorLine message={error} />
+            <Primary label="Open inbox" busy={busy} onPress={() => void openInbox()} />
+          </>
+        ) : null}
+      </ScrollView>
+    </KeyboardAvoidingView>
+  );
+}
+
+interface FieldProps {
+  label: string;
+  value: string;
+  onChangeText: (value: string) => void;
+  secureTextEntry?: boolean;
+  keyboardType?: string;
+  textContentType?: string;
+  autoComplete?: string;
+  autoCapitalize?: 'none' | 'words';
+  autoFocus?: boolean;
+  maxLength?: number;
+  suffix?: string;
+  trailing?: React.ReactNode;
+  code?: boolean;
+  onSubmitEditing?: () => void;
+}
+
+function Field({ label, suffix, trailing, code, autoCapitalize = 'none', autoFocus = true, ...input }: FieldProps) {
+  const styles = useStyles();
+  const { colors } = useTheme();
+  const [focused, setFocused] = useState(false);
+  return (
+    <View style={styles.field}>
+      <Text style={[styles.fieldLabel, focused && styles.fieldLabelFocused]}>{label}</Text>
+      <View style={[styles.fieldBox, focused && styles.fieldBoxFocused]}>
+        <TextInput
+          {...input}
+          accessibilityLabel={label}
+          autoCapitalize={autoCapitalize}
+          autoCorrect={false}
+          spellCheck={false}
+          autoFocus={autoFocus}
+          returnKeyType="next"
+          placeholderTextColor={colors.muted}
+          selectionColor={colors.accent}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          style={[styles.input, code && styles.codeInput]}
+        />
+        {suffix ? <Text style={styles.suffix}>{suffix}</Text> : null}
+        {trailing}
+      </View>
     </View>
   );
 }
 
-// ============================================================================
-// Obsidian Stylesheet
-// ============================================================================
+function ErrorLine({ message }: { message: string | null }) {
+  const styles = useStyles();
+  if (!message) return null;
+  return (
+    <Text style={styles.error} accessibilityRole="alert" accessibilityLiveRegion="polite">
+      {message}
+    </Text>
+  );
+}
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.background,
-  },
-  sheetBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.6)',
-  },
-  sheet: {
-    backgroundColor: colors.surface,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    paddingHorizontal: spacing.xl,
-    paddingTop: spacing.lg,
-    borderTopWidth: 1,
-    borderColor: colors.border,
-  },
-  sheetTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.lg,
-    fontWeight: typography.fontWeights.bold,
-    marginBottom: spacing.md,
-  },
-  sheetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    paddingVertical: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  sheetRowText: {
-    color: colors.text,
-    fontSize: typography.fontSizes.md,
-  },
-  topNavigation: {
-    height: 48,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.base,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSubtle,
-  },
-  backButton: {
-    width: 40,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'flex-start',
-  },
-  topTitleBox: {
-    alignItems: 'center',
-  },
-  stepCounterText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
-    letterSpacing: typography.letterSpacing.wide,
-    textTransform: 'uppercase',
-  },
-  progressBarBackground: {
-    height: 2,
-    backgroundColor: colors.surface,
-    width: '100%',
-  },
-  progressBarFill: {
-    height: 2,
-    backgroundColor: colors.accent,
-  },
+function LinkRow({ prefix, label, onPress }: { prefix: string; label: string; onPress: () => void }) {
+  const styles = useStyles();
+  return (
+    <View style={styles.linkRow}>
+      <Text style={styles.muted}>{prefix} </Text>
+      <TouchableOpacity onPress={onPress} accessibilityRole="button">
+        <Text style={styles.link}>{label}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
 
-  // Splash Screen
-  splashContainer: {
-    flex: 1,
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.xl,
-    paddingTop: spacing.xxxl,
-    paddingBottom: spacing.xl,
-  },
-  splashTop: {
-    alignItems: 'center',
-  },
-  logoBadge: {
-    width: 88,
-    height: 88,
-    borderRadius: 24,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: spacing.xl,
-  },
-  logoOverlayIcon: {
-    position: 'absolute',
-    bottom: -6,
-    right: -6,
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radii.full,
-    padding: 6,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  brandTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.xxl,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.tight,
-    marginBottom: spacing.sm,
-    textAlign: 'center',
-  },
-  brandSubtitle: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.base,
-    lineHeight: typography.lineHeights.base,
-    textAlign: 'center',
-    maxWidth: 290,
-    marginBottom: spacing.xl,
-  },
-  heroFeatureRow: {
-    width: '100%',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.lg,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  heroFeatureItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  heroFeatureText: {
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  splashBottom: {
-    width: '100%',
-    gap: spacing.md,
-  },
-  termsNote: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-    textAlign: 'center',
-    lineHeight: typography.lineHeights.tiny,
-    marginTop: spacing.xs,
-  },
+function Primary({
+  label,
+  onPress,
+  busy = false,
+  disabled = false,
+}: {
+  label: string;
+  onPress: () => void;
+  busy?: boolean;
+  disabled?: boolean;
+}) {
+  const styles = useStyles();
+  const { colors } = useTheme();
+  const off = busy || disabled;
+  return (
+    <TouchableOpacity
+      onPress={onPress}
+      disabled={off}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: off, busy }}
+      activeOpacity={0.8}
+      style={[styles.primary, off && styles.primaryOff]}
+    >
+      {busy ? <ActivityIndicator size="small" color="#FFFFFF" /> : null}
+      <Text style={styles.primaryText}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
 
-  // Steps common
-  stepContent: {
-    flex: 1,
-  },
-  scrollInner: {
-    paddingHorizontal: spacing.xl,
-    paddingTop: spacing.xl,
-    paddingBottom: spacing.xxl,
-  },
-  stepHeader: {
-    marginBottom: spacing.xl,
-  },
-  stepIconWrap: {
-    width: 52,
-    height: 52,
-    borderRadius: radii.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: spacing.md,
-  },
-  stepTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.xl,
-    fontWeight: typography.fontWeights.bold,
-    letterSpacing: typography.letterSpacing.tight,
-    marginBottom: spacing.xs,
-  },
-  stepSubtitle: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    lineHeight: typography.lineHeights.sm,
-  },
-  textHighlight: {
-    color: colors.text,
-    fontWeight: typography.fontWeights.semibold,
-  },
+function Secondary({ label, onPress }: { label: string; onPress: () => void }) {
+  const styles = useStyles();
+  return (
+    <TouchableOpacity onPress={onPress} accessibilityRole="button" activeOpacity={0.7} style={styles.secondary}>
+      <Text style={styles.secondaryText}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
 
-  // Form Inputs
-  inputCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    padding: spacing.base,
-    marginBottom: spacing.lg,
-  },
-  fieldLabel: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
-    marginBottom: spacing.xs,
-    textTransform: 'uppercase',
-    letterSpacing: typography.letterSpacing.wide,
-  },
-  textInput: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md,
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-  },
-  inputDivider: {
-    height: 1,
-    backgroundColor: colors.borderSubtle,
-    marginVertical: spacing.md,
-  },
-  passwordRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.md,
-    paddingHorizontal: spacing.md,
-  },
-  securityPillRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginBottom: spacing.lg,
-  },
-  securityPillText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-  },
+const IOS = Platform.OS === 'ios';
+const buttonRadius = Platform.select({ ios: radii.md, android: radii.full, default: radii.md });
 
-  // Step 3: Code Boxes
-  codeRow: {
+const useStyles = makeStyles((c) => ({
+  root: { flex: 1, backgroundColor: c.background },
+  topbar: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    marginBottom: spacing.md,
-    gap: spacing.xs,
+    alignItems: 'center',
+    paddingHorizontal: spacing.sm,
   },
-  codeBox: {
-    flex: 1,
-    height: 56,
+  iconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  hidden: { opacity: 0 },
+  body: {
+    flexGrow: 1,
+    paddingHorizontal: spacing.xl,
+    paddingTop: spacing.base,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginBottom: spacing.xl },
+  logo: {
+    width: 28,
+    height: 28,
     borderRadius: radii.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    color: colors.text,
-    fontSize: 22,
-    fontWeight: '700',
-    fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
-  },
-  codeBoxFilled: {
-    borderColor: colors.accent,
-    backgroundColor: colors.surfaceElevated,
-  },
-  pasteButton: {
-    flexDirection: 'row',
+    backgroundColor: c.accent,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: spacing.xs,
-    paddingVertical: spacing.sm,
-    marginBottom: spacing.lg,
   },
-  pasteButtonText: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  resendRow: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginTop: spacing.lg,
-    gap: spacing.xs,
-  },
-  resendNoticeText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-  },
-  resendTimerText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  resendLinkText: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
-
-  // Step 4: Handle Selection
-  handleCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    padding: spacing.base,
-    marginBottom: spacing.lg,
-  },
-  handleInputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.md,
-    paddingHorizontal: spacing.md,
-  },
-  handleInput: {
-    flex: 1,
-    paddingVertical: spacing.md,
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  handleDomainSuffix: {
-    color: colors.secondaryAccent,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  handleStatusContainer: {
-    marginTop: spacing.sm,
-    minHeight: 24,
-    justifyContent: 'center',
-  },
-  statusCheckingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  statusCheckingText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-  },
-  statusAvailableBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
+  wordmark: { color: c.text, fontSize: typography.fontSizes.md, fontWeight: typography.fontWeights.semibold },
+  chip: {
     alignSelf: 'flex-start',
-    backgroundColor: colors.successSubtle,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xxs,
+    maxWidth: '100%',
+    borderWidth: 1,
+    borderColor: c.border,
     borderRadius: radii.full,
-  },
-  statusAvailableText: {
-    color: colors.success,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.bold,
-  },
-  statusTakenBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    alignSelf: 'flex-start',
-    backgroundColor: colors.dangerSubtle,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xxs,
-    borderRadius: radii.full,
-  },
-  statusTakenText: {
-    color: colors.danger,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
-  },
-
-  // Step 6: Secondary Accounts
-  connectCardsList: {
-    gap: spacing.sm,
-    marginBottom: spacing.xl,
-  },
-  connectCard: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    padding: spacing.base,
-  },
-  connectCardSelected: {
-    borderColor: colors.accent,
-    backgroundColor: colors.surfaceElevated,
-  },
-  connectCardLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    flex: 1,
-  },
-  providerIconBadge: {
-    width: 40,
-    height: 40,
-    borderRadius: radii.md,
-    backgroundColor: colors.surfaceElevated,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  connectCardTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  connectCardDesc: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    marginTop: 2,
-  },
-  checkboxRing: {
-    width: 22,
-    height: 22,
-    borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.border,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  checkboxRingChecked: {
-    backgroundColor: colors.accent,
-    borderColor: colors.accent,
-  },
-
-  // Step 7: Superpowers
-  superpowersList: {
-    gap: spacing.md,
-    marginBottom: spacing.xl,
-  },
-  featureCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    padding: spacing.base,
-  },
-  featureCardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginBottom: spacing.xs,
-  },
-  featureCardTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  featureCardDesc: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    lineHeight: typography.lineHeights.xs,
-    marginBottom: spacing.sm,
-  },
-  demoCategoryChips: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  demoPill: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xxs,
-    borderRadius: radii.xs,
-  },
-  demoPillText: {
-    color: colors.textInverse,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-  },
-  demoSmartReplies: {
-    gap: spacing.xs,
-  },
-  replyChip: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.md,
     paddingVertical: spacing.xs,
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: spacing.md,
+    marginBottom: spacing.base,
   },
-  replyChipText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.xs,
-  },
-  shieldMetricRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  shieldMetricText: {
-    color: colors.success,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.medium,
-  },
-
-  // Step 8: Permissions
-  permissionsCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
+  chipText: { color: c.text, fontSize: typography.fontSizes.sm },
+  help: {
+    backgroundColor: c.surface,
     borderRadius: radii.lg,
     padding: spacing.base,
-    gap: spacing.lg,
-    marginBottom: spacing.xl,
+    marginBottom: spacing.base,
   },
-  permissionItem: {
-    flexDirection: 'row',
-    gap: spacing.md,
-    alignItems: 'flex-start',
+  helpText: { color: c.textSecondary, fontSize: typography.fontSizes.sm, lineHeight: 19 },
+  h1: {
+    color: c.text,
+    fontSize: IOS ? typography.fontSizes.xxl : typography.fontSizes.xl,
+    fontWeight: IOS ? typography.fontWeights.bold : typography.fontWeights.regular,
+    marginBottom: spacing.sm,
   },
-  permissionIconCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  permissionDetails: {
-    flex: 1,
-  },
-  permissionTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  permissionDesc: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    lineHeight: typography.lineHeights.xs,
-    marginTop: 2,
-  },
-
-  // Step 9: Carousel
-  carouselContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: spacing.xl,
-  },
-  carouselSlideCard: {
-    width: '100%',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.xxl,
-    padding: spacing.xl,
-    alignItems: 'center',
-  },
-  carouselIconWrap: {
-    width: 72,
-    height: 72,
-    borderRadius: 20,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    justifyContent: 'center',
-    alignItems: 'center',
+  helper: {
+    color: c.textSecondary,
+    fontSize: typography.fontSizes.base,
+    lineHeight: 21,
     marginBottom: spacing.lg,
   },
-  carouselBadge: {
-    backgroundColor: colors.accentSubtle,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xxs,
-    borderRadius: radii.full,
-    marginBottom: spacing.sm,
-  },
-  carouselBadgeText: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.xs,
-    fontWeight: typography.fontWeights.bold,
-  },
-  carouselTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.xxl,
-    fontWeight: typography.fontWeights.bold,
-    marginBottom: spacing.sm,
-    textAlign: 'center',
-  },
-  carouselDesc: {
-    color: colors.muted,
+  strong: { color: c.text, fontWeight: typography.fontWeights.semibold },
+  stack: { gap: spacing.md, marginTop: spacing.xl },
+  field: { marginBottom: spacing.base },
+  fieldLabel: {
+    color: c.textSecondary,
     fontSize: typography.fontSizes.sm,
-    lineHeight: typography.lineHeights.base,
-    textAlign: 'center',
+    marginBottom: spacing.xs,
   },
-  carouselDotsRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.xl,
-  },
-  carouselDot: {
-    width: 8,
-    height: 8,
-    borderRadius: radii.full,
-    backgroundColor: colors.border,
-  },
-  carouselDotActive: {
-    width: 24,
-    backgroundColor: colors.accent,
-  },
-  carouselActions: {
-    paddingHorizontal: spacing.xl,
-    paddingBottom: spacing.xl,
-  },
-
-  // Step 10: Ready Specs
-  readySpecsCard: {
-    width: '100%',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.lg,
-    padding: spacing.base,
-  },
-  readySpecRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  readySpecLabel: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-  },
-  readySpecValue: {
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  readySpecDivider: {
-    height: 1,
-    backgroundColor: colors.borderSubtle,
-    marginVertical: spacing.sm,
-  },
-
-  // Buttons & Alerts
-  pillButtonPrimary: {
-    backgroundColor: colors.text,
+  fieldLabelFocused: { color: c.accent },
+  fieldBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.base,
-    paddingHorizontal: spacing.xl,
-    borderRadius: radii.full,
-    gap: spacing.sm,
+    minHeight: 52,
+    paddingHorizontal: spacing.md,
+    borderRadius: IOS ? radii.lg : radii.sm,
+    backgroundColor: IOS ? c.surface : 'transparent',
+    borderWidth: IOS ? 1 : 1.5,
+    borderColor: IOS ? c.surface : c.border,
   },
-  pillButtonPrimaryText: {
-    color: colors.textInverse,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.bold,
-  },
-  pillButtonOutline: {
-    backgroundColor: 'transparent',
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.base,
-    paddingHorizontal: spacing.xl,
-    borderRadius: radii.full,
-  },
-  pillButtonOutlineText: {
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  pillButtonGhost: {
-    backgroundColor: 'transparent',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.md,
-    marginTop: spacing.xs,
-  },
-  pillButtonGhostText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  buttonDisabled: {
-    opacity: 0.4,
-  },
-  errorAlert: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.dangerSubtle,
-    borderWidth: 1,
-    borderColor: colors.danger,
-    borderRadius: radii.md,
-    padding: spacing.md,
-    marginBottom: spacing.md,
-  },
-  errorAlertText: {
-    color: colors.danger,
-    fontSize: typography.fontSizes.sm,
+  fieldBoxFocused: { borderColor: c.accent, borderWidth: 2 },
+  input: {
     flex: 1,
+    color: c.text,
+    fontSize: typography.fontSizes.md,
+    paddingVertical: spacing.md,
   },
-});
+  codeInput: { letterSpacing: 8, fontSize: typography.fontSizes.lg },
+  suffix: { color: c.textSecondary, fontSize: typography.fontSizes.md, marginLeft: spacing.xs },
+  trailing: { paddingLeft: spacing.sm },
+  error: { color: c.danger, fontSize: typography.fontSizes.sm, lineHeight: 19, marginBottom: spacing.md },
+  linkRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginBottom: spacing.lg },
+  link: { color: c.accent, fontSize: typography.fontSizes.base, fontWeight: typography.fontWeights.medium },
+  muted: { color: c.muted, fontSize: typography.fontSizes.base },
+  small: { color: c.muted, fontSize: typography.fontSizes.sm, marginTop: -spacing.sm, marginBottom: spacing.base },
+  primary: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 50,
+    borderRadius: buttonRadius,
+    backgroundColor: c.accent,
+    marginTop: spacing.sm,
+  },
+  primaryOff: { opacity: 0.5 },
+  primaryText: {
+    // White on the accent fill in both themes (dark textInverse is black).
+    color: '#FFFFFF',
+    fontSize: typography.fontSizes.md,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  secondary: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 50,
+    borderRadius: buttonRadius,
+    borderWidth: 1,
+    borderColor: c.border,
+  },
+  secondaryText: { color: c.text, fontSize: typography.fontSizes.md, fontWeight: typography.fontWeights.semibold },
+  doneMark: {
+    width: 56,
+    height: 56,
+    borderRadius: radii.full,
+    backgroundColor: c.successSubtle,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: spacing.lg,
+  },
+}));

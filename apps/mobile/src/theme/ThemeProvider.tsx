@@ -149,6 +149,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }): Reac
 
   const applyRemote = useCallback(async () => {
     try {
+      // Signed out: /v1/prefs would only 401. onAuthChange re-runs this after sign-in.
+      if (!(await storage.getAuthToken())) return;
       const remote = await fetchPrefs();
       const next: ThemePrefs = {
         theme: isThemePref(remote.theme) ? remote.theme : 'system',

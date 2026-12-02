@@ -41,6 +41,13 @@ declare module '@quant-os/quant-mail' {
   export const sanitizeHtmlForEmail: (html: string, options?: any) => { html: string; safeHtml?: string; text?: string; blockedImages?: number; blockedTrackersCount?: number };
 }
 
+declare module '@quant-os/quant-mail/src/html-sanitizer' {
+  export const sanitizeMailHtml: (
+    html: string,
+    options?: { blockRemoteImages?: boolean },
+  ) => { safeHtml: string; blockedTrackersCount: number; html?: string; blockedImages?: number };
+}
+
 declare module 'react-native' {
   export const View: any;
   export const Text: any;
@@ -57,6 +64,10 @@ declare module 'react-native' {
     select: <T>(specifics: { ios?: T; android?: T; web?: T; default?: T }) => T;
   };
   export const ActivityIndicator: any;
+  export const KeyboardAvoidingView: any;
+  export const BackHandler: {
+    addEventListener: (event: 'hardwareBackPress', handler: () => boolean) => { remove: () => void };
+  };
   export const RefreshControl: any;
   export const Modal: any;
   export const Alert: {
@@ -99,6 +110,10 @@ declare module '@react-navigation/bottom-tabs' {
     Screen: any;
     Group: any;
   };
+}
+
+declare module 'expo' {
+  export function registerRootComponent(component: (...args: any[]) => any): void;
 }
 
 declare module 'expo-status-bar' {
@@ -205,4 +220,8 @@ declare module 'lucide-react-native' {
   export const Tag: any;
   export const Briefcase: any;
   export const Phone: any;
+  export const ChevronLeft: any;
+  export const CircleHelp: any;
+  export const Eye: any;
+  export const EyeOff: any;
 }

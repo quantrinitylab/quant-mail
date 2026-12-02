@@ -227,7 +227,9 @@ export const SettingsScreen: React.FC = () => {
   const notificationPrefs = normalizeNotificationPrefs(prefs.notifications);
   const undoSeconds = typeof prefs.undoSendSeconds === 'number' ? prefs.undoSendSeconds : DEFAULT_UNDO_SECONDS;
   const displayName = profile?.displayName || activeAccount?.displayName || 'QuantMail';
-  const primaryEmail = profile?.email || activeAccount?.email || '';
+  // user.email is the recovery address; the mailbox address is the account (or handle@quantmail.in).
+  const primaryEmail =
+    activeAccount?.email || (profile?.handle ? `${profile.handle}@quantmail.in` : '') || profile?.email || '';
 
   // --------------------------------------------------------------------------
   // Accounts

@@ -115,7 +115,8 @@ export interface AuthSessionResponse {
 
 export class ApiClient {
   private customBaseUrl: string | null = null;
-  private ownerId: string = 'default-owner';
+  // Empty until a real session is restored; the server then scopes requests to the token's owner.
+  private ownerId: string = '';
   private apiKey: string | null = null;
   private authToken: string | null = null;
   private timeoutMs: number = 15000;
@@ -205,7 +206,7 @@ export class ApiClient {
 
     // Append ownerId as default query param if not set
     const params = {
-      ownerId: this.ownerId,
+      ...(this.ownerId ? { ownerId: this.ownerId } : {}),
       ...(options.params || {}),
     };
 
@@ -215,12 +216,13 @@ export class ApiClient {
       }
     }
 
-    const effectiveToken = this.authToken || (await storage.getAuthToken()) || this.apiKey;
+    const sessionToken = this.authToken || (await storage.getAuthToken());
+    const effectiveToken = sessionToken || this.apiKey;
 
     const headers: Record<string, string> = {
       'Accept': 'application/json',
       'Content-Type': 'application/json',
-      'x-quant-owner-id': this.ownerId,
+      ...(this.ownerId ? { 'x-quant-owner-id': this.ownerId } : {}),
       ...(effectiveToken ? { 'Authorization': `Bearer ${effectiveToken}` } : {}),
       ...(options.headers || {}),
     };
@@ -254,6 +256,11 @@ export class ApiClient {
           (typeof errBody.error === 'string' ? errBody.error : undefined) ||
           `HTTP ${response.status} ${response.statusText}`;
         const code = nested?.code || errBody.code || `HTTP_${response.status}`;
+        // A rejected session token ends the session everywhere: clearing storage notifies
+        // the root navigator, which returns to sign-in. Login failures carry no token.
+        if (response.status === 401 && sessionToken && endpoint !== '/v1/auth/login') {
+          await this.clearSession();
+        }
         throw new ApiError(message, response.status, code);
       }
 
@@ -604,22 +611,10 @@ export class ApiClient {
    * Initiates account signup by sending a 6-digit verification code to the target email.
    */
   async startSignup(email: string): Promise<{ success: boolean; message?: string }> {
-    const trimmed = email.trim().toLowerCase();
-    try {
-      return await this.request<{ success: boolean; message?: string }>('/v1/auth/signup/start', {
-        method: 'POST',
-        body: { email: trimmed },
-      });
-    } catch (err: any) {
-      if (
-        err?.message?.includes('404') ||
-        err?.message?.includes('Network request failed') ||
-        err?.message?.includes('Failed to fetch')
-      ) {
-        return { success: true, message: `Verification code sent to ${trimmed}` };
-      }
-      throw err;
-    }
+    return this.request<{ success: boolean; message?: string }>('/v1/auth/signup/start', {
+      method: 'POST',
+      body: { email: email.trim().toLowerCase() },
+    });
   }
 
   /**
@@ -629,72 +624,29 @@ export class ApiClient {
     email: string,
     code: string
   ): Promise<{ success: boolean; verificationToken: string; message?: string }> {
-    const trimmed = email.trim().toLowerCase();
-    const cleanCode = code.trim();
-    try {
-      return await this.request<{ success: boolean; verificationToken: string; message?: string }>(
-        '/v1/auth/signup/verify',
-        {
-          method: 'POST',
-          body: { email: trimmed, code: cleanCode },
-        }
-      );
-    } catch (err: any) {
-      if (
-        err?.message?.includes('404') ||
-        err?.message?.includes('Network request failed') ||
-        err?.message?.includes('Failed to fetch')
-      ) {
-        if (cleanCode.length === 6) {
-          return {
-            success: true,
-            verificationToken: `qm_verify_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            message: 'Email successfully verified',
-          };
-        }
-        throw new Error('Please enter a valid 6-digit verification code.');
+    return this.request<{ success: boolean; verificationToken: string; message?: string }>(
+      '/v1/auth/signup/verify',
+      {
+        method: 'POST',
+        body: { email: email.trim().toLowerCase(), code: code.trim() },
       }
-      throw err;
-    }
+    );
   }
 
   /**
    * Performs debounced handle availability checks for the sovereign @quantmail.in domain.
    */
   async checkHandle(handle: string): Promise<{ available: boolean; handle: string; message?: string }> {
-    const clean = handle.trim().toLowerCase().replace(/^@/, '');
-    if (!clean || clean.length < 3) {
-      return { available: false, handle: clean, message: 'Handle must be at least 3 characters.' };
-    }
-
-    const reserved = ['admin', 'root', 'quantmail', 'support', 'help', 'security', 'billing', 'postmaster', 'official'];
-    if (reserved.includes(clean)) {
-      return { available: false, handle: clean, message: 'This handle is reserved.' };
-    }
-
-    const validChars = /^[a-zA-Z0-9._-]+$/;
-    if (!validChars.test(clean)) {
-      return { available: false, handle: clean, message: 'Handles can only contain letters, numbers, and dashes.' };
-    }
-
-    try {
-      return await this.request<{ available: boolean; handle: string; message?: string }>(
-        '/v1/auth/handles/check',
-        {
-          method: 'POST',
-          body: { handle: clean },
-        }
-      );
-    } catch (err: any) {
-      if (
-        err?.message?.includes('404') ||
-        err?.message?.includes('Network request failed') ||
-        err?.message?.includes('Failed to fetch')
-      ) {
-        return { available: true, handle: clean, message: 'Handle is available' };
-      }
-      throw err;
-    }
+    // Format rules are checked by the caller; the server decides availability and reserved names.
+    const clean = handle.trim().toLowerCase().replace(/^@/, '').replace(/@quantmail\.in$/, '');
+    const res = await this.request<{ available: boolean; handle: string }>('/v1/auth/check-handle', {
+      params: { handle: clean },
+    });
+    return {
+      available: res.available === true,
+      handle: clean,
+      message: res.available ? undefined : `${clean}@quantmail.in is already taken.`,
+    };
   }
 
   /**
@@ -706,152 +658,101 @@ export class ApiClient {
     displayName: string;
     password?: string;
   }): Promise<AuthSessionResponse> {
-    const cleanHandle = params.handle.trim().toLowerCase().replace(/^@/, '');
-    const sovereignEmail = `${cleanHandle}@quantmail.in`;
-
-    let res: AuthSessionResponse;
-    try {
-      res = await this.request<AuthSessionResponse>('/v1/auth/signup/complete', {
-        method: 'POST',
-        body: {
-          verificationToken: params.verificationToken,
-          handle: cleanHandle,
-          displayName: params.displayName.trim(),
-          password: params.password,
-        },
-      });
-    } catch (err: any) {
-      if (
-        err?.message?.includes('404') ||
-        err?.message?.includes('Network request failed') ||
-        err?.message?.includes('Failed to fetch')
-      ) {
-        const userId = `usr_${Date.now()}`;
-        res = {
-          success: true,
-          token: `qm_sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
-          user: {
-            id: userId,
-            handle: cleanHandle,
-            email: sovereignEmail,
-            displayName: params.displayName.trim(),
-            createdAt: new Date().toISOString(),
-          },
-        };
-      } else {
-        throw err;
-      }
+    const res = await this.request<AuthSessionResponse>('/v1/auth/signup/complete', {
+      method: 'POST',
+      body: {
+        verificationToken: params.verificationToken,
+        handle: params.handle.trim().toLowerCase().replace(/^@/, ''),
+        displayName: params.displayName.trim(),
+        password: params.password,
+      },
+    });
+    if (!res?.token || !res.user?.id) {
+      throw new Error('Account creation failed. The server did not return a session.');
     }
+    // Not stored yet: the "You're all set" page calls startSession when the user opens the inbox.
+    return res;
+  }
 
-    if (res.token) {
-      this.setAuthToken(res.token);
-      await storage.setAuthToken(res.token);
+  /** Stores a session returned by completeSignup. */
+  startSession(res: AuthSessionResponse): Promise<AuthSessionResponse> {
+    return this.persistSession(res, res.account ? [res.account] : []);
+  }
+
+  /**
+   * Signs in an existing user with a @quantmail.in address, handle or recovery email.
+   */
+  async login(identifier: string, password: string): Promise<AuthSessionResponse> {
+    const res = await this.request<AuthSessionResponse & { accounts?: Account[] }>('/v1/auth/login', {
+      method: 'POST',
+      body: { identifier: identifier.trim().toLowerCase(), password },
+    });
+    return this.persistSession(res, res.accounts ?? []);
+  }
+
+  /**
+   * Stores a server-issued session. The token is written last because storage
+   * notifies auth listeners, which move the app into the mailbox.
+   */
+  private async persistSession(res: AuthSessionResponse, accounts: Account[]): Promise<AuthSessionResponse> {
+    if (!res?.token || !res.user?.id) {
+      throw new Error('Sign-in failed. The server did not return a session.');
     }
-    if (res.user) {
-      this.setOwnerId(res.user.id);
-      await storage.setUserProfile(res.user);
-    }
-
-    // Provision default sovereign account in storage
-    const sovereignAccount: Account = res.account || {
-      accountId: `acc_${cleanHandle}_${Date.now()}`,
-      ownerId: res.user.id,
-      provider: 'QUANT_MOX',
-      email: sovereignEmail,
-      displayName: params.displayName.trim(),
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    const existingAccounts = await storage.getAccounts();
-    const updatedAccounts = [sovereignAccount, ...existingAccounts.filter((a) => a.email !== sovereignEmail)];
-    await storage.saveAccounts(updatedAccounts);
-    await storage.setActiveAccountId(sovereignAccount.accountId);
-
+    this.setAuthToken(res.token);
+    this.setOwnerId(res.user.id);
+    await storage.setUserProfile(res.user);
+    await storage.saveAccounts(accounts);
+    await storage.setActiveAccountId(accounts[0]?.accountId ?? null);
+    await storage.setAuthToken(res.token);
     return res;
   }
 
   /**
-   * Signs in an existing user with email or @handle, authenticating the session.
+   * Restores the stored session by asking the server who the token belongs to.
+   * Returns null when there is no token or the server rejected it (the session is cleared).
+   * Throws on network failure so the caller can decide to keep the cached session.
    */
-  async login(identifier: string, password?: string): Promise<AuthSessionResponse> {
-    const cleanId = identifier.trim().toLowerCase();
-    const isEmail = cleanId.includes('@');
-    const handle = isEmail ? cleanId.split('@')[0] : cleanId.replace(/^@/, '');
-    const email = isEmail ? cleanId : `${handle}@quantmail.in`;
-
-    let res: AuthSessionResponse;
-    try {
-      res = await this.request<AuthSessionResponse>('/v1/auth/login', {
-        method: 'POST',
-        body: { identifier: cleanId, password },
-      });
-    } catch (err: any) {
-      if (
-        err?.message?.includes('404') ||
-        err?.message?.includes('Network request failed') ||
-        err?.message?.includes('Failed to fetch')
-      ) {
-        const userId = `usr_${Date.now()}`;
-        res = {
-          success: true,
-          token: `qm_sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
-          user: {
-            id: userId,
-            handle,
-            email,
-            displayName: handle.charAt(0).toUpperCase() + handle.slice(1),
-            createdAt: new Date().toISOString(),
-          },
-        };
-      } else {
-        throw err;
-      }
-    }
-
-    if (res.token) {
-      this.setAuthToken(res.token);
-      await storage.setAuthToken(res.token);
-    }
-    if (res.user) {
-      this.setOwnerId(res.user.id);
-      await storage.setUserProfile(res.user);
-    }
-
-    const sovereignAccount: Account = res.account || {
-      accountId: `acc_${handle}_${Date.now()}`,
-      ownerId: res.user.id,
-      provider: 'QUANT_MOX',
-      email,
-      displayName: res.user.displayName || handle,
-      status: 'ACTIVE',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    const existingAccounts = await storage.getAccounts();
-    const updatedAccounts = [sovereignAccount, ...existingAccounts.filter((a) => a.email !== email)];
-    await storage.saveAccounts(updatedAccounts);
-    await storage.setActiveAccountId(sovereignAccount.accountId);
-
-    return res;
-  }
-
-  /**
-   * Retrieves current authenticated user profile.
-   */
-  async getMe(): Promise<UserProfile | null> {
+  async restoreSession(): Promise<UserProfile | null> {
+    const token = await this.getAuthToken();
+    if (!token) return null;
     try {
       const res = await this.request<{ user: UserProfile }>('/v1/auth/me');
-      if (res?.user) {
-        await storage.setUserProfile(res.user);
-        return res.user;
+      if (!res?.user?.id) {
+        await this.clearSession();
+        return null;
       }
-    } catch {
-      // Fallback to local profile
+      this.setOwnerId(res.user.id);
+      await storage.setUserProfile(res.user);
+      return res.user;
+    } catch (err) {
+      if (isApiError(err) && (err.status === 401 || err.status === 403)) {
+        await this.clearSession();
+        return null;
+      }
+      const cached = await storage.getUserProfile<UserProfile>();
+      if (cached?.id) this.setOwnerId(cached.id);
+      throw err;
     }
-    return storage.getUserProfile<UserProfile>();
+  }
+
+  /** Clears every trace of the local session. Auth listeners receive `null`. */
+  async clearSession(): Promise<void> {
+    this.authToken = null;
+    this.ownerId = '';
+    await storage.removeUserProfile();
+    await storage.saveAccounts([]);
+    await storage.setActiveAccountId(null);
+    await storage.removeAuthToken();
+  }
+
+  /**
+   * Retrieves the current authenticated user profile from the server.
+   */
+  async getMe(): Promise<UserProfile> {
+    const res = await this.request<{ user: UserProfile }>('/v1/auth/me');
+    if (!res?.user) throw new Error('Could not load your profile.');
+    await storage.setUserProfile(res.user);
+    return res.user;
   }
 }
 

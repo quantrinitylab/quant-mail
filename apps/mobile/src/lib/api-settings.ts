@@ -261,45 +261,21 @@ export async function disconnectAccount(accountId: string): Promise<void> {
 // Auth (no mock fallbacks)
 // ============================================================================
 
-async function persistSession(res: AuthSessionResponse): Promise<AuthSessionResponse> {
-  if (!res?.token || !res.user) {
-    throw new Error(res?.message || 'Sign-in failed. The server did not return a session.');
-  }
-  apiClient.setAuthToken(res.token);
-  apiClient.setOwnerId(res.user.id);
-  await storage.setUserProfile(res.user);
-  if (res.account) {
-    const existing = await storage.getAccounts();
-    await storage.saveAccounts([res.account, ...existing.filter((a) => a.accountId !== res.account!.accountId)]);
-    await storage.setActiveAccountId(res.account.accountId);
-  }
-  // Written last: storage notifies auth listeners, which navigate into the app.
-  await storage.setAuthToken(res.token);
-  return res;
-}
+// One implementation lives on apiClient; these wrappers keep the settings module API stable.
 
 export async function startSignup(email: string): Promise<{ success: boolean; message?: string }> {
-  return apiClient.call<{ success: boolean; message?: string }>('/v1/auth/signup/start', {
-    method: 'POST',
-    body: { email: email.trim().toLowerCase() },
-  });
+  return apiClient.startSignup(email);
 }
 
 export async function verifySignup(
   email: string,
   code: string
 ): Promise<{ success: boolean; verificationToken: string; message?: string }> {
-  return apiClient.call<{ success: boolean; verificationToken: string; message?: string }>('/v1/auth/signup/verify', {
-    method: 'POST',
-    body: { email: email.trim().toLowerCase(), code: code.trim() },
-  });
+  return apiClient.verifySignup(email, code);
 }
 
 export async function checkHandle(handle: string): Promise<{ available: boolean; handle: string; message?: string }> {
-  return apiClient.call<{ available: boolean; handle: string; message?: string }>('/v1/auth/handles/check', {
-    method: 'POST',
-    body: { handle: handle.trim().toLowerCase().replace(/^@/, '') },
-  });
+  return apiClient.checkHandle(handle);
 }
 
 export async function completeSignup(params: {
@@ -308,31 +284,16 @@ export async function completeSignup(params: {
   displayName: string;
   password?: string;
 }): Promise<AuthSessionResponse> {
-  const res = await apiClient.call<AuthSessionResponse>('/v1/auth/signup/complete', {
-    method: 'POST',
-    body: {
-      verificationToken: params.verificationToken,
-      handle: params.handle.trim().toLowerCase().replace(/^@/, ''),
-      displayName: params.displayName.trim(),
-      password: params.password,
-    },
-  });
-  return persistSession(res);
+  // Returns the session without storing it; call apiClient.startSession to enter the app.
+  return apiClient.completeSignup(params);
 }
 
-export async function login(identifier: string, password?: string): Promise<AuthSessionResponse> {
-  const res = await apiClient.call<AuthSessionResponse>('/v1/auth/login', {
-    method: 'POST',
-    body: { identifier: identifier.trim().toLowerCase(), password },
-  });
-  return persistSession(res);
+export async function login(identifier: string, password: string): Promise<AuthSessionResponse> {
+  return apiClient.login(identifier, password);
 }
 
 export async function fetchMe(): Promise<UserProfile> {
-  const res = await apiClient.call<{ user: UserProfile }>('/v1/auth/me');
-  if (!res?.user) throw new Error('Could not load your profile.');
-  await storage.setUserProfile(res.user);
-  return res.user;
+  return apiClient.getMe();
 }
 
 /** POST /v1/auth/logout revokes the token server-side; local session is cleared either way. */
@@ -345,12 +306,9 @@ export async function logout(): Promise<{ revoked: boolean; error?: string }> {
     revoked = false;
     error = err instanceof Error ? err.message : String(err);
   }
-  apiClient.setAuthToken(null);
-  await storage.removeUserProfile();
-  await storage.saveAccounts([]);
-  await storage.setActiveAccountId(null);
   await storage.removeItem(PREFS_CACHE_KEY);
-  await storage.removeAuthToken();
+  // Clears token, owner, profile and accounts; auth listeners return to sign-in.
+  await apiClient.clearSession();
   return { revoked, error };
 }
 

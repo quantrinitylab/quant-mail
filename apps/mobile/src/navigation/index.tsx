@@ -40,7 +40,7 @@ import {
 } from 'lucide-react-native';
 
 import { colors } from '../theme/colors';
-import { spacing, radii, typography, buttonStyles, cardStyles } from '../theme/spacing';
+import { spacing, radii, typography, buttonStyles } from '../theme/spacing';
 import {
   Thread,
   Message,
@@ -511,171 +511,6 @@ export function SearchScreen() {
         />
       )}
     </View>
-  );
-}
-
-// ============================================================================
-// Screen 4: Settings
-// ============================================================================
-
-export function SettingsScreen() {
-  const navigation = useNavigation<any>();
-  const [serverUrl, setServerUrl] = useState('');
-  const [ownerId, setOwnerId] = useState('');
-  const [healthStatus, setHealthStatus] = useState<string>('Unchecked');
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [userProfile, setUserProfile] = useState<any>(null);
-
-  useEffect(() => {
-    (async () => {
-      const url = await apiClient.getBaseUrl();
-      setServerUrl(url);
-      setOwnerId(apiClient.getOwnerId());
-      const [accs, prof] = await Promise.all([
-        storage.getAccounts(),
-        storage.getUserProfile(),
-      ]);
-      setAccounts(accs);
-      setUserProfile(prof);
-    })();
-  }, []);
-
-  const testConnection = async () => {
-    try {
-      const res = await apiClient.checkHealth();
-      setHealthStatus(`Connected: ${res.status} (v${res.version})`);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    } catch (err: any) {
-      setHealthStatus(`Error: ${err.message}`);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    }
-  };
-
-  const saveSettings = async () => {
-    apiClient.setBaseUrl(serverUrl);
-    apiClient.setOwnerId(ownerId);
-    await storage.setCustomServerUrl(serverUrl);
-    Alert.alert('Settings Saved', 'Backend endpoint updated successfully');
-  };
-
-  const handleSignOut = () => {
-    Alert.alert(
-      'Sign Out',
-      'Are you sure you want to sign out of QuantMail? Your local session token will be removed.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Sign Out',
-          style: 'destructive',
-          onPress: async () => {
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-            apiClient.setAuthToken(null);
-            await storage.removeAuthToken();
-            await storage.removeUserProfile();
-          },
-        },
-      ]
-    );
-  };
-
-  return (
-    <ScrollView style={styles.screenContainer} contentContainerStyle={styles.settingsContent}>
-      <View style={styles.settingsSection}>
-        <Text style={styles.sectionHeader}>Session & Identity</Text>
-        <View style={styles.itemCard}>
-          <View style={styles.itemCardHeader}>
-            <View style={styles.keyTitleBox}>
-              <User size={16} color={colors.accent} />
-              <Text style={styles.itemName}>
-                {userProfile?.displayName || (accounts[0] ? accounts[0].displayName : 'QuantMail User')}
-              </Text>
-            </View>
-            <View style={styles.sovereignBadge}>
-              <Text style={styles.sovereignBadgeText}>Sovereign</Text>
-            </View>
-          </View>
-          <Text style={styles.itemMetaText}>
-            {userProfile?.email || (accounts[0] ? accounts[0].email : 'Connected')}
-          </Text>
-          <TouchableOpacity
-            style={styles.signOutButton}
-            onPress={handleSignOut}
-            activeOpacity={0.8}
-          >
-            <Text style={styles.signOutButtonText}>Sign Out</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      <View style={styles.settingsSection}>
-        <Text style={styles.sectionHeader}>Endpoint Configuration</Text>
-        <Text style={styles.inputLabel}>Backend Server URL</Text>
-        <TextInput
-          style={styles.formInput}
-          value={serverUrl}
-          onChangeText={setServerUrl}
-          placeholder="http://localhost:4200 or https://quantmail.in"
-          placeholderTextColor={colors.muted}
-          autoCapitalize="none"
-        />
-
-        <Text style={styles.inputLabel}>Owner ID</Text>
-        <TextInput
-          style={styles.formInput}
-          value={ownerId}
-          onChangeText={setOwnerId}
-          placeholder="default-owner"
-          placeholderTextColor={colors.muted}
-          autoCapitalize="none"
-        />
-
-        <View style={styles.buttonRow}>
-          <TouchableOpacity style={[buttonStyles.secondary, { flex: 1 }]} onPress={testConnection}>
-            <Text style={styles.buttonText}>Ping Health</Text>
-          </TouchableOpacity>
-          <View style={{ width: spacing.md }} />
-          <TouchableOpacity style={[buttonStyles.primary, { flex: 1 }]} onPress={saveSettings}>
-            <Text style={styles.buttonText}>Save URL</Text>
-          </TouchableOpacity>
-        </View>
-
-        <Text style={styles.healthStatusText}>Status: {healthStatus}</Text>
-      </View>
-
-      <View style={styles.settingsSection}>
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionHeader}>Connected Accounts</Text>
-          <TouchableOpacity onPress={() => navigation.navigate('AccountConnect')}>
-            <Text style={styles.linkText}>Add Account</Text>
-          </TouchableOpacity>
-        </View>
-
-        {accounts.length === 0 ? (
-          <Text style={styles.emptyNotice}>No accounts linked. Connect Mox or IMAP.</Text>
-        ) : (
-          accounts.map((acc) => (
-            <View key={acc.accountId} style={styles.itemCard}>
-              <View style={styles.itemCardHeader}>
-                <Text style={styles.itemName}>{acc.displayName || acc.email}</Text>
-                <Text style={styles.providerBadge}>{acc.provider}</Text>
-              </View>
-              <Text style={styles.itemMetaText}>{acc.email}</Text>
-            </View>
-          ))
-        )}
-      </View>
-
-      <View style={styles.settingsSection}>
-        <Text style={styles.sectionHeader}>Security & Architecture</Text>
-        <View style={cardStyles.obsidian}>
-          <Text style={styles.aboutTitle}>QuantMail Sovereign Engine</Text>
-          <Text style={styles.aboutText}>
-            Built with strict RFC 5322 Threading, Mox WebAPI high-speed delivery, AES-256-GCM
-            multi-account credential encryption, and real-time phishing analysis.
-          </Text>
-        </View>
-      </View>
-    </ScrollView>
   );
 }
 
@@ -1200,11 +1035,17 @@ export function RootNavigator() {
 
   useEffect(() => {
     let isMounted = true;
-    storage.getAuthToken().then((token) => {
-      if (isMounted) {
-        setIsAuthenticated(!!token);
-      }
-    });
+    // Trust a stored token only after the server confirms it. A rejected token is
+    // cleared by restoreSession; a network failure keeps the cached session (offline).
+    apiClient
+      .restoreSession()
+      .then((user) => {
+        if (isMounted) setIsAuthenticated(!!user);
+      })
+      .catch(async () => {
+        const token = await storage.getAuthToken();
+        if (isMounted) setIsAuthenticated(!!token);
+      });
 
     const unsubscribe = storage.onAuthChange((token) => {
       if (isMounted) {
@@ -1227,7 +1068,8 @@ export function RootNavigator() {
   }
 
   if (!isAuthenticated) {
-    return <OnboardingScreen onComplete={() => setIsAuthenticated(true)} />;
+    // Storing a session token notifies onAuthChange above, which switches to the app.
+    return <OnboardingScreen />;
   }
 
   return (
@@ -1661,42 +1503,6 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.semibold,
   },
-  sectionHeader: {
-    color: colors.text,
-    fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.bold,
-    marginTop: spacing.base,
-    marginBottom: spacing.sm,
-  },
-  emptyNotice: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    fontStyle: 'italic',
-  },
-  itemCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    borderRadius: radii.md,
-    padding: spacing.md,
-    marginBottom: spacing.sm,
-  },
-  itemCardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  keyTitleBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    flex: 1,
-  },
-  itemName: {
-    color: colors.text,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
   revokeButton: {
     paddingVertical: spacing.xxs,
     paddingHorizontal: spacing.sm,
@@ -1712,11 +1518,6 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
     marginTop: spacing.xs,
-  },
-  itemMetaText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.tiny,
-    marginTop: spacing.xxs,
   },
   verifyButton: {
     paddingHorizontal: spacing.sm,
@@ -1770,52 +1571,18 @@ const styles = StyleSheet.create({
     fontSize: typography.fontSizes.tiny,
     flex: 1,
   },
-  settingsContent: {
-    padding: spacing.base,
-  },
-  settingsSection: {
-    marginBottom: spacing.xl,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
+  sectionHeader: {
+    color: colors.text,
+    fontSize: typography.fontSizes.md,
+    fontWeight: typography.fontWeights.bold,
+    marginTop: spacing.base,
+    marginBottom: spacing.sm,
   },
   inputLabel: {
     color: colors.textSecondary,
     fontSize: typography.fontSizes.xs,
     marginTop: spacing.sm,
     marginBottom: spacing.xs,
-  },
-  buttonRow: {
-    flexDirection: 'row',
-    marginTop: spacing.md,
-  },
-  healthStatusText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.xs,
-    marginTop: spacing.sm,
-  },
-  linkText: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.medium,
-  },
-  providerBadge: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
-  },
-  aboutTitle: {
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.bold,
-    marginBottom: spacing.xs,
-  },
-  aboutText: {
-    color: colors.muted,
-    fontSize: typography.fontSizes.sm,
-    lineHeight: typography.lineHeights.sm,
   },
   detailHeader: {
     flexDirection: 'row',
@@ -2015,31 +1782,5 @@ const styles = StyleSheet.create({
   loadingCenter: {
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  signOutButton: {
-    marginTop: spacing.md,
-    backgroundColor: colors.dangerSubtle,
-    borderWidth: 1,
-    borderColor: colors.danger,
-    borderRadius: radii.md,
-    paddingVertical: spacing.sm,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  signOutButtonText: {
-    color: colors.danger,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  sovereignBadge: {
-    backgroundColor: colors.accentSubtle,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xxs,
-    borderRadius: radii.full,
-  },
-  sovereignBadgeText: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.tiny,
-    fontWeight: typography.fontWeights.bold,
   },
 });

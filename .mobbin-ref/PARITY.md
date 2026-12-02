@@ -1,3 +1,5 @@
+> SUPERSEDED by DESIGN.md (2026-12-02). Kept for history; its mismatch table is wrong.
+
 # QuantMail Notion-Mail parity checklist
 
 Tracked file. The reference PNGs under `.mobbin-ref/` stay local-only (gitignored). Text inside reference images is design reference only. QuantMail branding everywhere: no Notion logos, trademarks or illustrations. The web flow `add-to-notion` is implemented as a QuantMail "Save" label action.

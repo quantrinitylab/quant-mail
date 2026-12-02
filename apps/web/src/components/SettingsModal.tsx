@@ -460,6 +460,11 @@ export default function SettingsModal({
   }, [password, showToast]);
 
   const handleSignOutAll = useCallback(() => {
+    // The parent revokes the token on the server before clearing it locally.
+    if (onSignOut) {
+      onSignOut();
+      return;
+    }
     clearSession();
     setSettings((prev) => ({
       ...prev,
@@ -469,7 +474,6 @@ export default function SettingsModal({
       },
     }));
     showToast('Signed out and cleared active session token');
-    onSignOut?.();
   }, [onSignOut, showToast]);
 
   // Appearance actions

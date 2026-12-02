@@ -463,6 +463,39 @@ a:hover {
   color: var(--text);
 }
 
+/* Rail avatar popover: the only account menu when the sidebar is hidden. */
+.account-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+}
+
+.account-list-rail {
+  position: absolute;
+  left: calc(100% + 8px);
+  bottom: 0;
+  z-index: 61;
+  width: 260px;
+  box-shadow: var(--shadow-lg);
+}
+
+.account-list-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 8px 10px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border-soft);
+  min-width: 0;
+}
+
+.account-list-head .account-name,
+.account-list-head .account-addr {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .nav-scroll {
   flex: 1;
   overflow-y: auto;

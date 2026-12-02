@@ -15,6 +15,7 @@ __pycache__/
 Thumbs.db
 *.tsbuildinfo
 # Third-party design reference captures (Mobbin); local-only, never commit.
-# Only the parity checklist is tracked.
+# Only the design spec and the old parity checklist are tracked.
 .mobbin-ref/*
 !.mobbin-ref/PARITY.md
+!.mobbin-ref/DESIGN.md

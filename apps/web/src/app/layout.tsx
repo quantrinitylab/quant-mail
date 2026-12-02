@@ -4,6 +4,7 @@ import '../styles/mail.css';
 import '../styles/thread.css';
 import '../styles/compose.css';
 import '../styles/settings.css';
+import '../styles/auth.css';
 
 export const metadata: Metadata = {
   title: 'QuantMail - Sovereign Email',

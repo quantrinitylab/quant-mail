@@ -9,7 +9,8 @@ import {
   FileEdit,
   Flag,
   Inbox,
-  Lock,
+  Loader2,
+  LogOut,
   Mail,
   MessagesSquare,
   PanelLeft,
@@ -32,6 +33,8 @@ import {
   ApiError,
   connectAccount,
   createDraft,
+  UNAUTHORIZED_EVENT,
+  getMe,
   getThread,
   hydrateIdentity,
   listAccounts,
@@ -82,7 +85,8 @@ import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from
 const PAGE_SIZE = 50;
 
 type MailDialog = { kind: 'label' } | { kind: 'view' } | null;
-import OnboardingModal from './OnboardingModal';
+import AuthFlow from './AuthFlow';
+import { logout } from '@/lib/api-settings';
 import SettingsModal from './SettingsModal';
 import ThreadView, { type NotifyKind } from './ThreadView';
 
@@ -173,9 +177,12 @@ function replySubject(subject: string): string {
 }
 
 export default function MailApp() {
+  // Data effects run only while a server-validated session exists.
   const [identityReady, setIdentityReady] = useState(false);
-  const [owner, setOwner] = useState('founder-1');
-  const [ownerDraft, setOwnerDraft] = useState('founder-1');
+  const [authState, setAuthState] = useState<'checking' | 'anon' | 'authed'>('checking');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [owner, setOwner] = useState('');
+  const [userName, setUserName] = useState('');
   const [view, setView] = useState<View>('mail');
 
   const [folderKey, setFolderKey] = useState<FolderKey>('INBOX');
@@ -211,9 +218,8 @@ export default function MailApp() {
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [activeAccountId, setActiveAccount] = useState<string | undefined>(undefined);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [railMenuOpen, setRailMenuOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
-  const [showOnboarding, setShowOnboarding] = useState(false);
-  const [onboardingScreen, setOnboardingScreen] = useState(1);
 
   const [counts, setCounts] = useState<{ inboxUnread: number; flagged: number }>({ inboxUnread: 0, flagged: 0 });
 
@@ -239,16 +245,75 @@ export default function MailApp() {
     }, 3800);
   }, []);
 
-  useEffect(() => {
-    const identity = hydrateIdentity();
-    setOwner(identity.ownerId);
-    setOwnerDraft(identity.ownerId);
-    setActiveAccount(identity.accountId);
-    setIdentityReady(true);
-    if (!identity.sessionToken) {
-      setShowOnboarding(true);
-    }
+  const resetMailboxState = useCallback(() => {
+    setIdentityReady(false);
+    setOwner('');
+    setUserName('');
+    setAccounts([]);
+    setActiveAccount(undefined);
+    setThreads([]);
+    setDrafts([]);
+    setLabels([]);
+    setViews([]);
+    setSelectedId(null);
+    setThread(null);
+    setReaderOpen(false);
+    setAccountMenuOpen(false);
+    setRailMenuOpen(false);
+    setSettingsOpen(false);
+    setComposeOpen(false);
+    setConnectOpen(false);
+    setCounts({ inboxUnread: 0, flagged: 0 });
   }, []);
+
+  // Sign-in gate. A stored token is trusted only after /v1/auth/me accepts it;
+  // without one the user sees AuthFlow and no mailbox request is made.
+  useEffect(() => {
+    let cancelled = false;
+    const identity = hydrateIdentity();
+    if (!identity.sessionToken) {
+      setAuthState('anon');
+      return;
+    }
+    getMe()
+      .then(({ user }) => {
+        if (cancelled) return;
+        if (!user) {
+          setAuthNotice('Your session ended. Sign in again.');
+          setAuthState('anon');
+          return;
+        }
+        const raw = user as typeof user & { displayName?: string };
+        const nextOwner = user.id || user.handle || identity.ownerId;
+        setOwnerId(nextOwner);
+        setOwner(nextOwner);
+        setUserName(raw.displayName || user.name || user.handle);
+        setActiveAccount(identity.accountId);
+        setAuthState('authed');
+        setIdentityReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Network or server error: keep the stored session and let the mailbox show its own errors.
+        setOwner(identity.ownerId);
+        setActiveAccount(identity.accountId);
+        setAuthState('authed');
+        setIdentityReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      resetMailboxState();
+      setAuthNotice('Your session ended. Sign in again.');
+      setAuthState('anon');
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [resetMailboxState]);
 
   const refreshAccounts = useCallback(async () => {
     try {
@@ -418,22 +483,31 @@ export default function MailApp() {
     void refreshAccounts();
   }, [refreshAccounts, refreshCounts]);
 
-  const handleOnboardingComplete = useCallback(
+  const handleAuthenticated = useCallback(
     (session: AuthSession) => {
-      setShowOnboarding(false);
       const newOwner = session.user.id || session.user.handle;
       setOwner(newOwner);
-      setOwnerDraft(newOwner);
       setOwnerId(newOwner);
+      setUserName(session.user.name);
       if (session.account) {
         setActiveAccount(session.account.accountId);
         setActiveAccountId(session.account.accountId);
       }
-      notify(`Welcome to QuantMail, ${session.user.name}!`, 'ok');
+      setAuthNotice(null);
+      setAuthState('authed');
+      setIdentityReady(true);
+      notify(`Signed in as ${session.account?.email || session.user.name}`, 'ok');
       reloadAll();
     },
     [notify, reloadAll],
   );
+
+  const signOut = useCallback(async () => {
+    await logout();
+    resetMailboxState();
+    setAuthNotice(null);
+    setAuthState('anon');
+  }, [resetMailboxState]);
 
   const openThread = useCallback(
     async (item: MailThreadSummary) => {
@@ -765,16 +839,6 @@ export default function MailApp() {
     setReaderOpen(false);
   }, []);
 
-  const commitOwner = useCallback(() => {
-    const next = ownerDraft.trim();
-    if (!next || next === owner) return;
-    setOwnerId(next);
-    setOwner(next);
-    setSelectedId(null);
-    setThread(null);
-    notify(`Owner scope: ${next}`, 'info');
-  }, [notify, owner, ownerDraft]);
-
   const commands = useMemo(
     () => [
       { id: 'compose', label: 'Compose new message', hint: 'c', icon: Plus, run: () => openCompose(null) },
@@ -1008,6 +1072,84 @@ export default function MailApp() {
         : folder.label;
   const listSubtitle = activeLabel ? 'label' : activeView ? 'view' : category ? 'category' : folder.short;
 
+  // One account menu, opened from the sidebar switcher or the rail avatar.
+  const renderAccountMenu = (variant: 'nav' | 'rail' = 'nav') => (
+    <div
+      className={`account-list${variant === 'rail' ? ' account-list-rail' : ''}`}
+      role="menu"
+      aria-label="Accounts"
+    >
+      {variant === 'rail' ? (
+        <div className="account-list-head">
+          <span className="account-name">{userName || activeAccount?.displayName || 'Signed in'}</span>
+          <span className="account-addr">{activeAccount?.email || defaultFrom}</span>
+        </div>
+      ) : null}
+      {accounts.length === 0 ? (
+        <span className="account-option" style={{ cursor: 'default' }}>
+          No accounts connected
+        </span>
+      ) : (
+        accounts.map((account) => (
+          <button
+            key={account.accountId}
+            type="button"
+            role="menuitemradio"
+            aria-checked={account.accountId === activeAccountId}
+            aria-selected={account.accountId === activeAccountId}
+            className="account-option"
+            onClick={() => {
+              setAccountMenuOpen(false);
+              setRailMenuOpen(false);
+              handleAccountSelect(account);
+            }}
+          >
+            <span className="nav-dot" style={{ background: account.badgeColor || 'var(--accent)' }} aria-hidden />
+            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{account.email}</span>
+          </button>
+        ))
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        className="account-option"
+        onClick={() => {
+          setAccountMenuOpen(false);
+          setRailMenuOpen(false);
+          setConnectOpen(true);
+        }}
+      >
+        <Plus size={13} aria-hidden />
+        <span>Add account</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="account-option"
+        onClick={() => {
+          setAccountMenuOpen(false);
+          setRailMenuOpen(false);
+          void signOut();
+        }}
+      >
+        <LogOut size={13} aria-hidden />
+        <span>Sign out</span>
+      </button>
+    </div>
+  );
+
+  if (authState === 'checking') {
+    return (
+      <div className="auth-page" style={{ alignItems: 'center', justifyContent: 'center' }} aria-busy="true">
+        <Loader2 size={24} className="auth-spin" aria-label="Loading" />
+      </div>
+    );
+  }
+
+  if (authState === 'anon') {
+    return <AuthFlow onAuthenticated={handleAuthenticated} notice={authNotice} />;
+  }
+
   return (
     <div
       className={`app${readerOpen ? ' reader-open' : ''}${sidebarHidden ? ' nav-hidden' : ''}`}
@@ -1075,7 +1217,7 @@ export default function MailApp() {
             </button>
           </div>
         </div>
-        <div className="rail-bottom">
+        <div className="rail-bottom" style={{ position: 'relative' }}>
           <button
             type="button"
             className="rail-btn"
@@ -1090,14 +1232,23 @@ export default function MailApp() {
             type="button"
             className="avatar mox"
             onClick={() => {
-              setOnboardingScreen(1);
-              setShowOnboarding(true);
+              setAccountMenuOpen(false);
+              setRailMenuOpen((open) => !open);
             }}
-            title={`Account: ${owner} - Click to switch or create account`}
+            title={`${userName || activeAccount?.email || 'Account'} - Accounts`}
+            aria-label="Accounts"
+            aria-haspopup="menu"
+            aria-expanded={railMenuOpen}
             style={{ cursor: 'pointer', border: 'none', background: 'transparent', padding: 0 }}
           >
             {avatarLabel}
           </button>
+          {railMenuOpen ? (
+            <>
+              <div className="account-menu-scrim" onClick={() => setRailMenuOpen(false)} aria-hidden />
+              {renderAccountMenu('rail')}
+            </>
+          ) : null}
         </div>
       </nav>
 
@@ -1124,66 +1275,7 @@ export default function MailApp() {
             <ChevronDown size={14} aria-hidden style={{ color: 'var(--dim)' }} />
           </button>
 
-          {accountMenuOpen ? (
-            <div className="account-list" role="listbox" aria-label="Accounts">
-              {accounts.length === 0 ? (
-                <span className="account-option" style={{ cursor: 'default' }}>
-                  No accounts connected
-                </span>
-              ) : (
-                accounts.map((account) => (
-                  <button
-                    key={account.accountId}
-                    type="button"
-                    role="option"
-                    aria-selected={account.accountId === activeAccountId}
-                    className="account-option"
-                    onClick={() => handleAccountSelect(account)}
-                  >
-                    <span className={`nav-dot`} style={{ background: account.badgeColor || 'var(--accent)' }} aria-hidden />
-                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {account.email}
-                    </span>
-                  </button>
-                ))
-              )}
-              <button
-                type="button"
-                className="account-option"
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  setConnectOpen(true);
-                }}
-              >
-                <Plus size={13} aria-hidden />
-                <span>Connect account</span>
-              </button>
-              <button
-                type="button"
-                className="account-option"
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  setOnboardingScreen(1);
-                  setShowOnboarding(true);
-                }}
-              >
-                <Sparkles size={13} aria-hidden />
-                <span>Create Sovereign Account</span>
-              </button>
-              <button
-                type="button"
-                className="account-option"
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  setOnboardingScreen(10);
-                  setShowOnboarding(true);
-                }}
-              >
-                <Lock size={13} aria-hidden />
-                <span>Sign In</span>
-              </button>
-            </div>
-          ) : null}
+          {accountMenuOpen ? renderAccountMenu() : null}
         </div>
 
         <div className="nav-scroll">
@@ -1329,25 +1421,9 @@ export default function MailApp() {
         </div>
 
         <div className="nav-foot">
-          <div className="owner-field">
-            <label htmlFor="owner-scope">Owner scope</label>
-            <input
-              id="owner-scope"
-              className="owner-input"
-              value={ownerDraft}
-              onChange={(event) => setOwnerDraft(event.target.value)}
-              onBlur={commitOwner}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  commitOwner();
-                }
-              }}
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </div>
-          <span className="rail-owner">{accounts.length} account{accounts.length === 1 ? '' : 's'} - AES-256-GCM</span>
+          <span className="rail-owner">
+            {accounts.length} account{accounts.length === 1 ? '' : 's'}
+          </span>
         </div>
       </aside>
 
@@ -1372,7 +1448,6 @@ export default function MailApp() {
               !composeOpen &&
               !connectOpen &&
               !paletteOpen &&
-              !showOnboarding &&
               !settingsOpen &&
               !dialog
             }
@@ -1435,13 +1510,6 @@ export default function MailApp() {
         />
       ) : null}
 
-      <OnboardingModal
-        isOpen={showOnboarding}
-        initialScreen={onboardingScreen}
-        onClose={() => setShowOnboarding(false)}
-        onComplete={handleOnboardingComplete}
-      />
-
       <CommandPalette
         isOpen={paletteOpen}
         onClose={() => setPaletteOpen(false)}
@@ -1503,6 +1571,10 @@ export default function MailApp() {
         owner={owner}
         activeAccountEmail={activeAccount?.email || defaultFrom}
         accounts={accounts}
+        onSignOut={() => {
+          setSettingsOpen(false);
+          void signOut();
+        }}
       />
 
       <div className="toast-wrap" aria-live="polite">

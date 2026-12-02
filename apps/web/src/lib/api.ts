@@ -318,7 +318,8 @@ const OWNER_STORAGE_KEY = 'quantmail.ownerId';
 const ACCOUNT_STORAGE_KEY = 'quantmail.accountId';
 const SESSION_STORAGE_KEY = 'quantmail.sessionToken';
 const USER_STORAGE_KEY = 'quantmail.user';
-const DEFAULT_OWNER = 'founder-1';
+/** No implicit owner: the server derives it from the session token until a user signs in. */
+const DEFAULT_OWNER = '';
 
 let ownerId = DEFAULT_OWNER;
 let activeAccountId: string | undefined;
@@ -452,6 +453,15 @@ export function hydrateIdentity(): {
         currentUser = null;
       }
     }
+    // The owner always follows the signed-in user. A leftover owner from an
+    // older build (for example the removed 'founder-1' default) is dropped.
+    if (!sessionToken) {
+      ownerId = DEFAULT_OWNER;
+      window.localStorage.removeItem(OWNER_STORAGE_KEY);
+    } else if (currentUser && (currentUser.id || currentUser.handle)) {
+      ownerId = currentUser.id || currentUser.handle;
+      window.localStorage.setItem(OWNER_STORAGE_KEY, ownerId);
+    }
   }
   return {
     ownerId,
@@ -464,7 +474,8 @@ export function hydrateIdentity(): {
 export function setOwnerId(next: string): void {
   ownerId = next.trim() || DEFAULT_OWNER;
   if (typeof window !== 'undefined') {
-    window.localStorage.setItem(OWNER_STORAGE_KEY, ownerId);
+    if (ownerId) window.localStorage.setItem(OWNER_STORAGE_KEY, ownerId);
+    else window.localStorage.removeItem(OWNER_STORAGE_KEY);
   }
 }
 
@@ -476,6 +487,7 @@ export function setActiveAccountId(next: string | undefined): void {
 }
 
 function withOwner(path: string, owner = ownerId): string {
+  if (!owner) return path;
   const joiner = path.includes('?') ? '&' : '?';
   return `${path}${joiner}ownerId=${encodeURIComponent(owner)}`;
 }

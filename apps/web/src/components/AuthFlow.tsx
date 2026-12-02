@@ -1,0 +1,558 @@
+'use client';
+
+/**
+ * Outlook-style sign-in and account creation (DESIGN.md section 3).
+ * One question per page. A session exists only after the server returns a
+ * real token from /v1/auth/login or /v1/auth/signup/complete; this screen
+ * cannot be dismissed without one.
+ */
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, Loader2, Mail } from 'lucide-react';
+import { ApiError, type AuthSession } from '@/lib/api';
+import {
+  checkHandle,
+  completeSignup,
+  errorMessage,
+  isValidEmail,
+  isValidHandle,
+  login,
+  MIN_PASSWORD_LENGTH,
+  normalizeHandle,
+  QUANT_DOMAIN,
+  startSignup,
+  verifySignup,
+} from '@/lib/api-settings';
+
+type Step =
+  | 'welcome'
+  | 'signin-id'
+  | 'signin-password'
+  | 'su-handle'
+  | 'su-email'
+  | 'su-code'
+  | 'su-name'
+  | 'su-password'
+  | 'su-done';
+
+const PREVIOUS: Partial<Record<Step, Step>> = {
+  'signin-id': 'welcome',
+  'signin-password': 'signin-id',
+  'su-handle': 'welcome',
+  'su-email': 'su-handle',
+  'su-code': 'su-email',
+  'su-name': 'su-code',
+  'su-password': 'su-name',
+};
+
+const HELP: Record<Step, string> = {
+  welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
+  'signin-id': 'Enter your QuantMail address (name@quantmail.in), your username, or the email you signed up with.',
+  'signin-password': 'Passwords are case sensitive. If you forgot it, create a new account for now; password reset is not available yet.',
+  'su-handle': 'Your address can use 3 to 30 lowercase letters, numbers, dots, dashes or underscores. It must start and end with a letter or number.',
+  'su-email': 'We send a one-time code to this email to confirm you are a real person. It becomes your recovery email.',
+  'su-code': 'The code expires after 15 minutes. Check your spam folder, or go back and use a different email.',
+  'su-name': 'This name appears as the sender name on mail you send.',
+  'su-password': `Use at least ${MIN_PASSWORD_LENGTH} characters. Mixing letters, numbers and symbols makes it harder to guess.`,
+  'su-done': 'Your mailbox is ready. You can add other mail accounts later from the account menu.',
+};
+
+const RESEND_SECONDS = 30;
+
+/** A message meant to be shown as-is, bypassing the generic status-code mapping. */
+class FlowError extends Error {}
+
+export interface AuthFlowProps {
+  onAuthenticated: (session: AuthSession) => void;
+  /** Shown once on the sign-in page, for example after a session expired. */
+  notice?: string | null;
+}
+
+export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
+  const [step, setStep] = useState<Step>(notice ? 'signin-id' : 'welcome');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  const [identifier, setIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  const [handle, setHandle] = useState('');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [verificationToken, setVerificationToken] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [resendIn, setResendIn] = useState(0);
+  const [session, setSession] = useState<AuthSession | null>(null);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const timer = window.setTimeout(() => setResendIn((value) => value - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendIn]);
+
+  const go = (next: Step) => {
+    setError(null);
+    setHelpOpen(false);
+    setShowPassword(false);
+    setStep(next);
+  };
+
+  const back = () => {
+    const previous = PREVIOUS[step];
+    if (previous && !busy) go(previous);
+  };
+
+  const run = async (task: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await task();
+    } catch (err) {
+      // FlowError text is written for this page; server errors go through the shared mapper.
+      setError(err instanceof FlowError ? err.message : errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cleanHandle = normalizeHandle(handle);
+  const newAddress = `${cleanHandle}@${QUANT_DOMAIN}`;
+  const signinChip = identifier.includes('@') ? identifier.trim().toLowerCase() : `${normalizeHandle(identifier)}@${QUANT_DOMAIN}`;
+
+  const submitSigninId = () => {
+    if (!identifier.trim()) {
+      setError('Enter your QuantMail address, username or email.');
+      return;
+    }
+    go('signin-password');
+  };
+
+  const submitSigninPassword = () =>
+    run(async () => {
+      if (!loginPassword) throw new FlowError('Enter your password.');
+      try {
+        const result = await login(identifier.trim().toLowerCase(), loginPassword);
+        setLoginPassword('');
+        onAuthenticated(result);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
+          throw new FlowError('Your account or password is incorrect.');
+        }
+        throw err;
+      }
+    });
+
+  const submitHandle = () =>
+    run(async () => {
+      if (!isValidHandle(cleanHandle)) {
+        throw new FlowError(HELP['su-handle']);
+      }
+      const result = await checkHandle(cleanHandle);
+      if (!result.available) {
+        throw new FlowError(
+          result.suggestion
+            ? `${newAddress} is taken. Try ${result.suggestion}@${QUANT_DOMAIN}.`
+            : `${newAddress} is taken. Try another address.`);
+      }
+      go('su-email');
+    });
+
+  const sendCode = () =>
+    run(async () => {
+      const email = recoveryEmail.trim().toLowerCase();
+      if (!isValidEmail(email)) throw new FlowError('Enter a valid email address.');
+      if (email.endsWith(`@${QUANT_DOMAIN}`)) {
+        throw new FlowError('Use an email you can already read, such as Gmail or Outlook.');
+      }
+      await startSignup(email);
+      setCode('');
+      setResendIn(RESEND_SECONDS);
+      if (step !== 'su-code') go('su-code');
+    });
+
+  const submitCode = () =>
+    run(async () => {
+      const token = await verifySignup(recoveryEmail, code);
+      setVerificationToken(token);
+      go('su-name');
+    });
+
+  const submitName = () => {
+    if (!firstName.trim()) {
+      setError('Enter your first name.');
+      return;
+    }
+    go('su-password');
+  };
+
+  const submitPassword = () =>
+    run(async () => {
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
+      }
+      try {
+        const result = await completeSignup({
+          verificationToken,
+          handle: cleanHandle,
+          displayName: `${firstName.trim()} ${lastName.trim()}`.trim(),
+          password,
+        });
+        setPassword('');
+        setSession(result);
+        go('su-done');
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'INVALID_TOKEN') {
+          setVerificationToken('');
+          setStep('su-email');
+          throw new FlowError('Your verification expired. Send a new code.');
+        }
+        if (err instanceof ApiError && err.code === 'HANDLE_UNAVAILABLE') {
+          setStep('su-handle');
+          throw new FlowError(`${newAddress} was just taken. Choose another address.`);
+        }
+        if (err instanceof ApiError && err.code === 'USER_EXISTS') {
+          throw new FlowError('An account already uses that recovery email. Sign in instead.');
+        }
+        throw err;
+      }
+    });
+
+  const chip =
+    step === 'signin-password'
+      ? signinChip
+      : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
+        ? newAddress
+        : null;
+
+  const onSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    switch (step) {
+      case 'signin-id':
+        submitSigninId();
+        break;
+      case 'signin-password':
+        void submitSigninPassword();
+        break;
+      case 'su-handle':
+        void submitHandle();
+        break;
+      case 'su-email':
+        void sendCode();
+        break;
+      case 'su-code':
+        void submitCode();
+        break;
+      case 'su-name':
+        submitName();
+        break;
+      case 'su-password':
+        void submitPassword();
+        break;
+      case 'su-done':
+        if (session) onAuthenticated(session);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const canGoBack = Boolean(PREVIOUS[step]);
+
+  return (
+    <div className="auth-page">
+      <header className="auth-topbar">
+        <button
+          type="button"
+          className="auth-icon-btn"
+          onClick={back}
+          aria-label="Back"
+          style={{ visibility: canGoBack ? 'visible' : 'hidden' }}
+        >
+          <ChevronLeft size={22} aria-hidden />
+        </button>
+        <button
+          type="button"
+          className="auth-icon-btn"
+          onClick={() => setHelpOpen((open) => !open)}
+          aria-label="Help"
+          aria-expanded={helpOpen}
+        >
+          <CircleHelp size={20} aria-hidden />
+        </button>
+      </header>
+
+      <main className="auth-card">
+        <div className="auth-brand">
+          <span className="auth-logo" aria-hidden>
+            <Mail size={16} />
+          </span>
+          <span className="auth-wordmark">QuantMail</span>
+        </div>
+
+        {chip ? <div className="auth-chip">{chip}</div> : null}
+
+        {helpOpen ? (
+          <div className="auth-help" role="note">
+            {HELP[step]}
+          </div>
+        ) : null}
+
+        <form className="auth-form" onSubmit={onSubmit} noValidate>
+          {step === 'welcome' ? (
+            <>
+              <h1 className="auth-h1">Welcome to QuantMail</h1>
+              <p className="auth-helper">Private, fast email with your own @{QUANT_DOMAIN} address.</p>
+              <div className="auth-actions-stack">
+                <button type="button" className="auth-primary" onClick={() => go('su-handle')}>
+                  Create account
+                </button>
+                <button type="button" className="auth-secondary" onClick={() => go('signin-id')}>
+                  Sign in
+                </button>
+              </div>
+            </>
+          ) : null}
+
+          {step === 'signin-id' ? (
+            <>
+              <h1 className="auth-h1">Sign in</h1>
+              {notice ? <p className="auth-notice">{notice}</p> : null}
+              <Field
+                label="Email or username"
+                value={identifier}
+                onChange={setIdentifier}
+                autoComplete="username"
+                inputMode="email"
+                autoFocus
+              />
+              <ErrorLine message={error} />
+              <p className="auth-link-row">
+                No account?{' '}
+                <button type="button" className="auth-link" onClick={() => go('su-handle')}>
+                  Create one!
+                </button>
+              </p>
+              <Primary busy={busy}>Next</Primary>
+            </>
+          ) : null}
+
+          {step === 'signin-password' ? (
+            <>
+              <h1 className="auth-h1">Enter password</h1>
+              <Field
+                label="Password"
+                value={loginPassword}
+                onChange={setLoginPassword}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                autoFocus
+                trailing={<RevealButton shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
+              />
+              <input type="hidden" name="username" value={signinChip} autoComplete="username" readOnly />
+              <ErrorLine message={error} />
+              <Primary busy={busy}>Sign in</Primary>
+            </>
+          ) : null}
+
+          {step === 'su-handle' ? (
+            <>
+              <h1 className="auth-h1">Create your address</h1>
+              <p className="auth-helper">This is the email address people will use to reach you.</p>
+              <Field
+                label="New email"
+                value={handle}
+                onChange={(value) => setHandle(value.replace(/\s/g, '').toLowerCase())}
+                autoComplete="off"
+                autoFocus
+                suffix={`@${QUANT_DOMAIN}`}
+              />
+              <ErrorLine message={error} />
+              <p className="auth-link-row">
+                Already have an account?{' '}
+                <button type="button" className="auth-link" onClick={() => go('signin-id')}>
+                  Sign in
+                </button>
+              </p>
+              <Primary busy={busy}>Next</Primary>
+            </>
+          ) : null}
+
+          {step === 'su-email' ? (
+            <>
+              <h1 className="auth-h1">Add a recovery email</h1>
+              <p className="auth-helper">We&apos;ll send a code to this email to confirm it&apos;s you.</p>
+              <Field
+                label="Recovery email"
+                value={recoveryEmail}
+                onChange={setRecoveryEmail}
+                type="email"
+                autoComplete="email"
+                inputMode="email"
+                autoFocus
+              />
+              <ErrorLine message={error} />
+              <Primary busy={busy}>Send code</Primary>
+            </>
+          ) : null}
+
+          {step === 'su-code' ? (
+            <>
+              <h1 className="auth-h1">Enter code</h1>
+              <p className="auth-helper">
+                We sent a 6-digit code to <strong>{recoveryEmail.trim().toLowerCase()}</strong>.
+              </p>
+              <Field
+                label="Code"
+                value={code}
+                onChange={(value) => setCode(value.replace(/\D/g, '').slice(0, 6))}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                className="auth-code"
+              />
+              <ErrorLine message={error} />
+              <p className="auth-link-row">
+                {resendIn > 0 ? (
+                  <span className="auth-muted">Resend code in {resendIn}s</span>
+                ) : (
+                  <button type="button" className="auth-link" onClick={() => void sendCode()} disabled={busy}>
+                    Resend code
+                  </button>
+                )}
+              </p>
+              <Primary busy={busy} disabled={code.length !== 6}>
+                Verify
+              </Primary>
+            </>
+          ) : null}
+
+          {step === 'su-name' ? (
+            <>
+              <h1 className="auth-h1">What&apos;s your name?</h1>
+              <p className="auth-helper">This appears on mail you send.</p>
+              <Field label="First name" value={firstName} onChange={setFirstName} autoComplete="given-name" autoFocus />
+              <Field label="Last name (optional)" value={lastName} onChange={setLastName} autoComplete="family-name" />
+              <ErrorLine message={error} />
+              <Primary busy={busy}>Next</Primary>
+            </>
+          ) : null}
+
+          {step === 'su-password' ? (
+            <>
+              <h1 className="auth-h1">Create a password</h1>
+              <p className="auth-helper">Enter the password you would like to use with your account.</p>
+              <input type="hidden" name="username" value={newAddress} autoComplete="username" readOnly />
+              <Field
+                label="Create password"
+                value={password}
+                onChange={setPassword}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
+                autoFocus
+                trailing={<RevealButton shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
+              />
+              <p className="auth-muted auth-small">At least {MIN_PASSWORD_LENGTH} characters.</p>
+              <ErrorLine message={error} />
+              <Primary busy={busy}>Create account</Primary>
+            </>
+          ) : null}
+
+          {step === 'su-done' ? (
+            <>
+              <div className="auth-done-mark" aria-hidden>
+                <Check size={28} />
+              </div>
+              <h1 className="auth-h1">You&apos;re all set</h1>
+              <p className="auth-helper">
+                {firstName.trim() ? `${firstName.trim()}, your` : 'Your'} new address is ready. A welcome email is waiting in your
+                inbox.
+              </p>
+              <Primary busy={false}>Open inbox</Primary>
+            </>
+          ) : null}
+        </form>
+      </main>
+
+      <footer className="auth-footer">
+        <button type="button" className="auth-footer-link" onClick={() => setHelpOpen(true)}>
+          Help and feedback
+        </button>
+      </footer>
+    </div>
+  );
+}
+
+interface FieldProps {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  type?: string;
+  autoComplete?: string;
+  inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
+  autoFocus?: boolean;
+  suffix?: string;
+  trailing?: React.ReactNode;
+  className?: string;
+}
+
+function Field({ label, value, onChange, type = 'text', autoComplete, inputMode, autoFocus, suffix, trailing, className }: FieldProps) {
+  const id = useId();
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (autoFocus) ref.current?.focus();
+  }, [autoFocus]);
+  return (
+    <div className={`auth-field${className ? ` ${className}` : ''}`}>
+      <div className="auth-field-box">
+        <input
+          ref={ref}
+          id={id}
+          type={type}
+          value={value}
+          placeholder=" "
+          onChange={(event) => onChange(event.target.value)}
+          autoComplete={autoComplete}
+          inputMode={inputMode}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+        <label htmlFor={id}>{label}</label>
+        {suffix ? <span className="auth-suffix">{suffix}</span> : null}
+        {trailing}
+      </div>
+    </div>
+  );
+}
+
+function RevealButton({ shown, onToggle }: { shown: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" className="auth-reveal" onClick={onToggle} aria-label={shown ? 'Hide password' : 'Show password'}>
+      {shown ? <EyeOff size={18} aria-hidden /> : <Eye size={18} aria-hidden />}
+    </button>
+  );
+}
+
+function ErrorLine({ message }: { message: string | null }) {
+  if (!message) return null;
+  return (
+    <p className="auth-error" role="alert">
+      {message}
+    </p>
+  );
+}
+
+function Primary({ busy, disabled, children }: { busy: boolean; disabled?: boolean; children: React.ReactNode }) {
+  return (
+    <div className="auth-actions">
+      <button type="submit" className="auth-primary" disabled={busy || disabled}>
+        {busy ? <Loader2 size={18} className="auth-spin" aria-hidden /> : null}
+        <span>{children}</span>
+      </button>
+    </div>
+  );
+}

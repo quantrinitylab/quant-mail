@@ -37,6 +37,7 @@ import {
   type ClassificationResult,
   type CreateDraftInput,
   type IngestEmailInput,
+  type MailAttachmentInput,
   type MailCategory,
   type MailDraft,
   type MailFolder,
@@ -45,9 +46,11 @@ import {
   type ScheduledSendJob,
   type StoredMailMessage,
   type SendMailInput,
+  type ThreadReportReason,
   type UpdateDraftInput,
 } from './smart-inbox.js';
 import { renderQuantMailHtml } from './quant-mail-ui.js';
+import { AttachmentLimitError, InvalidAttachmentError, assertAttachmentsWithinLimit } from './attachment-limits.js';
 import {
   DeveloperApiEngine,
   DeveloperApiError,
@@ -473,6 +476,9 @@ interface SendEmailHttpBody {
   replyToHeaders?: string[];
   draftId?: string;
   scheduledAt?: string;
+  /** Undo-send window. When set (1..60), the send is held and returns {status:'pending', jobId, sendAt}. */
+  undoSendSeconds?: number;
+  attachments?: MailAttachmentInput[];
   approvalGrantId?: string;
 }
 
@@ -757,6 +763,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     });
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: deps.masterKey });
   const inbox = deps.inbox ?? new SmartInboxEngine();
+
+  // Blocked senders (Settings > Blocked) drop inbound mail at ingest; linked
+  // external accounts send through their own transport instead of the platform relay.
+  // Injected test doubles may not implement these hooks, so each is optional.
+  if (typeof inbox.setIngestPolicy === 'function') {
+    inbox.setIngestPolicy({ isBlocked: (ownerId, fromEmail) => userDataStore.isBlocked(ownerId, fromEmail) });
+  }
+  if (typeof inbox.setAccountSenderResolver === 'function' && typeof accountSync.resolveAccountSender === 'function') {
+    inbox.setAccountSenderResolver((accountId, ownerId) => accountSync.resolveAccountSender(accountId, ownerId));
+  }
 
   // ---------------------------------------------------------------------------
   // SQLite persistence: engine <-> row mapping, write-through hooks, boot hydration.
@@ -2687,6 +2703,18 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const folderParam = parsedUrl.searchParams.get('folder') ?? undefined;
         const q = parsedUrl.searchParams.get('q') ?? undefined;
         const flaggedOnly = parsedUrl.searchParams.get('flaggedOnly') === 'true' ? true : undefined;
+        const label = parsedUrl.searchParams.get('label')?.trim() || undefined;
+        const parsePaging = (name: string, max: number): number | undefined => {
+          const raw = parsedUrl.searchParams.get(name);
+          if (raw === null || raw.trim() === '') return undefined;
+          const value = Number(raw);
+          if (!Number.isInteger(value) || value < 0 || value > max) {
+            throw new QuantMailServerError('INVALID_PAGINATION', `${name} must be an integer between 0 and ${max}`, 400);
+          }
+          return value;
+        };
+        const limit = parsePaging('limit', 500);
+        const offset = parsePaging('offset', 1_000_000);
 
         if (categoryParam && !isValidMailCategory(categoryParam)) {
           throw new QuantMailServerError('INVALID_CATEGORY', `Invalid category filter '${categoryParam}'`, 400);
@@ -2698,7 +2726,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_FOCUS', `Invalid focus filter '${focusParam}'`, 400);
         }
 
-        let threads = inbox.listThreads({
+        const threadFilters = {
           ownerId,
           accountId,
           category: categoryParam as MailCategory | undefined,
@@ -2706,7 +2734,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           folder: folderParam as MailFolder | undefined,
           q,
           flaggedOnly,
-        });
+          label,
+        };
+        let threads = inbox.listThreads({ ...threadFilters, limit, offset });
+        let total =
+          ownerId && typeof inbox.countThreads === 'function'
+            ? inbox.countThreads(ownerId, threadFilters)
+            : threads.length;
 
         if (threads.length === 0 && sqliteStore && ownerId) {
           try {
@@ -2738,13 +2772,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
                 lastMessageAt: st.lastMessageAt,
                 messages: [],
               }));
+              total = threads.length;
             }
           } catch {
             // Ignore SQLite fallback errors
           }
         }
 
-        sendJson(res, 200, { threads, total: threads.length });
+        sendJson(res, 200, { threads, total });
         return;
       }
 
@@ -2830,6 +2865,81 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // POST /v1/mail/threads/:threadId/labels {add?: string[], remove?: string[]}
+      const threadLabelsMatch = /^\/v1\/mail\/threads\/([^/]+)\/labels$/.exec(pathname);
+      if (method === 'POST' && threadLabelsMatch) {
+        const threadId = decodeURIComponent(threadLabelsMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<{ ownerId?: string; add?: unknown; remove?: unknown }>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const isStringList = (value: unknown): value is string[] =>
+          Array.isArray(value) && value.every((item) => typeof item === 'string');
+        if ((body.add !== undefined && !isStringList(body.add)) || (body.remove !== undefined && !isStringList(body.remove))) {
+          throw new QuantMailServerError('INVALID_LABELS', 'add and remove must be arrays of strings', 400);
+        }
+        ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
+        const thread = inbox.setThreadLabels(ownerId, threadId, { add: body.add, remove: body.remove });
+        sendJson(res, 200, { thread });
+        return;
+      }
+
+      // POST /v1/mail/threads/:threadId/report {reason: SPAM|PHISHING|ABUSE|OTHER, note?}
+      const threadReportMatch = /^\/v1\/mail\/threads\/([^/]+)\/report$/.exec(pathname);
+      if (method === 'POST' && threadReportMatch) {
+        const threadId = decodeURIComponent(threadReportMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<{ ownerId?: string; reason?: string; note?: string }>(rawBuf);
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
+        const result = inbox.reportThread(ownerId, threadId, {
+          reason: (body.reason ?? 'SPAM') as ThreadReportReason,
+          note: typeof body.note === 'string' ? body.note : undefined,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /v1/contacts?q=&limit= (ranked recipients/senders for compose autocomplete)
+      if (method === 'GET' && pathname === '/v1/contacts') {
+        const ownerId = (parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '').trim();
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const limitRaw = Number(parsedUrl.searchParams.get('limit') ?? '20');
+        const selfAddresses = accountSync.listAccounts(ownerId).map((account) => account.email);
+        const contacts = inbox.listContacts(ownerId, {
+          q: parsedUrl.searchParams.get('q') ?? undefined,
+          limit: Number.isFinite(limitRaw) ? limitRaw : 20,
+          selfAddresses,
+        });
+        sendJson(res, 200, { contacts, total: contacts.length });
+        return;
+      }
+
+      // GET /v1/export (GDPR-style JSON export of the caller's mailbox data)
+      if (method === 'GET' && pathname === '/v1/export') {
+        const ownerId = (authenticatedOwnerId || parsedUrl.searchParams.get('ownerId') || '').trim();
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const data = inbox.exportUserData(ownerId);
+        const accounts = accountSync.listAccounts(ownerId).map((account) => ({
+          accountId: account.accountId,
+          provider: account.provider,
+          email: account.email,
+          displayName: account.displayName,
+        }));
+        res.setHeader('Content-Disposition', `attachment; filename="quantmail-export-${data.exportedAt.slice(0, 10)}.json"`);
+        sendJson(res, 200, { ...data, accounts });
+        return;
+      }
+
       // POST /v1/mail/drafts
       if (method === 'POST' && pathname === '/v1/mail/drafts') {
         const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
@@ -2874,8 +2984,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // PATCH /v1/mail/drafts/:id
+      // GET /v1/mail/drafts/:id
       const singleDraftMatch = /^\/v1\/mail\/drafts\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && singleDraftMatch) {
+        const draftId = decodeURIComponent(singleDraftMatch[1] ?? '');
+        const ownerId = (parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '').trim();
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const draft = inbox.getOwnedDraft(ownerId, draftId);
+        if (!draft) {
+          throw new QuantMailServerError('DRAFT_NOT_FOUND', `Draft '${draftId}' not found`, 404);
+        }
+        sendJson(res, 200, { draft });
+        return;
+      }
+
+      // PATCH /v1/mail/drafts/:id
       if (method === 'PATCH' && singleDraftMatch) {
         const draftId = decodeURIComponent(singleDraftMatch[1] ?? '');
         const rawBuf = await readRawBody(req, MAX_MAIL_BODY_BYTES);
@@ -2961,31 +3086,83 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           replyToHeaders: body.replyToHeaders,
         });
 
-        const result = await inbox.queueOrSendEmail(
-          {
-            ownerId,
-            accountId: identity.accountId,
-            from: identity.from,
-            to: body.to,
-            cc: body.cc,
-            bcc: body.bcc,
-            subject: body.subject ?? '',
-            body: body.body ?? '',
-            htmlBody: body.htmlBody,
-            inReplyTo: body.inReplyTo,
-            references: body.references,
-            draftId: body.draftId,
-            scheduledAt: body.scheduledAt,
-            approvalGrantId: body.approvalGrantId,
-          },
-          moxClient,
+        if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
+          throw new QuantMailServerError('INVALID_ATTACHMENT', 'attachments must be an array', 400);
+        }
+        // 400 for a missing filename / bad base64, 413 when the decoded total exceeds 20 MiB.
+        assertAttachmentsWithinLimit(
+          (body.attachments ?? []).map((att) => ({
+            filename: typeof att?.filename === 'string' ? att.filename : '',
+            contentType: att?.contentType,
+            content: typeof att?.contentBase64 === 'string' ? att.contentBase64 : '',
+          })),
         );
+
+        const sendInput = {
+          ownerId,
+          accountId: identity.accountId,
+          from: identity.from,
+          to: body.to,
+          cc: body.cc,
+          bcc: body.bcc,
+          subject: body.subject ?? '',
+          body: body.body ?? '',
+          htmlBody: body.htmlBody,
+          inReplyTo: body.inReplyTo,
+          references: body.references,
+          draftId: body.draftId,
+          attachments: Array.isArray(body.attachments) && body.attachments.length > 0 ? body.attachments : undefined,
+          approvalGrantId: body.approvalGrantId,
+        };
+
+        // Undo send: hold the message for N seconds; the client cancels with
+        // POST /v1/mail/send/:jobId/undo. A timer dispatches it as soon as it is due.
+        if (body.undoSendSeconds !== undefined && body.undoSendSeconds !== null) {
+          const delay = Number(body.undoSendSeconds);
+          if (!Number.isInteger(delay) || delay < 1 || delay > 60) {
+            throw new QuantMailServerError('INVALID_UNDO_WINDOW', 'undoSendSeconds must be an integer between 1 and 60', 400);
+          }
+          if (body.scheduledAt) {
+            throw new QuantMailServerError('INVALID_UNDO_WINDOW', 'undoSendSeconds cannot be combined with scheduledAt', 400);
+          }
+          const pending = await inbox.createPendingSend(ownerId, sendInput, { delaySeconds: delay });
+          if (body.approvalGrantId) {
+            approvalGrants.consumeGrant(body.approvalGrantId);
+          }
+          const dispatchTimer = setTimeout(() => {
+            inbox.processDueScheduledSends(new Date(), moxClient).catch((error: unknown) => {
+              console.error(`[quant-mail] undo-send dispatch failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }, delay * 1000 + 250);
+          dispatchTimer.unref();
+          sendJson(res, 202, pending);
+          return;
+        }
+
+        const result = await inbox.queueOrSendEmail({ ...sendInput, scheduledAt: body.scheduledAt }, moxClient);
 
         if (body.approvalGrantId) {
           approvalGrants.consumeGrant(body.approvalGrantId);
         }
 
         sendJson(res, result.status === 'SCHEDULED' ? 202 : 201, result);
+        return;
+      }
+
+      // POST /v1/mail/send/:jobId/undo (cancel a held undo-send before it goes out)
+      const undoSendMatch = /^\/v1\/mail\/send\/([^/]+)\/undo$/.exec(pathname);
+      if (method === 'POST' && undoSendMatch) {
+        const jobId = decodeURIComponent(undoSendMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = rawBuf.length > 0 ? parseOwnedBody<{ ownerId?: string }>(rawBuf) : {};
+        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        if (!inbox.cancelPendingSend(ownerId, jobId)) {
+          throw new QuantMailServerError('UNDO_WINDOW_CLOSED', 'This message has already been sent or cannot be undone', 409);
+        }
+        sendJson(res, 200, { ok: true, jobId, status: 'CANCELLED' });
         return;
       }
 
@@ -3401,6 +3578,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         error instanceof MoxAdapterError ||
         error instanceof MultiAccountSyncError ||
         error instanceof SmartInboxError ||
+        error instanceof AttachmentLimitError ||
+        error instanceof InvalidAttachmentError ||
         error instanceof DeveloperApiError ||
         error instanceof SqliteStoreError
       ) {

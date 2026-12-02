@@ -1524,6 +1524,8 @@ export default function MailApp() {
               },
               Math.max(undo.seconds, 1) * 1000,
             );
+            // The server dispatches the held message at window end (+250ms); refresh so Sent shows it.
+            window.setTimeout(() => reloadAll(), Math.max(undo.seconds, 1) * 1000 + 1500);
           } else {
             notify(message, 'ok');
           }

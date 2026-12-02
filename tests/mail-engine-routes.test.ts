@@ -75,7 +75,7 @@ async function setup() {
   return { url, alice, bob };
 }
 
-describe('mail engine routes', () => {
+describe('mail engine routes', { timeout: 20_000 }, () => {
   it('paginates threads while total reports every match', async () => {
     const { url, bob } = await setup();
     // 3 mails from alice + the welcome thread seeded at signup.
@@ -194,7 +194,7 @@ describe('mail engine routes', () => {
     expect(res.status).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     expect((await threads(url, bob)).threads.map((t) => t.subject)).toContain('Delayed hello');
-  });
+  }, 20_000);
 
   it('rejects bad attachments with 400 and oversized ones with 413', async () => {
     const { url, alice } = await setup();

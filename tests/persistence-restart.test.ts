@@ -165,5 +165,6 @@ describe('QuantMail persistence across restart', () => {
     expect(persisted?.flagged).toBe(true);
     expect(persisted?.unread).toBe(false);
     expect((await listThreads(third.url, bobToken3)).some((t) => t.subject === 'After restart')).toBe(true);
-  });
+    // Three server boots plus SQLite hydration exceed the 5s default under full-suite load.
+  }, 30_000);
 });

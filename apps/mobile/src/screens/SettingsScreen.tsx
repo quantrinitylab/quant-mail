@@ -19,7 +19,6 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
 import {
   Bell,
   Check,
@@ -28,7 +27,6 @@ import {
   Globe,
   HelpCircle,
   Info,
-  Mail,
   Moon,
   Server,
   Shield,
@@ -132,7 +130,6 @@ function hostOf(url: string): string {
 
 export const SettingsScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
-  const navigation = useNavigation<any>();
   const styles = useStyles();
   const { colors, prefs: themePrefs } = useTheme();
 
@@ -534,18 +531,6 @@ export const SettingsScreen: React.FC = () => {
             icon={<Shield size={18} color={iconColor} />}
             label="Blocked senders"
             onPress={() => setSheet('blocked')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<Users size={18} color={iconColor} />}
-            label="Contacts"
-            onPress={() => navigation.navigate('Contacts')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<Mail size={18} color={iconColor} />}
-            label="Templates"
-            onPress={() => navigation.navigate('Templates')}
             showChevron
             isLast
           />

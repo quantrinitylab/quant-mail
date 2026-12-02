@@ -2,15 +2,10 @@
 
 import {
   Archive,
-  ArrowRight,
   Bell,
-  Calendar,
   ChevronDown,
   Clock3,
-  Code2,
-  Contact2,
   Eye,
-  FileCode,
   FileEdit,
   Flag,
   Inbox,
@@ -80,11 +75,8 @@ import {
   type ThreadFilters,
   type ViewSort,
 } from '@/lib/api-mail';
-import CalendarView from './CalendarView';
 import ComposeModal, { type ComposePrefill } from './ComposeModal';
 import CommandPalette from './CommandPalette';
-import ContactsModal from './ContactsModal';
-import DeveloperConsole from './DeveloperConsole';
 import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
 
 const PAGE_SIZE = 50;
@@ -92,10 +84,9 @@ const PAGE_SIZE = 50;
 type MailDialog = { kind: 'label' } | { kind: 'view' } | null;
 import OnboardingModal from './OnboardingModal';
 import SettingsModal from './SettingsModal';
-import TemplatesModal from './TemplatesModal';
 import ThreadView, { type NotifyKind } from './ThreadView';
 
-type View = 'mail' | 'dev' | 'calendar';
+type View = 'mail';
 
 const FOLDERS = [
   { key: 'INBOX', label: 'Inbox', short: 'inbox', icon: Inbox },
@@ -234,8 +225,6 @@ export default function MailApp() {
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [contactsOpen, setContactsOpen] = useState(false);
-  const [templatesOpen, setTemplatesOpen] = useState(false);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -698,18 +687,6 @@ export default function MailApp() {
     setSettingsOpen(true);
   }, []);
 
-  const handlePaletteOpenCalendar = useCallback(() => {
-    setView('calendar');
-  }, []);
-
-  const handlePaletteOpenContacts = useCallback(() => {
-    setContactsOpen(true);
-  }, []);
-
-  const handlePaletteOpenDevConsole = useCallback(() => {
-    setView('dev');
-  }, []);
-
   const handlePaletteToggleDensity = useCallback(() => {
     const densities: Array<'compact' | 'cozy' | 'roomy'> = ['compact', 'cozy', 'roomy'];
     const current = document.documentElement.getAttribute('data-density') || 'cozy';
@@ -839,13 +816,6 @@ export default function MailApp() {
         hint: '/',
         icon: Search,
         run: focusSearch,
-      },
-      {
-        id: 'developer',
-        label: 'Open Developer Platform',
-        hint: '',
-        icon: Code2,
-        run: () => setView('dev'),
       },
       {
         id: 'refresh',
@@ -1061,44 +1031,6 @@ export default function MailApp() {
               title="Mailbox"
             >
               <Inbox size={19} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
-              aria-current={view === 'calendar'}
-              onClick={() => setView('calendar')}
-              aria-label="Calendar"
-              title="Calendar"
-            >
-              <Calendar size={19} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={() => setContactsOpen(true)}
-              aria-label="Contacts & Directory"
-              title="Contacts & Directory"
-            >
-              <Contact2 size={19} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
-              onClick={() => setTemplatesOpen(true)}
-              aria-label="Templates & Snippets"
-              title="Templates & Snippets"
-            >
-              <FileCode size={19} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="rail-btn"
-              aria-current={view === 'dev'}
-              onClick={() => setView('dev')}
-              aria-label="Developer Platform"
-              title="Developer Platform"
-            >
-              <Code2 size={19} aria-hidden />
             </button>
             <button
               type="button"
@@ -1388,49 +1320,10 @@ export default function MailApp() {
             <button
               type="button"
               className="nav-item"
-              aria-current={view === 'calendar'}
-              onClick={() => setView('calendar')}
-            >
-              <Calendar size={15} aria-hidden />
-              <span>Calendar</span>
-            </button>
-            <button
-              type="button"
-              className="nav-item"
-              onClick={() => setContactsOpen(true)}
-            >
-              <Contact2 size={15} aria-hidden />
-              <span>Contacts</span>
-            </button>
-            <button
-              type="button"
-              className="nav-item"
-              onClick={() => setTemplatesOpen(true)}
-            >
-              <FileCode size={15} aria-hidden />
-              <span>Templates</span>
-            </button>
-            <button
-              type="button"
-              className="nav-item"
               onClick={() => setSettingsOpen(true)}
             >
               <Settings size={15} aria-hidden />
               <span>Settings</span>
-            </button>
-          </div>
-
-          <div className="nav-section">
-            <div className="nav-label">Platform</div>
-            <button
-              type="button"
-              className="nav-item"
-              aria-current={view === 'dev'}
-              onClick={() => setView('dev')}
-            >
-              <Code2 size={15} aria-hidden />
-              <span>Developer Platform</span>
-              <ArrowRight size={12} aria-hidden />
             </button>
           </div>
         </div>
@@ -1517,29 +1410,6 @@ export default function MailApp() {
         </>
       ) : null}
 
-      {view === 'calendar' ? (
-        <section className="calendar-shell" style={{ flex: 1, height: '100%', overflow: 'hidden' }} aria-label="Calendar">
-          <CalendarView
-            ownerId={owner}
-            onOpenThread={(threadId) => {
-              setView('mail');
-              void openThreadById(threadId);
-            }}
-            onComposeMeeting={(attendees, subject) => {
-              openCompose({
-                to: attendees,
-                subject,
-                body: `Hi,\n\nLooking forward to our meeting.\n\nBest,\n${owner}`,
-              });
-            }}
-          />
-        </section>
-      ) : null}
-
-      <section className="dev-shell" aria-label="Developer platform">
-        <DeveloperConsole ownerId={owner} notify={notify} />
-      </section>
-
       <ComposeModal
         open={composeOpen}
         prefill={composePrefill}
@@ -1578,9 +1448,6 @@ export default function MailApp() {
         onCompose={handlePaletteCompose}
         onNavigate={handlePaletteNavigate}
         onOpenSettings={handlePaletteOpenSettings}
-        onOpenCalendar={handlePaletteOpenCalendar}
-        onOpenContacts={handlePaletteOpenContacts}
-        onOpenDevConsole={handlePaletteOpenDevConsole}
         onToggleDensity={handlePaletteToggleDensity}
         onMarkAllRead={handlePaletteMarkAllRead}
         labels={labels}
@@ -1636,33 +1503,6 @@ export default function MailApp() {
         owner={owner}
         activeAccountEmail={activeAccount?.email || defaultFrom}
         accounts={accounts}
-      />
-
-      <ContactsModal
-        isOpen={contactsOpen}
-        onClose={() => setContactsOpen(false)}
-        threads={threads}
-        onCompose={(email) => {
-          setContactsOpen(false);
-          openCompose({ to: [email] });
-        }}
-        onSelectThread={(threadId) => {
-          setContactsOpen(false);
-          setView('mail');
-          void openThreadById(threadId);
-        }}
-      />
-
-      <TemplatesModal
-        isOpen={templatesOpen}
-        onClose={() => setTemplatesOpen(false)}
-        onInsertTemplate={(tpl) => {
-          setTemplatesOpen(false);
-          openCompose({
-            subject: tpl.subject,
-            body: tpl.body,
-          });
-        }}
       />
 
       <div className="toast-wrap" aria-live="polite">

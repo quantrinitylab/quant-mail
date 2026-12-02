@@ -5,9 +5,7 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
-  Calendar,
   CheckCheck,
-  Code2,
   CornerDownLeft,
   Eye,
   FileEdit,
@@ -22,7 +20,6 @@ import {
   Star,
   Tag,
   Trash2,
-  Users,
 } from 'lucide-react';
 
 export interface CommandPaletteProps {
@@ -31,9 +28,6 @@ export interface CommandPaletteProps {
   onCompose: () => void;
   onNavigate: (folder: string) => void;
   onOpenSettings: () => void;
-  onOpenCalendar: () => void;
-  onOpenContacts: () => void;
-  onOpenDevConsole: () => void;
   onToggleDensity: () => void;
   onMarkAllRead: () => void;
   labels?: Array<{ id: string; name: string }>;
@@ -61,9 +55,6 @@ export default function CommandPalette({
   onCompose,
   onNavigate,
   onOpenSettings,
-  onOpenCalendar,
-  onOpenContacts,
-  onOpenDevConsole,
   onToggleDensity,
   onMarkAllRead,
   labels,
@@ -140,42 +131,6 @@ export default function CommandPalette({
         run: () => {
           onClose();
           onOpenSettings();
-        },
-      },
-      {
-        id: 'calendar',
-        label: 'Open Calendar',
-        section: 'Quick Actions',
-        hint: 'G C',
-        icon: Calendar,
-        keywords: ['calendar', 'schedule', 'events', 'meetings'],
-        run: () => {
-          onClose();
-          onOpenCalendar();
-        },
-      },
-      {
-        id: 'contacts',
-        label: 'Open Contacts',
-        section: 'Quick Actions',
-        hint: 'G O',
-        icon: Users,
-        keywords: ['contacts', 'people', 'address book', 'directory'],
-        run: () => {
-          onClose();
-          onOpenContacts();
-        },
-      },
-      {
-        id: 'dev-console',
-        label: 'Open Dev Console',
-        section: 'Quick Actions',
-        hint: 'D',
-        icon: Code2,
-        keywords: ['developer', 'console', 'dev', 'api', 'platform', 'dkim'],
-        run: () => {
-          onClose();
-          onOpenDevConsole();
         },
       },
       {
@@ -335,9 +290,6 @@ export default function CommandPalette({
       onCreateView,
       onMarkAllRead,
       onNavigate,
-      onOpenCalendar,
-      onOpenContacts,
-      onOpenDevConsole,
       onOpenLabel,
       onOpenSettings,
       onOpenView,

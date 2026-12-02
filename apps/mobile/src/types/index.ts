@@ -339,9 +339,7 @@ export interface EmailTemplateSnippet {
 export type RootTabParamList = {
   Mail: { folder?: Folder; category?: Category } | undefined;
   Search: { query?: string } | undefined;
-  Calendar: undefined;
   Settings: undefined;
-  DevPortal: undefined;
 };
 
 export type RootStackParamList = {
@@ -364,6 +362,4 @@ export type RootStackParamList = {
       }
     | undefined;
   AccountConnect: undefined;
-  Contacts: undefined;
-  Templates: { returnToCompose?: boolean } | undefined;
 };

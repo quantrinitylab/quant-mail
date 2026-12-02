@@ -3,7 +3,7 @@
  * High-performance Obsidian dark theme navigation with bottom tabs and modal stacks.
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -20,36 +20,23 @@ import {
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { useNavigation, useRoute } from '@react-navigation/native';
-import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import {
   Mail as MailIcon,
   Search as SearchIcon,
-  Terminal as TerminalIcon,
   Settings as SettingsIcon,
   Inbox as InboxIcon,
   Send as SendIcon,
   Star as StarIcon,
   Trash2 as TrashIcon,
   Archive as ArchiveIcon,
-  Clock as ClockIcon,
   ShieldCheck,
   ShieldAlert,
-  Key as KeyIcon,
-  Globe as GlobeIcon,
-  Webhook as WebhookIcon,
-  RefreshCw,
   Plus,
   ArrowLeft,
-  Copy,
-  ChevronRight,
   Filter,
   Sparkles,
   User,
-  CheckCircle,
-  Calendar as CalendarIcon,
-  Users as UsersIcon,
-  FileText as FileTextIcon,
 } from 'lucide-react-native';
 
 import { colors } from '../theme/colors';
@@ -60,25 +47,17 @@ import {
   Account,
   Folder,
   Category,
-  ApiKey,
-  Domain,
-  Webhook,
-  AnalyticsSummary,
   RootTabParamList,
   RootStackParamList,
 } from '../types';
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
 import { OnboardingScreen } from '../screens/OnboardingScreen';
-import { CalendarScreen } from '../screens/CalendarScreen';
-import { ContactsScreen } from '../screens/ContactsScreen';
-import { TemplatesScreen } from '../screens/TemplatesScreen';
 import { InboxScreen } from '../screens/InboxScreen';
 import { ThreadScreen } from '../screens/ThreadScreen';
 import { ComposeScreen as NotionComposeScreen } from '../screens/ComposeScreen';
 import { SearchScreen as NotionSearchScreen } from '../screens/SearchScreen';
 import { SettingsScreen as NotionSettingsScreen } from '../screens/SettingsScreen';
-import * as LucideIcons from 'lucide-react-native';
 
 const Tab = createBottomTabNavigator<RootTabParamList>();
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -536,334 +515,6 @@ export function SearchScreen() {
 }
 
 // ============================================================================
-// Screen 3: Developer Portal (Resend-Compatible Engine)
-// ============================================================================
-
-export function DevPortalScreen() {
-  const [activeTab, setActiveTab] = useState<'API_KEYS' | 'DOMAINS' | 'WEBHOOKS' | 'ANALYTICS'>(
-    'API_KEYS'
-  );
-  const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
-  const [domains, setDomains] = useState<Domain[]>([]);
-  const [webhooks, setWebhooks] = useState<Webhook[]>([]);
-  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [refreshing, setRefreshing] = useState<boolean>(false);
-
-  // New Key state
-  const [newKeyName, setNewKeyName] = useState('');
-  const [createdKey, setCreatedKey] = useState<string | null>(null);
-
-  // New Domain state
-  const [newDomainName, setNewDomainName] = useState('');
-
-  const loadPortalData = useCallback(async (isRefresh = false) => {
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-
-    try {
-      const [keys, doms, hooks, stats] = await Promise.all([
-        apiClient.getApiKeys().catch(() => []),
-        apiClient.getDomains().catch(() => []),
-        apiClient.getWebhooks().catch(() => []),
-        apiClient.getAnalytics().catch(() => null),
-      ]);
-      setApiKeys(keys);
-      setDomains(doms);
-      setWebhooks(hooks);
-      setAnalytics(stats);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    loadPortalData();
-  }, [loadPortalData]);
-
-  const handleCreateKey = async () => {
-    if (!newKeyName.trim()) {
-      Alert.alert('Validation', 'Enter a name for the API key');
-      return;
-    }
-    try {
-      const res = await apiClient.createApiKey({ name: newKeyName.trim() });
-      if (res.key) {
-        setCreatedKey(res.key);
-      }
-      setNewKeyName('');
-      loadPortalData(true);
-    } catch (err: any) {
-      Alert.alert('Error', err.message || 'Could not create API key');
-    }
-  };
-
-  const handleRevokeKey = async (keyId: string) => {
-    try {
-      await apiClient.revokeApiKey(keyId);
-      loadPortalData(true);
-    } catch (err: any) {
-      Alert.alert('Error', err.message || 'Could not revoke API key');
-    }
-  };
-
-  const handleCreateDomain = async () => {
-    if (!newDomainName.trim()) {
-      Alert.alert('Validation', 'Enter domain name (e.g. mail.acme.com)');
-      return;
-    }
-    try {
-      await apiClient.createDomain(newDomainName.trim());
-      setNewDomainName('');
-      loadPortalData(true);
-    } catch (err: any) {
-      Alert.alert('Error', err.message || 'Could not create domain');
-    }
-  };
-
-  const handleVerifyDomain = async (domainId: string) => {
-    try {
-      await apiClient.verifyDomain(domainId);
-      Alert.alert('DNS Verify', 'DNS check completed');
-      loadPortalData(true);
-    } catch (err: any) {
-      Alert.alert('Verify Failed', err.message || 'DNS verification incomplete');
-    }
-  };
-
-  const copyToClipboard = async (text: string, label = 'Copied') => {
-    await Clipboard.setStringAsync(text);
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    Alert.alert('Copied', `${label} copied to clipboard`);
-  };
-
-  return (
-    <View style={styles.screenContainer}>
-      {/* Dev Portal Header */}
-      <View style={styles.devHeader}>
-        <View style={styles.devTitleRow}>
-          <TerminalIcon size={20} color={colors.secondaryAccent} />
-          <Text style={styles.devTitle}>Developer Portal</Text>
-        </View>
-        <Text style={styles.devSubtitle}>Resend-compatible Sovereign WebAPI</Text>
-      </View>
-
-      {/* Analytics Summary Row */}
-      {analytics && (
-        <View style={styles.analyticsRow}>
-          <View style={styles.statBox}>
-            <Text style={styles.statValue}>{analytics.totalSent}</Text>
-            <Text style={styles.statLabel}>Total Sent</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={[styles.statValue, { color: colors.success }]}>
-              {(analytics.deliveryRate * 100).toFixed(1)}%
-            </Text>
-            <Text style={styles.statLabel}>Delivery</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={styles.statValue}>{domains.length}</Text>
-            <Text style={styles.statLabel}>Domains</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={styles.statValue}>{apiKeys.length}</Text>
-            <Text style={styles.statLabel}>API Keys</Text>
-          </View>
-        </View>
-      )}
-
-      {/* Tabs */}
-      <View style={styles.devTabRow}>
-        {(['API_KEYS', 'DOMAINS', 'WEBHOOKS'] as const).map((tab) => {
-          const isActive = activeTab === tab;
-          return (
-            <TouchableOpacity
-              key={tab}
-              style={[styles.devTab, isActive && styles.devTabActive]}
-              onPress={() => setActiveTab(tab)}
-            >
-              <Text style={[styles.devTabText, isActive && styles.devTabTextActive]}>
-                {tab.replace('_', ' ')}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
-
-      <ScrollView
-        contentContainerStyle={styles.devContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => loadPortalData(true)}
-            tintColor={colors.accent}
-          />
-        }
-      >
-        {loading ? (
-          <ActivityIndicator size="small" color={colors.accent} style={{ marginTop: 24 }} />
-        ) : activeTab === 'API_KEYS' ? (
-          <View>
-            {/* Created Key Banner */}
-            {createdKey && (
-              <View style={styles.keyAlertCard}>
-                <Text style={styles.keyAlertTitle}>New API Key Created</Text>
-                <Text style={styles.keyAlertSubtitle}>
-                  Copy this key now. It will not be shown again.
-                </Text>
-                <View style={styles.codeSnippetRow}>
-                  <Text style={styles.codeText} numberOfLines={1}>
-                    {createdKey}
-                  </Text>
-                  <TouchableOpacity onPress={() => copyToClipboard(createdKey, 'API Key')}>
-                    <Copy size={16} color={colors.accent} />
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
-
-            {/* Create API Key Form */}
-            <View style={styles.actionCard}>
-              <Text style={styles.cardHeader}>Generate API Key</Text>
-              <View style={styles.inputWithButton}>
-                <TextInput
-                  style={styles.formInput}
-                  placeholder="Key description (e.g. Production Server)"
-                  placeholderTextColor={colors.muted}
-                  value={newKeyName}
-                  onChangeText={setNewKeyName}
-                />
-                <TouchableOpacity style={buttonStyles.mox} onPress={handleCreateKey}>
-                  <Text style={styles.buttonText}>Generate</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-
-            {/* Keys List */}
-            <Text style={styles.sectionHeader}>Active Keys</Text>
-            {apiKeys.length === 0 ? (
-              <Text style={styles.emptyNotice}>No API keys provisioned yet.</Text>
-            ) : (
-              apiKeys.map((k) => (
-                <View key={k.keyId} style={styles.itemCard}>
-                  <View style={styles.itemCardHeader}>
-                    <View style={styles.keyTitleBox}>
-                      <KeyIcon size={16} color={colors.accent} />
-                      <Text style={styles.itemName}>{k.name}</Text>
-                    </View>
-                    <TouchableOpacity
-                      onPress={() => handleRevokeKey(k.keyId)}
-                      style={styles.revokeButton}
-                    >
-                      <Text style={styles.revokeText}>Revoke</Text>
-                    </TouchableOpacity>
-                  </View>
-                  <Text style={styles.keyPrefixText}>Prefix: {k.prefix}...</Text>
-                  <Text style={styles.itemMetaText}>
-                    Created: {new Date(k.createdAt).toLocaleDateString()}
-                  </Text>
-                </View>
-              ))
-            )}
-          </View>
-        ) : activeTab === 'DOMAINS' ? (
-          <View>
-            {/* Add Domain Form */}
-            <View style={styles.actionCard}>
-              <Text style={styles.cardHeader}>Add Custom Domain</Text>
-              <View style={styles.inputWithButton}>
-                <TextInput
-                  style={styles.formInput}
-                  placeholder="Domain name (e.g. notifications.org)"
-                  placeholderTextColor={colors.muted}
-                  value={newDomainName}
-                  onChangeText={setNewDomainName}
-                  autoCapitalize="none"
-                />
-                <TouchableOpacity style={buttonStyles.primary} onPress={handleCreateDomain}>
-                  <Text style={styles.buttonText}>Add Domain</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-
-            {/* Domains List */}
-            <Text style={styles.sectionHeader}>Registered Domains</Text>
-            {domains.length === 0 ? (
-              <Text style={styles.emptyNotice}>No custom sending domains registered.</Text>
-            ) : (
-              domains.map((d) => (
-                <View key={d.domainId} style={styles.itemCard}>
-                  <View style={styles.itemCardHeader}>
-                    <View style={styles.keyTitleBox}>
-                      <GlobeIcon size={16} color={colors.secondaryAccent} />
-                      <Text style={styles.itemName}>{d.name}</Text>
-                    </View>
-                    <TouchableOpacity
-                      style={[
-                        styles.verifyButton,
-                        d.status === 'VERIFIED' && styles.verifyButtonSuccess,
-                      ]}
-                      onPress={() => handleVerifyDomain(d.domainId)}
-                    >
-                      <Text
-                        style={[
-                          styles.verifyButtonText,
-                          d.status === 'VERIFIED' && styles.verifyButtonTextSuccess,
-                        ]}
-                      >
-                        {d.status}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
-                  {d.dnsRecords && d.dnsRecords.length > 0 && (
-                    <View style={styles.dnsSection}>
-                      <Text style={styles.dnsTitle}>DNS Configuration Records:</Text>
-                      {d.dnsRecords.map((rec, i) => (
-                        <View key={i} style={styles.dnsRecordRow}>
-                          <Text style={styles.dnsTypePill}>{rec.recordType}</Text>
-                          <Text style={styles.dnsHost} numberOfLines={1}>
-                            {rec.name}
-                          </Text>
-                          <Text style={styles.dnsValue} numberOfLines={1}>
-                            {rec.value}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  )}
-                </View>
-              ))
-            )}
-          </View>
-        ) : (
-          <View>
-            <Text style={styles.sectionHeader}>Inbound & Outbound Webhooks</Text>
-            {webhooks.length === 0 ? (
-              <Text style={styles.emptyNotice}>No webhooks configured.</Text>
-            ) : (
-              webhooks.map((h) => (
-                <View key={h.webhookId} style={styles.itemCard}>
-                  <View style={styles.itemCardHeader}>
-                    <View style={styles.keyTitleBox}>
-                      <WebhookIcon size={16} color={colors.accent} />
-                      <Text style={styles.itemName} numberOfLines={1}>
-                        {h.url}
-                      </Text>
-                    </View>
-                  </View>
-                  <Text style={styles.itemMetaText}>Events: {h.events.join(', ')}</Text>
-                </View>
-              ))
-            )}
-          </View>
-        )}
-      </ScrollView>
-    </View>
-  );
-}
-
-// ============================================================================
 // Screen 4: Settings
 // ============================================================================
 
@@ -1012,43 +663,6 @@ export function SettingsScreen() {
             </View>
           ))
         )}
-      </View>
-
-      <View style={styles.settingsSection}>
-        <Text style={styles.sectionHeader}>Workspace & Tools</Text>
-        <TouchableOpacity
-          style={styles.itemCard}
-          activeOpacity={0.8}
-          onPress={() => navigation.navigate('Contacts')}
-        >
-          <View style={styles.itemCardHeader}>
-            <View style={styles.keyTitleBox}>
-              <UsersIcon size={16} color={colors.accent} />
-              <View>
-                <Text style={styles.itemName}>Contacts & VIP Directory</Text>
-                <Text style={styles.itemMetaText}>Search contacts, toggle VIP stars, one-tap compose</Text>
-              </View>
-            </View>
-            <ChevronRight size={16} color={colors.muted} />
-          </View>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.itemCard}
-          activeOpacity={0.8}
-          onPress={() => navigation.navigate('Templates')}
-        >
-          <View style={styles.itemCardHeader}>
-            <View style={styles.keyTitleBox}>
-              <FileTextIcon size={16} color={colors.secondaryAccent} />
-              <View>
-                <Text style={styles.itemName}>Templates & Snippets</Text>
-                <Text style={styles.itemMetaText}>Saved quick replies and reusable email blocks</Text>
-              </View>
-            </View>
-            <ChevronRight size={16} color={colors.muted} />
-          </View>
-        </TouchableOpacity>
       </View>
 
       <View style={styles.settingsSection}>
@@ -1303,12 +917,6 @@ export function ComposeScreen() {
           <ArrowLeft size={20} color={colors.text} />
         </TouchableOpacity>
         <Text style={styles.composeTitle}>New Message</Text>
-        <TouchableOpacity
-          onPress={() => navigation.navigate('Templates', { returnToCompose: true })}
-          style={[styles.iconButton, { marginRight: spacing.xs }]}
-        >
-          <FileTextIcon size={18} color={colors.accent} />
-        </TouchableOpacity>
         <TouchableOpacity
           style={[buttonStyles.mox, styles.sendButtonHeader]}
           onPress={handleSend}
@@ -1570,32 +1178,12 @@ export function MainTabNavigator() {
         }}
       />
       <Tab.Screen
-        name="Calendar"
-        component={CalendarScreen}
-        options={{
-          tabBarLabel: 'Calendar',
-          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
-            <CalendarIcon size={size} color={color} />
-          ),
-        }}
-      />
-      <Tab.Screen
         name="Settings"
         component={NotionSettingsScreen}
         options={{
           tabBarLabel: 'Settings',
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
             <SettingsIcon size={size} color={color} />
-          ),
-        }}
-      />
-      <Tab.Screen
-        name="DevPortal"
-        component={DevPortalScreen}
-        options={{
-          tabBarLabel: 'Dev Portal',
-          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
-            <TerminalIcon size={size} color={color} />
           ),
         }}
       />
@@ -1661,8 +1249,6 @@ export function RootNavigator() {
         component={AccountConnectScreen}
         options={{ presentation: 'modal' }}
       />
-      <Stack.Screen name="Contacts" component={ContactsScreen} />
-      <Stack.Screen name="Templates" component={TemplatesScreen} />
     </Stack.Navigator>
   );
 }

@@ -50,15 +50,26 @@ export interface FilesPage {
 export const FILES_PAGE_SIZE = 50;
 
 /** Content types the preview pane may render. Everything else is download-only. */
-const PREVIEW_TYPES: Record<string, 'image' | 'pdf'> = {
+export type PreviewKind = 'image' | 'pdf' | 'text';
+
+const PREVIEW_TYPES: Record<string, PreviewKind> = {
   'image/png': 'image',
   'image/jpeg': 'image',
   'image/gif': 'image',
   'image/webp': 'image',
   'application/pdf': 'pdf',
+  'text/plain': 'text',
+  'text/csv': 'text',
+  'text/markdown': 'text',
+  'text/calendar': 'text',
+  'text/vcard': 'text',
+  'application/json': 'text',
 };
 
-export function previewKind(file: Pick<FileItem, 'contentType'>): 'image' | 'pdf' | null {
+/** Text previews show at most this many bytes; the rest is download-only. */
+export const TEXT_PREVIEW_MAX_BYTES = 200 * 1024;
+
+export function previewKind(file: Pick<FileItem, 'contentType'>): PreviewKind | null {
   const type = file.contentType.split(';')[0]?.trim().toLowerCase() ?? '';
   return PREVIEW_TYPES[type] ?? null;
 }

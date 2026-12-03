@@ -1230,8 +1230,15 @@ export class CalendarStore {
 
   // ---- Event CRUD ---------------------------------------------------------
 
-  createEvent(ownerId: string, body: Record<string, unknown>): CalendarEventRecord {
-    return this.createFromPatch(ownerId, parseEventPatch(body), {});
+  /**
+   * `organizer` is the owner's mail identity. Without it the owner id is used,
+   * which is only an address when owner ids are emails (tests, legacy).
+   */
+  createEvent(ownerId: string, body: Record<string, unknown>, organizer?: { email: string; name?: string }): CalendarEventRecord {
+    const org = organizer && organizer.email.includes('@')
+      ? { email: organizer.email.trim().toLowerCase(), ...(organizer.name ? { name: organizer.name } : {}) }
+      : undefined;
+    return this.createFromPatch(ownerId, parseEventPatch(body), org ? { organizer: org } : {});
   }
 
   private createFromPatch(

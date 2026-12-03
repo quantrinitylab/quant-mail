@@ -40,7 +40,10 @@ export function EventPeek({ occ, anchor, calendar, ownerEmail, busy, onClose, on
   const style = usePopoverPosition(anchor, ref);
   const span = occurrenceSpan(occ);
   const me = ownerEmail.trim().toLowerCase();
-  const isOrganizer = !occ.organizer?.email || occ.organizer.email.toLowerCase() === me;
+  // Older events stored the owner's user id (no "@") as organizer; that is the owner too.
+  const orgEmail = occ.organizer?.email?.trim().toLowerCase() ?? '';
+  const isOrganizer = !orgEmail.includes('@') || orgEmail === me;
+  const organizerLabel = isOrganizer ? occ.organizer?.name || ownerEmail || 'You' : occ.organizer?.name || orgEmail;
   const canRespond = !isOrganizer;
   const recurring = isRecurring(occ);
 
@@ -122,7 +125,7 @@ export function EventPeek({ occ, anchor, calendar, ownerEmail, busy, onClose, on
           <Users size={16} aria-hidden />
           <div className="qm-cal-peek-people">
             <div className="qm-cal-person">
-              <span className="qm-cal-person-name">{occ.organizer?.name || occ.organizer?.email || ownerEmail}</span>
+              <span className="qm-cal-person-name">{organizerLabel}</span>
               <span className="qm-cal-muted">Organizer</span>
             </div>
             {occ.attendees.slice(0, 8).map((a) => (

@@ -458,3 +458,44 @@ describe('ingestInvite', () => {
     expect(((await call('GET', `/v1/calendar/events?${range}`, undefined, BOB)).json as EventsBody).events).toHaveLength(1);
   });
 });
+
+describe('organizer identity', () => {
+  it('uses the owner mail address, not the user id, as organizer', async () => {
+    const USER_ID = 'usr_3f1c-organizer';
+    const made = makeRouter({
+      resolveIdentity: (id) => (id === USER_ID ? { emails: ['dana@quantmail.in'], displayName: 'Dana D' } : undefined),
+    });
+    routers.push(made.router);
+    const res = await made.call(
+      'POST',
+      '/v1/calendar/events',
+      { title: 'Planning', start: '2027-03-02T09:00:00Z', end: '2027-03-02T10:00:00Z' },
+      USER_ID,
+    );
+    expect(res.status).toBe(201);
+    const event = (res.json as { event: { organizer: { email: string; name?: string } } }).event;
+    expect(event.organizer).toEqual({ email: 'dana@quantmail.in', name: 'Dana D' });
+  });
+
+  it('prefers the quantmail.in mailbox over an outside signup address', async () => {
+    const USER_ID = 'usr_9a2b-recovery';
+    const made = makeRouter({
+      resolveIdentity: (id) => (id === USER_ID ? { emails: ['dana.personal@example.com'], handle: 'dana' } : undefined),
+    });
+    routers.push(made.router);
+    const res = await made.call(
+      'POST',
+      '/v1/calendar/events',
+      { title: 'Review', start: '2027-03-02T11:00:00Z', end: '2027-03-02T12:00:00Z' },
+      USER_ID,
+    );
+    expect((res.json as { event: { organizer: { email: string } } }).event.organizer.email).toBe('dana@quantmail.in');
+  });
+
+  it('falls back to the owner id without an identity', async () => {
+    const made = makeRouter();
+    routers.push(made.router);
+    const res = await made.call('POST', '/v1/calendar/events', { title: 'Solo', start: '2027-03-02T09:00:00Z', end: '2027-03-02T10:00:00Z' });
+    expect((res.json as { event: { organizer: { email: string } } }).event.organizer.email).toBe(ALICE.toLowerCase());
+  });
+});

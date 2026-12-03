@@ -446,7 +446,8 @@ export function attendeeAddresses(ev: CalendarEvent, ownerEmail: string): string
   const set = new Set<string>();
   for (const email of [ev.organizer?.email, ...ev.attendees.map((a) => a.email)]) {
     const e = (email ?? '').trim();
-    if (e && e.toLowerCase() !== me) set.add(e);
+    // Older events stored the owner's user id (no "@") as organizer; it is not an address.
+    if (e.includes('@') && e.toLowerCase() !== me) set.add(e);
   }
   return [...set];
 }

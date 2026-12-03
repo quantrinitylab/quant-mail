@@ -33,6 +33,7 @@ import {
   formatFileSize,
   listFiles,
   previewKind,
+  TEXT_PREVIEW_MAX_BYTES,
   type FileDirection,
   type FileItem,
   type FileKind,
@@ -110,7 +111,14 @@ export default function FilesApp(props: SuiteAppProps) {
   const [selected, setSelected] = useState<FileItem | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [sharing, setSharing] = useState(false);
-  const [preview, setPreview] = useState<{ id: string; url: string | null; error: string | null; loading: boolean } | null>(null);
+  const [preview, setPreview] = useState<{
+    id: string;
+    url: string | null;
+    text?: string;
+    truncated?: boolean;
+    error: string | null;
+    loading: boolean;
+  } | null>(null);
   const requestRef = useRef(0);
   const notifyRef = useRef(onNotify);
   notifyRef.current = onNotify;
@@ -204,9 +212,16 @@ export default function FilesApp(props: SuiteAppProps) {
     let cancelled = false;
     let created: string | null = null;
     setPreview({ id: selectedId, url: null, error: null, loading: true });
+    const isText = previewKind(selected) === 'text';
     void fetchFileBlob(selected)
-      .then((blob) => {
+      .then(async (blob) => {
         if (cancelled) return;
+        if (isText) {
+          const text = await blob.slice(0, TEXT_PREVIEW_MAX_BYTES).text();
+          if (cancelled) return;
+          setPreview({ id: selectedId, url: null, text, truncated: blob.size > TEXT_PREVIEW_MAX_BYTES, error: null, loading: false });
+          return;
+        }
         created = URL.createObjectURL(blob);
         setPreview({ id: selectedId, url: created, error: null, loading: false });
       })
@@ -491,6 +506,13 @@ export default function FilesApp(props: SuiteAppProps) {
                   src={activePreview.url}
                   sandbox="allow-scripts allow-same-origin"
                 />
+              ) : activePreview?.text !== undefined && previewKind(selected) === 'text' ? (
+                <div className="qf-preview-text-wrap">
+                  <pre className="qf-preview-text" tabIndex={0} aria-label={`Contents of ${selected.filename}`}>
+                    {activePreview.text || '(empty file)'}
+                  </pre>
+                  {activePreview.truncated ? <p className="qf-preview-note">Showing the first 200 KB. Download the file to see all of it.</p> : null}
+                </div>
               ) : (
                 <div className="qf-state">
                   <span className={`qf-ico qf-k-${selected.kind} qf-ico-lg`}>{kindIcon(selected.kind, 36)}</span>

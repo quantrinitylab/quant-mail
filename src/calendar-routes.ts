@@ -316,7 +316,15 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
             target = grant.ownerId;
           }
         }
-        const rec = store.createEvent(target, body);
+        const targetIdentity = identityOf(target);
+        // The signup email may be an outside recovery address; invites should show the mailbox address.
+        const ownEmails = targetIdentity?.emails ?? [];
+        const primary = ownEmails.find((e) => e.endsWith('@quantmail.in')) ?? ownEmails[0];
+        const rec = store.createEvent(
+          target,
+          body,
+          primary ? { email: primary, ...(targetIdentity?.displayName ? { name: targetIdentity.displayName } : {}) } : undefined,
+        );
         const event = toPublicEvent(rec);
         notify(target, 'request', rec, event, recipientsOf(target, rec.attendees));
         ctx.sendJson(201, { event });

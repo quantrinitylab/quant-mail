@@ -80,7 +80,22 @@ export function TimeGrid(props: TimeGridProps) {
   const firstKey = days.length ? dayKey(days[0]!) : '';
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = SCROLL_TO_HOUR * HOUR_PX - 4;
+    if (!el) return;
+    // Start at working hours, unless today is shown and the current time
+    // falls outside that window (early morning / late evening): then start
+    // just above "now" so new events at the default time are visible.
+    let hour = SCROLL_TO_HOUR;
+    if (days.some((d) => sameDay(d, now))) {
+      const visibleHours = Math.max(1, Math.floor(el.clientHeight / HOUR_PX));
+      const nowHour = now.getHours();
+      if (nowHour < SCROLL_TO_HOUR || nowHour >= SCROLL_TO_HOUR + visibleHours - 1) {
+        hour = Math.max(0, nowHour - 1);
+      }
+    }
+    // Hour labels are centred on their line (translateY(-50%)), so leave
+    // room above the first visible hour or its label is clipped.
+    el.scrollTop = Math.max(0, hour * HOUR_PX - 14);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only re-scroll when the visible range changes, not every clock tick
   }, [firstKey, days.length]);
 
   const { allDay, timed } = useMemo(() => {

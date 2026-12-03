@@ -858,6 +858,16 @@ export default function SettingsModal({
       <p className="qs-row-desc">
         Use at least {MIN_PASSWORD_LENGTH} characters. You stay signed in on this device after changing it.
       </p>
+      <input
+        type="text"
+        name="username"
+        autoComplete="username"
+        value={address}
+        readOnly
+        hidden
+        aria-hidden
+        tabIndex={-1}
+      />
       <label className="qs-field">
         <span>Current password</span>
         <input

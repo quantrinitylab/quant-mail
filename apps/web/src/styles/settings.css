@@ -658,11 +658,12 @@
   }
   .qs-modal .qs-content > .qs-close { display: none; }
   .qs-modal .qs-back { display: inline-flex; }
-  .qs-row { flex-wrap: wrap; gap: 12px; }
-  .qs-row-text { flex: 1 1 200px; }
+  .qs-row:not(.stack) { flex-wrap: wrap; gap: 12px; }
+  .qs-row:not(.stack) > .qs-row-text { flex: 1 1 200px; }
   .qs-row-control { flex-wrap: wrap; max-width: 100%; }
   .qs-form { max-width: none; }
-  .qs-grid, .qs-shortcuts, .qs-provider-grid, .qs-theme-tiles { grid-template-columns: 1fr; }
+  .qs-grid, .qs-shortcuts, .qs-provider-grid { grid-template-columns: 1fr; }
+  .qs-theme-tiles { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 8px; }
   .qs-rule { grid-template-columns: 1fr 1fr; }
   .qs-rule .qs-input { grid-column: 1 / -1; }
 }

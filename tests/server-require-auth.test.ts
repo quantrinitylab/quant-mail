@@ -195,4 +195,38 @@ describe('local @quantmail.in delivery', () => {
     expect(ghost.status).toBe(422);
     expect(((await ghost.json()) as { error: { code: string } }).error.code).toBe('NO_LOCAL_MAILBOX');
   });
+
+  it('routes postmaster@ and abuse@ to QUANTMAIL_POSTMASTER_HANDLE, and rejects them when unset', async () => {
+    const previous = process.env['QUANTMAIL_POSTMASTER_HANDLE'];
+    try {
+      delete process.env['QUANTMAIL_POSTMASTER_HANDLE'];
+      const plainUrl = await startServer();
+      const sender = await signup(plainUrl, 'alicenopm');
+      const rejected = await post(
+        plainUrl,
+        '/v1/mail/send',
+        { from: 'alicenopm@quantmail.in', to: ['postmaster@quantmail.in'], subject: 'x', body: 'y' },
+        sender.token,
+      );
+      expect(rejected.status).toBe(422);
+
+      process.env['QUANTMAIL_POSTMASTER_HANDLE'] = '@AdminPm';
+      const url = await startServer();
+      const alice = await signup(url, 'alicepm');
+      const admin = await signup(url, 'adminpm');
+      for (const [to, subject] of [
+        ['postmaster@quantmail.in', 'Postmaster report'],
+        ['Abuse@QuantMail.in', 'Abuse report'],
+      ] as const) {
+        const sent = await post(url, '/v1/mail/send', { from: 'alicepm@quantmail.in', to: [to], subject, body: 'hi' }, alice.token);
+        expect(sent.status, await sent.clone().text()).toBe(201);
+      }
+      const res = await fetch(`${url}/v1/mail/threads?folder=INBOX`, { headers: { authorization: `Bearer ${admin.token}` } });
+      const subjects = ((await res.json()) as { threads: Array<{ subject: string }> }).threads.map((t) => t.subject);
+      expect(subjects).toEqual(expect.arrayContaining(['Postmaster report', 'Abuse report']));
+    } finally {
+      if (previous === undefined) delete process.env['QUANTMAIL_POSTMASTER_HANDLE'];
+      else process.env['QUANTMAIL_POSTMASTER_HANDLE'] = previous;
+    }
+  });
 });

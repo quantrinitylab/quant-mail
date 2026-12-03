@@ -724,11 +724,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     .map((d: string) => d.trim().toLowerCase())
     .filter(Boolean);
 
+  // RFC 5321 s4.5.1 / RFC 2142: postmaster@ (and abuse@) must be deliverable. They are
+  // reserved handles, so mail for them goes to the admin handle named in the env.
+  const roleAliasTarget = (process.env['QUANTMAIL_POSTMASTER_HANDLE'] ?? '').trim().replace(/^@/, '').toLowerCase();
+  const ROLE_ALIASES = new Set(['postmaster', 'abuse']);
+  const resolveLocalPart = (localPart: string): string =>
+    roleAliasTarget && ROLE_ALIASES.has(localPart) ? roleAliasTarget : localPart;
+
   /** Stores a raw message in the mailbox of each local recipient. Returns the recipients that had a mailbox. */
   const deliverToLocalMailboxes = (recipients: string[], raw: string): string[] => {
     const delivered: string[] = [];
-    for (const recipient of recipients) {
-      const [localPart, domain] = recipient.toLowerCase().split('@');
+    for (const original of recipients) {
+      const [rawLocal, domain] = original.toLowerCase().split('@');
+      const localPart = rawLocal ? resolveLocalPart(rawLocal) : rawLocal;
+      const recipient = localPart && domain ? `${localPart}@${domain}` : original;
       if (!localPart || !domain || !localMailDomains.includes(domain)) continue;
       // Called only at send/receive time, after getUserByHandle (declared below) is initialized.
       const user = getUserByHandle(localPart);
@@ -739,7 +748,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         continue;
       }
       inbox.ingestEmail({ ownerId: account.ownerId, accountId: account.accountId, rawEmail: raw });
-      delivered.push(recipient);
+      delivered.push(original);
     }
     return delivered;
   };
@@ -3939,10 +3948,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     };
     const isKnownRecipient = (address: string): boolean => {
       const email = address.trim().toLowerCase();
-      const [localPart, domain] = email.split('@');
+      const [rawLocal, domain] = email.split('@');
+      const localPart = rawLocal ? resolveLocalPart(rawLocal) : rawLocal;
       if (!localPart || !domain || !localMailDomains.includes(domain)) return false;
       if (getUserByHandle(localPart)) return true;
-      if (sqliteStore) return sqliteStore.listAllAccounts().some((r) => r.email.toLowerCase() === email);
+      if (sqliteStore) return sqliteStore.listAllAccounts().some((r) => r.email.toLowerCase() === `${localPart}@${domain}`);
       return false;
     };
     inboundServer = new SmtpInboundServer({

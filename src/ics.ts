@@ -7,9 +7,10 @@
  * Import: unfolds lines, reads TZID / UTC / floating / DATE values, RRULE subset, EXDATE, overrides.
  */
 import { randomUUID } from 'node:crypto';
-import { WEEKDAYS, isValidTimeZone, tzOffsetMs, zonedParts, zonedToUtc } from './calendar-engine.js';
+import { WEEKDAYS, isValidTimeZone, normalizeByDayToken, parseByDayToken, tzOffsetMs, zonedParts, zonedToUtc } from './calendar-engine.js';
 import type {
   Attendee,
+  ByDayToken,
   AttendeeType,
   CalendarEventRecord,
   EventStatus,
@@ -22,7 +23,7 @@ import type {
   Weekday,
 } from './calendar-engine.js';
 
-export type IcsMethod = 'REQUEST' | 'CANCEL' | 'PUBLISH';
+export type IcsMethod = 'REQUEST' | 'CANCEL' | 'PUBLISH' | 'REPLY';
 
 export interface ParsedIcsOverride {
   recurrenceId: string;
@@ -52,6 +53,8 @@ export interface ParsedIcsEvent {
   sensitivity?: Sensitivity;
   status?: EventStatus;
   organizer?: { email: string; name?: string };
+  /** COMMENT of an iTIP REPLY. */
+  comment?: string;
   exdates: string[];
   overrides: ParsedIcsOverride[];
   sequence: number;
@@ -256,8 +259,10 @@ function instanceView(rec: CalendarEventRecord, key: string): EventView {
 
 function rruleText(r: Recurrence, isAllDay: boolean): string {
   const parts = [`FREQ=${r.freq}`, `INTERVAL=${r.interval}`];
+  if (r.byMonth && r.byMonth.length > 0) parts.push(`BYMONTH=${r.byMonth.join(',')}`);
   if (r.byDay && r.byDay.length > 0) parts.push(`BYDAY=${r.byDay.join(',')}`);
   if (r.byMonthDay !== undefined) parts.push(`BYMONTHDAY=${r.byMonthDay}`);
+  if (r.bySetPos && r.bySetPos.length > 0) parts.push(`BYSETPOS=${r.bySetPos.join(',')}`);
   if (r.count !== undefined) parts.push(`COUNT=${r.count}`);
   if (r.until !== undefined) {
     const until = Date.parse(r.until);
@@ -348,6 +353,36 @@ export function buildIcs(records: CalendarEventRecord[], opts: BuildIcsOptions):
     }
   }
   lines.push('END:VCALENDAR');
+  return lines.map(foldLine).join(CRLF) + CRLF;
+}
+
+export interface ReplyIcsInput {
+  attendeeEmail: string;
+  attendeeName?: string | undefined;
+  response: 'accepted' | 'tentative' | 'declined';
+  comment?: string | undefined;
+  now: Date;
+  /** Original start ISO of the occurrence being answered (adds RECURRENCE-ID). */
+  occurrenceIso?: string | undefined;
+}
+
+/** iTIP METHOD:REPLY for one attendee: same UID and SEQUENCE as the invitation, one ATTENDEE with PARTSTAT. */
+export function buildReplyIcs(rec: CalendarEventRecord, input: ReplyIcsInput): string {
+  const form = formFor(rec);
+  const only = input.occurrenceIso === undefined ? undefined : new Date(Date.parse(input.occurrenceIso)).toISOString();
+  const view = only !== undefined && rec.recurrence ? instanceView(rec, only) : masterView(rec);
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//QuantMail//Calendar//EN', 'CALSCALE:GREGORIAN', 'METHOD:REPLY'];
+  if (form.kind === 'tz') lines.push(...vtimezone(form.tz, view.startMs - DAY_MS, view.endMs + DAY_MS));
+  lines.push('BEGIN:VEVENT', `UID:${rec.uid}`, `DTSTAMP:${utcStamp(input.now.getTime())}`);
+  if (only !== undefined && rec.recurrence) lines.push(timeProp('RECURRENCE-ID', Date.parse(only), form));
+  lines.push(timeProp('DTSTART', view.startMs, form), timeProp('DTEND', view.endMs, form), `SEQUENCE:${rec.sequence}`);
+  const org = rec.organizer;
+  lines.push(`ORGANIZER${org.name ? `;CN=${paramValue(org.name)}` : ''}:mailto:${org.email}`);
+  const cn = input.attendeeName ? `CN=${paramValue(input.attendeeName)};` : '';
+  lines.push(`ATTENDEE;${cn}PARTSTAT=${PARTSTAT[input.response]}:mailto:${input.attendeeEmail}`);
+  lines.push(`SUMMARY:${escapeText(view.title)}`);
+  if (input.comment) lines.push(`COMMENT:${escapeText(input.comment)}`);
+  lines.push('END:VEVENT', 'END:VCALENDAR');
   return lines.map(foldLine).join(CRLF) + CRLF;
 }
 
@@ -446,15 +481,38 @@ function parseRrule(value: string, isAllDay: boolean): Recurrence | undefined {
   if (!freq || !FREQS.includes(freq)) return undefined;
   const interval = Number.parseInt(parts.INTERVAL ?? '1', 10);
   const r: Recurrence = { freq, interval: Number.isFinite(interval) ? Math.min(99, Math.max(1, interval)) : 1 };
-  if (parts.BYDAY && freq === 'WEEKLY') {
-    const days = parts.BYDAY.split(',')
-      .map((d) => d.replace(/^[+-]?\d+/, '').trim().toUpperCase())
-      .filter((d): d is Weekday => (WEEKDAYS as readonly string[]).includes(d));
-    if (days.length > 0) r.byDay = [...new Set(days)];
+  if (parts.BYDAY && freq !== 'DAILY') {
+    if (freq === 'WEEKLY') {
+      const days = parts.BYDAY.split(',')
+        .map((d) => d.replace(/^[+-]?\d+/, '').trim().toUpperCase())
+        .filter((d): d is Weekday => (WEEKDAYS as readonly string[]).includes(d));
+      if (days.length > 0) r.byDay = WEEKDAYS.filter((d) => days.includes(d));
+    } else {
+      const maxOrd = freq === 'MONTHLY' ? 5 : 53;
+      const tokens: ByDayToken[] = [];
+      for (const raw of parts.BYDAY.split(',')) {
+        const tok = normalizeByDayToken(raw);
+        if (tok === null) continue;
+        const { ord } = parseByDayToken(tok);
+        if (Math.abs(ord) > maxOrd) continue;
+        if (!tokens.includes(tok)) tokens.push(tok);
+      }
+      if (tokens.length > 0) r.byDay = tokens.slice(0, 14);
+    }
   }
-  if (parts.BYMONTHDAY && freq === 'MONTHLY') {
+  if (parts.BYMONTHDAY && (freq === 'MONTHLY' || freq === 'YEARLY')) {
     const n = Number.parseInt(parts.BYMONTHDAY.split(',')[0] ?? '', 10);
-    if (n >= 1 && n <= 31) r.byMonthDay = n;
+    if (n !== 0 && n >= -31 && n <= 31) r.byMonthDay = n;
+  }
+  if (parts.BYMONTH && freq === 'YEARLY') {
+    const months = [...new Set(parts.BYMONTH.split(',').map((m) => Number.parseInt(m, 10)))].filter((m) => m >= 1 && m <= 12);
+    if (months.length > 0) r.byMonth = months.sort((a, b) => a - b);
+  }
+  if (parts.BYSETPOS && (freq === 'MONTHLY' || freq === 'YEARLY') && (r.byDay || r.byMonthDay !== undefined)) {
+    const pos = [...new Set(parts.BYSETPOS.split(',').map((m) => Number.parseInt(m, 10)))].filter(
+      (n) => Number.isFinite(n) && n !== 0 && n >= -366 && n <= 366,
+    );
+    if (pos.length > 0) r.bySetPos = pos.slice(0, 10);
   }
   if (parts.COUNT) {
     const n = Number.parseInt(parts.COUNT, 10);
@@ -536,6 +594,8 @@ function convert(raw: RawEvent): Converted | null {
   };
   const title = text('SUMMARY');
   if (title) event.title = title.slice(0, 255);
+  const comment = text('COMMENT');
+  if (comment) event.comment = comment.slice(0, 2000);
   const location = text('LOCATION');
   if (location) event.location = location.slice(0, 500);
   const description = text('DESCRIPTION');
@@ -609,6 +669,16 @@ function convert(raw: RawEvent): Converted | null {
     if (d) out.recurrenceId = new Date(d.ms).toISOString();
   }
   return out;
+}
+
+/** The iTIP METHOD of a VCALENDAR (REQUEST, CANCEL, REPLY, PUBLISH, ...), uppercased; undefined when absent. */
+export function parseIcsMethod(text: string): string | undefined {
+  for (const line of text.replace(/\r?\n[ \t]/g, '').split(/\r?\n/).slice(0, 200)) {
+    const m = /^METHOD(?:;[^:]*)?:(.*)$/i.exec(line.trim());
+    if (m) return (m[1] ?? '').trim().toUpperCase() || undefined;
+    if (/^BEGIN:VEVENT/i.test(line.trim())) break;
+  }
+  return undefined;
 }
 
 /** Parses VEVENTs; instances with RECURRENCE-ID become overrides of their series master (same UID). */

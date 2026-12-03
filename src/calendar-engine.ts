@@ -48,11 +48,18 @@ export interface Attendee {
 export const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'] as const;
 export type Weekday = (typeof WEEKDAYS)[number];
 export type RecurrenceFreq = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY';
+/** A weekday (`MO`) or an ordinal weekday (`2MO`, `-1FR`; MONTHLY and YEARLY only). */
+export type ByDayToken = Weekday | `${number}${Weekday}`;
 export interface Recurrence {
   freq: RecurrenceFreq;
   interval: number;
-  byDay?: Weekday[];
+  byDay?: ByDayToken[];
+  /** Day of month; negative values count from the end (-1 = last day). */
   byMonthDay?: number;
+  /** 1-based positions (negative from the end) picked from each period's candidate set. */
+  bySetPos?: number[];
+  /** Months 1-12 (YEARLY only). */
+  byMonth?: number[];
   count?: number;
   until?: string;
 }
@@ -94,7 +101,20 @@ export interface EventOccurrence extends CalendarEvent {
   occurrenceEnd: string;
   isException: boolean;
   color: CalendarColor;
+  /** Set when the event lives in a calendar another user shared with the requester. */
+  shared?: boolean;
+  permission?: SharePermission;
 }
+
+/** A calendar another user shared with the requesting identity. */
+export interface SharedGrant {
+  ownerId: string;
+  calendar: Calendar;
+  permission: SharePermission;
+}
+
+/** A calendar returned to its grantee. */
+export type SharedCalendar = Calendar & { shared: true; permission: SharePermission; ownerName?: string };
 
 /** Fields a single occurrence may override. `null` clears an optional master field. */
 export interface OccurrenceOverride {
@@ -124,6 +144,8 @@ export interface CalendarEventRecord extends CalendarEvent {
 export interface CalendarStoreOptions {
   dbPath?: string;
   now?: () => Date;
+  /** Max events written by one export (default 50000). */
+  exportLimit?: number;
 }
 
 export interface TimeSlot {
@@ -149,6 +171,23 @@ export interface UpdateResult {
   truncated?: CalendarEventRecord;
 }
 
+export interface RespondResult {
+  event: CalendarEvent | EventOccurrence;
+  record: CalendarEventRecord;
+  response: 'accepted' | 'tentative' | 'declined';
+  /** The attendee address the response is recorded under (matches the invite). */
+  attendeeEmail: string;
+  attendeeName?: string;
+  comment?: string;
+  occurrenceIso?: string;
+}
+
+export type IngestAction = 'created' | 'updated' | 'cancelled' | 'reply-applied' | 'ignored';
+export interface IngestResult {
+  action: IngestAction;
+  eventId?: string;
+}
+
 export interface DeleteResult {
   scope: EditScope;
   record: CalendarEventRecord;
@@ -166,6 +205,7 @@ const MINUTE_MS = 60_000;
 const MAX_CALENDARS = 50;
 const MAX_EVENTS = 50_000;
 const MAX_LIST = 5000;
+export const EXPORT_LIMIT = 50_000;
 const MAX_FREE_SLOTS = 1000;
 const MAX_REMINDER_MINUTES = 40_320;
 const MIN_MS = Date.UTC(1970, 0, 1);
@@ -377,6 +417,82 @@ export interface SeriesSpec {
 
 const LAST_DAY = dayNumber(2199, 12, 31);
 
+const BYDAY_RE = /^([+-]?\d{1,2})?(SU|MO|TU|WE|TH|FR|SA)$/;
+
+/** Splits `2MO` / `-1FR` / `MO` into an ordinal (0 = every) and a weekday index (0 = Sunday). */
+export function parseByDayToken(token: string): { ord: number; dow: number; day: Weekday } {
+  const m = BYDAY_RE.exec(token);
+  if (!m) return { ord: 0, dow: 0, day: 'SU' };
+  const day = m[2] as Weekday;
+  return { ord: m[1] === undefined ? 0 : Number(m[1]), dow: WEEKDAYS.indexOf(day), day };
+}
+
+/** Normalizes `+2MO` to `2MO`; returns null when the token is not a valid BYDAY value. */
+export function normalizeByDayToken(token: string): ByDayToken | null {
+  const m = BYDAY_RE.exec(token.trim().toUpperCase());
+  if (!m) return null;
+  const ord = m[1] === undefined ? 0 : Number(m[1]);
+  return (ord === 0 ? m[2] : `${ord}${m[2]}`) as ByDayToken;
+}
+
+function sortedUnique(values: number[]): number[] {
+  return [...new Set(values)].sort((a, b) => a - b);
+}
+
+/** Picks the BYSETPOS positions (1-based, negative from the end) out of an ordered candidate list. */
+function applySetPos(set: number[], pos: number[] | undefined): number[] {
+  if (!pos || pos.length === 0 || set.length === 0) return set;
+  const out: number[] = [];
+  for (const p of pos) {
+    const idx = p > 0 ? p - 1 : set.length + p;
+    const v = set[idx];
+    if (idx >= 0 && v !== undefined) out.push(v);
+  }
+  return sortedUnique(out);
+}
+
+/** Days (as day numbers) of `[from, to]` falling on weekday `dow`, optionally narrowed to the ordinal `ord`. */
+function ordinalWeekdays(from: number, to: number, dow: number, ord: number): number[] {
+  const all: number[] = [];
+  for (let d = from; d <= to; d++) if (civil(d).dow === dow) all.push(d);
+  if (ord === 0) return all;
+  const v = all[ord > 0 ? ord - 1 : all.length + ord];
+  return v === undefined || (ord < 0 && all.length + ord < 0) ? [] : [v];
+}
+
+/** Candidate days of one month for the rule (BYDAY with ordinals, BYMONTHDAY with negatives, else the start day). */
+function monthCandidates(r: Recurrence, year: number, month: number, startDom: number): number[] {
+  const dim = daysInMonth(year, month);
+  const first = dayNumber(year, month, 1);
+  let set: number[] | null = null;
+  if (r.byDay && r.byDay.length > 0) {
+    set = [];
+    for (const token of r.byDay) {
+      const t = parseByDayToken(token);
+      set.push(...ordinalWeekdays(first, first + dim - 1, t.dow, t.ord));
+    }
+  }
+  if (r.byMonthDay !== undefined) {
+    const md = r.byMonthDay > 0 ? r.byMonthDay : dim + r.byMonthDay + 1;
+    const valid = md >= 1 && md <= dim;
+    set = set === null ? (valid ? [first + md - 1] : []) : set.filter((d) => valid && d === first + md - 1);
+  }
+  if (set === null) set = startDom <= dim ? [first + startDom - 1] : [];
+  return sortedUnique(set);
+}
+
+/** Candidate days for a YEARLY rule that has BYDAY but no BYMONTH: ordinals count within the year. */
+function yearDayCandidates(r: Recurrence, year: number): number[] {
+  const first = dayNumber(year, 1, 1);
+  const last = dayNumber(year, 12, 31);
+  const set: number[] = [];
+  for (const token of r.byDay ?? []) {
+    const t = parseByDayToken(token);
+    set.push(...ordinalWeekdays(first, last, t.dow, t.ord));
+  }
+  return sortedUnique(set);
+}
+
 /**
  * Yields original occurrence starts (UTC ms) in order. Dates that match the rule on or after the
  * series start date are generated; COUNT counts generated occurrences (exdates included, per RFC 5545).
@@ -396,8 +512,8 @@ export function* seriesStarts(spec: SeriesSpec, hintMs?: number): Generator<numb
   const weekStart0 = startDay - ((startDow + 6) % 7); // weeks start Monday (WKST=MO)
   const interval = r.interval;
   const untilMs = r.until ? Date.parse(r.until) : Number.POSITIVE_INFINITY;
-  const byDay: readonly Weekday[] = r.byDay && r.byDay.length > 0 ? r.byDay : [WEEKDAYS[startDow] ?? 'MO'];
-  const dayOffsets = byDay.map((d) => (WEEKDAYS.indexOf(d) + 6) % 7).sort((a, b) => a - b);
+  const byDay: readonly string[] = r.byDay && r.byDay.length > 0 ? r.byDay : [WEEKDAYS[startDow] ?? 'MO'];
+  const dayOffsets = byDay.map((d) => (parseByDayToken(d).dow + 6) % 7).sort((a, b) => a - b);
   const toMs = (dayNum: number): number => {
     if (spec.isAllDay) return dayNum * DAY_MS;
     const c = civil(dayNum);
@@ -440,15 +556,23 @@ export function* seriesStarts(spec: SeriesSpec, hintMs?: number): Generator<numb
         const mi = w.month - 1 + p;
         const year = w.year + Math.floor(mi / 12);
         const month = (mi % 12) + 1;
-        const day = r.byMonthDay ?? w.day;
-        if (day <= daysInMonth(year, month)) days.push(dayNumber(year, month, day));
-        else if (year > 2199) return;
+        if (year > 2199) return;
+        days.push(...applySetPos(monthCandidates(r, year, month, w.day), r.bySetPos));
         break;
       }
       case 'YEARLY': {
         const year = w.year + p;
         if (year > 2199) return;
-        if (w.day <= daysInMonth(year, w.month)) days.push(dayNumber(year, w.month, w.day));
+        const yearScoped = !r.byMonth && r.byMonthDay === undefined && !!r.byDay && r.byDay.length > 0;
+        const set: number[] = [];
+        if (yearScoped) {
+          set.push(...yearDayCandidates(r, year));
+        } else {
+          const months = r.byMonth && r.byMonth.length > 0 ? r.byMonth : [w.month];
+          for (const month of months) set.push(...monthCandidates(r, year, month, w.day));
+          set.sort((a, b) => a - b);
+        }
+        days.push(...applySetPos(set, r.bySetPos));
         break;
       }
     }
@@ -523,17 +647,45 @@ export function parseRecurrence(value: unknown): Recurrence {
     interval: value.interval === undefined ? 1 : intIn(value.interval, 'recurrence.interval', 1, 99),
   };
   if (value.byDay !== undefined && value.byDay !== null) {
-    if (freq !== 'WEEKLY') throw bad('recurrence.byDay is only supported for WEEKLY');
-    if (!Array.isArray(value.byDay) || value.byDay.length === 0 || value.byDay.length > 7) {
+    if (freq === 'DAILY') throw bad('recurrence.byDay is not supported for DAILY');
+    if (!Array.isArray(value.byDay) || value.byDay.length === 0 || value.byDay.length > 14) {
       throw bad('recurrence.byDay must be a non-empty list of weekdays');
     }
-    const days = new Set<Weekday>();
-    for (const d of value.byDay) days.add(oneOf(d, WEEKDAYS, 'recurrence.byDay'));
-    out.byDay = WEEKDAYS.filter((d) => days.has(d));
+    const tokens = new Set<string>();
+    for (const d of value.byDay) {
+      if (typeof d !== 'string' || !BYDAY_RE.test(d)) throw bad('recurrence.byDay entries must look like MO, 2MO or -1FR');
+      const t = parseByDayToken(d);
+      if (t.ord !== 0) {
+        if (freq === 'WEEKLY') throw bad('ordinal recurrence.byDay is only supported for MONTHLY and YEARLY');
+        const maxOrd = freq === 'MONTHLY' ? 5 : 53;
+        if (Math.abs(t.ord) > maxOrd) throw bad(`recurrence.byDay ordinal must be between -${maxOrd} and ${maxOrd}`);
+      }
+      tokens.add(t.ord === 0 ? t.day : `${t.ord}${t.day}`);
+    }
+    const list = [...tokens] as ByDayToken[];
+    out.byDay = freq === 'WEEKLY' ? WEEKDAYS.filter((d) => tokens.has(d)) : list;
   }
   if (value.byMonthDay !== undefined && value.byMonthDay !== null) {
-    if (freq !== 'MONTHLY') throw bad('recurrence.byMonthDay is only supported for MONTHLY');
-    out.byMonthDay = intIn(value.byMonthDay, 'recurrence.byMonthDay', 1, 31);
+    if (freq !== 'MONTHLY' && freq !== 'YEARLY') throw bad('recurrence.byMonthDay is only supported for MONTHLY and YEARLY');
+    const n = intIn(value.byMonthDay, 'recurrence.byMonthDay', -31, 31);
+    if (n === 0) throw bad('recurrence.byMonthDay must not be 0');
+    out.byMonthDay = n;
+  }
+  if (value.byMonth !== undefined && value.byMonth !== null) {
+    if (freq !== 'YEARLY') throw bad('recurrence.byMonth is only supported for YEARLY');
+    if (!Array.isArray(value.byMonth) || value.byMonth.length === 0 || value.byMonth.length > 12) {
+      throw bad('recurrence.byMonth must be a non-empty list of months 1-12');
+    }
+    out.byMonth = sortedUnique(value.byMonth.map((m) => intIn(m, 'recurrence.byMonth', 1, 12)));
+  }
+  if (value.bySetPos !== undefined && value.bySetPos !== null) {
+    if (freq !== 'MONTHLY' && freq !== 'YEARLY') throw bad('recurrence.bySetPos is only supported for MONTHLY and YEARLY');
+    if (!Array.isArray(value.bySetPos) || value.bySetPos.length === 0 || value.bySetPos.length > 10) {
+      throw bad('recurrence.bySetPos must be a non-empty list of positions');
+    }
+    if (out.byDay === undefined && out.byMonthDay === undefined) throw bad('recurrence.bySetPos needs byDay or byMonthDay');
+    out.bySetPos = [...new Set(value.bySetPos.map((n) => intIn(n, 'recurrence.bySetPos', -366, 366)))];
+    if (out.bySetPos.includes(0)) throw bad('recurrence.bySetPos must not contain 0');
   }
   if (value.count !== undefined && value.count !== null) out.count = intIn(value.count, 'recurrence.count', 1, 730);
   if (value.until !== undefined && value.until !== null) out.until = iso(parseIsoMs(value.until, 'recurrence.until'));
@@ -791,11 +943,13 @@ function parseHhmm(value: string | null | undefined, field: string, fallback: st
 export class CalendarStore {
   private readonly db: DatabaseSync;
   private readonly clock: () => Date;
+  private readonly exportLimit: number;
 
   constructor(options: CalendarStoreOptions = {}) {
     const path = options.dbPath ?? ':memory:';
     this.db = new DatabaseSync(path);
     this.clock = options.now ?? (() => new Date());
+    this.exportLimit = options.exportLimit !== undefined && options.exportLimit > 0 ? options.exportLimit : EXPORT_LIMIT;
     if (path !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -813,6 +967,29 @@ export class CalendarStore {
 
   private nowIso(): string {
     return this.clock().toISOString();
+  }
+
+  private txDepth = 0;
+
+  /** Runs `fn` in one SQLite transaction (BEGIN IMMEDIATE / COMMIT, ROLLBACK on error). Re-entrant. */
+  private tx<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // The transaction may already be closed by SQLite; the original error matters.
+      }
+      throw error;
+    } finally {
+      this.txDepth -= 1;
+    }
   }
 
   // ---- Calendars ----------------------------------------------------------
@@ -882,10 +1059,73 @@ export class CalendarStore {
   }
 
   deleteCalendar(ownerId: string, id: string): void {
-    const cal = this.getCalendar(ownerId, id);
-    if (cal.isDefault) throw new RouteError('DEFAULT_CALENDAR', 409, 'The default calendar cannot be deleted');
-    this.db.prepare('DELETE FROM cal_events WHERE owner_id = ? AND calendar_id = ?').run(ownerId, id);
-    this.db.prepare('DELETE FROM cal_calendars WHERE id = ? AND owner_id = ?').run(id, ownerId);
+    this.tx(() => {
+      const cal = this.getCalendar(ownerId, id);
+      if (cal.isDefault) throw new RouteError('DEFAULT_CALENDAR', 409, 'The default calendar cannot be deleted');
+      // Events carry their exceptions and reminders in the record; shares live on the calendar row.
+      this.db.prepare('DELETE FROM cal_events WHERE owner_id = ? AND calendar_id = ?').run(ownerId, id);
+      this.db.prepare('DELETE FROM cal_calendars WHERE id = ? AND owner_id = ?').run(id, ownerId);
+    });
+  }
+
+  /** True when `rawId` (event id or occurrenceId) names an event stored under `ownerId`. */
+  ownsEvent(ownerId: string, rawId: string): boolean {
+    if (rawId.length === 0 || rawId.length > 120) return false;
+    const idx = rawId.indexOf(':');
+    const id = idx < 0 ? rawId : rawId.slice(0, idx);
+    return this.db.prepare('SELECT 1 AS x FROM cal_events WHERE id = ? AND owner_id = ?').get(id, ownerId) !== undefined;
+  }
+
+  hasCalendar(ownerId: string, id: string): boolean {
+    return this.db.prepare('SELECT 1 AS x FROM cal_calendars WHERE id = ? AND owner_id = ?').get(id, ownerId) !== undefined;
+  }
+
+  /** Calendars other users shared with any of `emails`. Re-read on every call, so revoking takes effect at once. */
+  sharedGrants(requesterId: string, emails: string[]): SharedGrant[] {
+    const out: SharedGrant[] = [];
+    const seen = new Set<string>();
+    for (const raw of new Set(emails.map((e) => e.trim().toLowerCase()).filter((e) => e !== ''))) {
+      const pattern = `%"email":${JSON.stringify(raw).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      const rows = this.db
+        .prepare("SELECT * FROM cal_calendars WHERE owner_id != ? AND shares_json LIKE ? ESCAPE '\\'")
+        .all(requesterId, pattern) as Row[];
+      for (const row of rows) {
+        const cal = rowToCalendar(row);
+        if (seen.has(cal.id)) continue;
+        const share = cal.shares.find((s) => s.email.toLowerCase() === raw);
+        if (!share) continue;
+        seen.add(cal.id);
+        out.push({ ownerId: cal.ownerId, calendar: cal, permission: share.permission });
+      }
+    }
+    return out;
+  }
+
+  /** The grant covering an event (by id or occurrenceId) that lives in a calendar shared with the requester. */
+  findSharedEvent(rawId: string, grants: SharedGrant[]): SharedGrant | null {
+    if (grants.length === 0 || rawId.length === 0 || rawId.length > 120) return null;
+    const idx = rawId.indexOf(':');
+    const id = idx < 0 ? rawId : rawId.slice(0, idx);
+    const row = this.db.prepare('SELECT owner_id, calendar_id FROM cal_events WHERE id = ?').get(id) as Row | undefined;
+    if (!row) return null;
+    return grants.find((g) => g.ownerId === row.owner_id && g.calendar.id === row.calendar_id) ?? null;
+  }
+
+  /** Occurrences of the calendars in `grants` within a validated range, tagged shared with their permission. */
+  listSharedEvents(
+    grants: SharedGrant[],
+    filters: { start: unknown; end: unknown; calendarId?: string | null; q?: string | null },
+  ): EventOccurrence[] {
+    const { startMs, endMs } = parseRange(filters.start, filters.end);
+    const q = filters.q && filters.q.trim() !== '' ? filters.q.trim().toLowerCase().slice(0, 200) : undefined;
+    const out: EventOccurrence[] = [];
+    for (const g of grants) {
+      if (filters.calendarId && filters.calendarId !== g.calendar.id) continue;
+      for (const occ of this.occurrencesBetween(g.ownerId, startMs, endMs, g.calendar.id, q)) {
+        out.push({ ...occ, shared: true, permission: g.permission });
+      }
+    }
+    return out;
   }
 
   setShares(ownerId: string, id: string, shares: unknown): Calendar {
@@ -971,14 +1211,21 @@ export class CalendarStore {
   }
 
   listEventRecords(ownerId: string, calendarId?: string): CalendarEventRecord[] {
+    return this.listEventRecordsLimited(ownerId, calendarId).records;
+  }
+
+  /** Series records for export, at most `exportLimit` (default 50000); `truncated` is true when more exist. */
+  listEventRecordsLimited(ownerId: string, calendarId?: string): { records: CalendarEventRecord[]; truncated: boolean } {
+    const limit = this.exportLimit;
     const rows = (
       calendarId === undefined
-        ? this.db.prepare('SELECT * FROM cal_events WHERE owner_id = ? ORDER BY first_start_ms LIMIT ?').all(ownerId, MAX_LIST)
+        ? this.db.prepare('SELECT * FROM cal_events WHERE owner_id = ? ORDER BY first_start_ms, rowid LIMIT ?').all(ownerId, limit + 1)
         : this.db
-            .prepare('SELECT * FROM cal_events WHERE owner_id = ? AND calendar_id = ? ORDER BY first_start_ms LIMIT ?')
-            .all(ownerId, calendarId, MAX_LIST)
+            .prepare('SELECT * FROM cal_events WHERE owner_id = ? AND calendar_id = ? ORDER BY first_start_ms, rowid LIMIT ?')
+            .all(ownerId, calendarId, limit + 1)
     ) as Row[];
-    return rows.map(rowToRecord);
+    const truncated = rows.length > limit;
+    return { records: rows.slice(0, limit).map(rowToRecord), truncated };
   }
 
   // ---- Event CRUD ---------------------------------------------------------
@@ -1132,12 +1379,14 @@ export class CalendarStore {
     }
 
     if (origMs !== null && scope === 'following' && origMs !== Date.parse(rec.start) && rec.recurrence) {
-      const { head, tail } = this.split(rec, origMs);
-      this.applyMasterPatch(ownerId, tail, p, Date.parse(tail.start) === origMs ? null : origMs);
-      validateRecord(tail);
-      this.saveRecord(head, false);
-      this.saveRecord(tail, true);
-      return { event: toPublicEvent(tail), record: tail, previous, truncated: head };
+      return this.tx(() => {
+        const { head, tail } = this.split(rec, origMs);
+        this.applyMasterPatch(ownerId, tail, p, Date.parse(tail.start) === origMs ? null : origMs);
+        validateRecord(tail);
+        this.saveRecord(head, false);
+        this.saveRecord(tail, true);
+        return { event: toPublicEvent(tail), record: tail, previous, truncated: head };
+      });
     }
 
     this.applyMasterPatch(ownerId, rec, p, origMs);
@@ -1211,26 +1460,46 @@ export class CalendarStore {
     return { scope: 'following', record: rec, occurrenceIso: key };
   }
 
-  respond(ownerId: string, id: string, body: Record<string, unknown>): { event: CalendarEvent | EventOccurrence; record: CalendarEventRecord } {
+  /**
+   * Records the owner's RSVP. `identityEmails` are the owner's other addresses (aliases, handle address)
+   * so an invite sent to any of them is matched. The result carries what an iTIP REPLY needs.
+   */
+  respond(
+    ownerId: string,
+    id: string,
+    body: Record<string, unknown>,
+    identityEmails: string[] = [],
+  ): RespondResult {
     const response = oneOf(body.response, ['accepted', 'tentative', 'declined'] as const, 'response');
-    if (body.comment !== undefined && body.comment !== null) clearableText(body.comment, 'comment', 2000);
+    const comment = body.comment === undefined || body.comment === null ? undefined : (clearableText(body.comment, 'comment', 2000) ?? undefined);
     const { rec, origMs } = this.resolve(ownerId, id);
-    const me = ownerEmail(ownerId);
+    const mine = new Set([ownerEmail(ownerId), ...identityEmails.map((e) => e.trim().toLowerCase())]);
+    const isMe = (a: Attendee): boolean => mine.has(a.email.toLowerCase());
+    const listed = (origMs !== null ? (rec.overrides[iso(origMs)]?.attendees ?? rec.attendees) : rec.attendees).find(isMe);
+    const attendeeEmail = listed?.email ?? ownerEmail(ownerId);
     if (origMs !== null) {
       const key = iso(origMs);
       const ov = rec.overrides[key] ?? {};
       ov.myResponse = response;
-      if (ov.attendees) ov.attendees = ov.attendees.map((a) => (a.email === me ? { ...a, response } : a));
+      if (ov.attendees) ov.attendees = ov.attendees.map((a) => (isMe(a) ? { ...a, response } : a));
       rec.overrides[key] = ov;
     } else {
       rec.myResponse = response;
     }
-    if (origMs === null) rec.attendees = rec.attendees.map((a) => (a.email === me ? { ...a, response } : a));
+    if (origMs === null) rec.attendees = rec.attendees.map((a) => (isMe(a) ? { ...a, response } : a));
     rec.updatedAt = this.nowIso();
     this.saveRecord(rec, false);
-    if (origMs === null) return { event: toPublicEvent(rec), record: rec };
+    const base: RespondResult = {
+      event: toPublicEvent(rec),
+      record: rec,
+      response,
+      attendeeEmail,
+      ...(listed?.name ? { attendeeName: listed.name } : {}),
+      ...(comment ? { comment } : {}),
+    };
+    if (origMs === null) return base;
     const color = this.colorMap(ownerId).get(rec.calendarId) ?? 'blue';
-    return { event: makeOccurrence(rec, color, origMs), record: rec };
+    return { ...base, event: makeOccurrence(rec, color, origMs), occurrenceIso: iso(origMs) };
   }
 
   // ---- Queries ------------------------------------------------------------
@@ -1371,6 +1640,134 @@ export class CalendarStore {
       out.push({ occurrenceId: o.occurrenceId, title: o.title, occurrenceStart: o.occurrenceStart, remindAt: iso(remindAt) });
     }
     out.sort((a, b) => a.remindAt.localeCompare(b.remindAt));
+    return out;
+  }
+
+  // ---- Incoming iTIP ------------------------------------------------------
+
+  /**
+   * Applies a parsed iTIP message to the owner's calendar. `fromEmail` (the verified mail sender) must match
+   * the organizer for REQUEST/CANCEL and the attendee for REPLY; otherwise the message is ignored.
+   * `toEmails` lists the owner's other addresses so the matching ATTENDEE entry is found.
+   */
+  ingestParsed(
+    ownerId: string,
+    method: string | undefined,
+    events: ParsedIcsEvent[],
+    opts: { fromEmail?: string | undefined; toEmails?: string[] | undefined } = {},
+  ): IngestResult {
+    const ev = events[0];
+    if (!ev || !method) return { action: 'ignored' };
+    const from = opts.fromEmail?.trim().toLowerCase() || undefined;
+    const me = ownerEmail(ownerId);
+    const mine = new Set([me, ...(opts.toEmails ?? []).map((e) => e.trim().toLowerCase())]);
+    const baseUid = ev.uid.includes('#') ? ev.uid.slice(0, ev.uid.indexOf('#')) : ev.uid;
+    const existingRow = this.db.prepare('SELECT * FROM cal_events WHERE owner_id = ? AND uid = ?').get(ownerId, baseUid) as
+      | Row
+      | undefined;
+    const existing = existingRow ? rowToRecord(existingRow) : undefined;
+    const organizerEmail = ev.organizer?.email.toLowerCase();
+
+    return this.tx((): IngestResult => {
+      if (method === 'REQUEST') {
+        if (from !== undefined && organizerEmail !== undefined && organizerEmail !== from) return { action: 'ignored' };
+        if (existing) {
+          if (existing.organizer.email.toLowerCase() === me) return { action: 'ignored' };
+          if (from !== undefined && existing.organizer.email.toLowerCase() !== from) return { action: 'ignored' };
+          if (ev.sequence <= existing.sequence) return { action: 'ignored' };
+          const p = parseEventPatch({
+            title: ev.title || '(No title)',
+            start: ev.start,
+            end: ev.end,
+            timeZone: ev.timeZone,
+            isAllDay: ev.isAllDay,
+            location: ev.location ?? null,
+            description: ev.description ?? null,
+            onlineMeetingUrl: ev.onlineMeetingUrl ?? null,
+            recurrence: ev.recurrence ?? null,
+            status: 'confirmed',
+          });
+          p.attendees = this.inviteAttendees(ev, mine, existing.myResponse);
+          this.applyMasterPatch(ownerId, existing, p, null);
+          existing.exdates = ev.exdates.map((d) => iso(parseIsoMs(d, 'exdate')));
+          existing.sequence = ev.sequence;
+          this.saveRecord(existing, false);
+          return { action: 'updated', eventId: existing.id };
+        }
+        const organizer = ev.organizer ? { ...ev.organizer, email: normalizeEmail(ev.organizer.email) } : from ? { email: from } : null;
+        if (!organizer) return { action: 'ignored' };
+        const p = parseEventPatch({
+          title: ev.title || '(No title)',
+          start: ev.start,
+          end: ev.end,
+          timeZone: ev.timeZone,
+          isAllDay: ev.isAllDay,
+          location: ev.location,
+          description: ev.description,
+          onlineMeetingUrl: ev.onlineMeetingUrl,
+          recurrence: ev.recurrence ?? null,
+          reminderMinutes: ev.reminderMinutes,
+          categories: ev.categories,
+          showAs: 'tentative',
+        });
+        p.attendees = this.inviteAttendees(ev, mine, 'none');
+        const exdates = ev.exdates.map((d) => iso(parseIsoMs(d, 'exdate')));
+        const rec = this.createFromPatch(ownerId, p, {
+          uid: ev.uid,
+          organizer,
+          myResponse: 'none',
+          sequence: ev.sequence,
+          exdates,
+        });
+        return { action: 'created', eventId: rec.id };
+      }
+      if (method === 'CANCEL') {
+        if (!existing || existing.organizer.email.toLowerCase() === me) return { action: 'ignored' };
+        if (from !== undefined && existing.organizer.email.toLowerCase() !== from) return { action: 'ignored' };
+        existing.status = 'cancelled';
+        existing.sequence = Math.max(existing.sequence, ev.sequence);
+        existing.updatedAt = this.nowIso();
+        this.saveRecord(existing, false);
+        return { action: 'cancelled', eventId: existing.id };
+      }
+      if (method === 'REPLY') {
+        if (!existing || existing.organizer.email.toLowerCase() !== me) return { action: 'ignored' };
+        const reply = ev.attendees?.[0];
+        if (!reply) return { action: 'ignored' };
+        const email = reply.email.toLowerCase();
+        if (from !== undefined && email !== from) return { action: 'ignored' };
+        const response = reply.response ?? 'none';
+        const idx = existing.attendees.findIndex((a) => a.email.toLowerCase() === email);
+        if (idx < 0) return { action: 'ignored' };
+        const current = existing.attendees[idx];
+        if (!current) return { action: 'ignored' };
+        existing.attendees[idx] = { ...current, response };
+        existing.updatedAt = this.nowIso();
+        this.saveRecord(existing, false);
+        return { action: 'reply-applied', eventId: existing.id };
+      }
+      return { action: 'ignored' };
+    });
+  }
+
+  /** Attendees of an incoming invite with the owner's own entry forced to `response` (added when absent). */
+  private inviteAttendees(ev: ParsedIcsEvent, mine: Set<string>, response: Rsvp): Attendee[] {
+    const out: Attendee[] = [];
+    let found = false;
+    for (const a of (ev.attendees ?? []).slice(0, 500)) {
+      const email = normalizeEmail(a.email, 'attendee email');
+      const entry: Attendee = { email, type: a.type ?? 'required', response: a.response ?? 'none' };
+      if (a.name) entry.name = a.name;
+      if (mine.has(email)) {
+        entry.response = response;
+        found = true;
+      }
+      out.push(entry);
+    }
+    if (!found) {
+      const first = [...mine][0];
+      if (first) out.push({ email: first, type: 'required', response });
+    }
     return out;
   }
 

@@ -2,11 +2,19 @@
  * Calendar REST routes: /v1/calendar/*. Owned by the calendar backend workstream.
  * Contract: $TEMP/kilo/qm-engines-contract.md section "Calendar API".
  */
-import { CalendarStore, ownerEmail, toPublicEvent } from './calendar-engine.js';
-import type { CalendarEvent, CalendarEventRecord, EditScope, EventOccurrence } from './calendar-engine.js';
-import { buildIcs, parseIcs } from './ics.js';
+import { CalendarStore, toPublicEvent } from './calendar-engine.js';
+import type {
+  CalendarEvent,
+  CalendarEventRecord,
+  EditScope,
+  EventOccurrence,
+  IngestResult,
+  SharedCalendar,
+  SharedGrant,
+} from './calendar-engine.js';
+import { buildIcs, buildReplyIcs, parseIcs, parseIcsMethod } from './ics.js';
 import type { IcsMethod } from './ics.js';
-import { RouteError, decodeSegment } from './route-context.js';
+import { RouteError, decodeSegment, forbidden } from './route-context.js';
 import type { DomainRoutes, RouteContext } from './route-context.js';
 
 export type CalendarNotifyKind = 'request' | 'update' | 'cancel';
@@ -24,16 +32,65 @@ export type CalendarNotifier = (
   recipients: string[],
 ) => void;
 
+/** A calendar mail (iTIP) the calendar wants delivered; the host sends it as text/calendar with the .ics attached. */
+export interface CalendarMailMessage {
+  to: string[];
+  subject: string;
+  /** Human readable plain-text body. */
+  body: string;
+  ics: string;
+  method: 'REPLY' | 'REQUEST' | 'CANCEL';
+  /** Full content type of the calendar part, e.g. 'text/calendar; method=REPLY; charset=utf-8'. */
+  contentType: string;
+  filename: string;
+  /** Address the mail should come from (the attendee, for a REPLY). */
+  fromEmail?: string;
+}
+
+/** Sends a calendar mail on behalf of the owner. A rejected promise or a throw counts as "not sent". */
+export type CalendarSendMail = (ownerId: string, message: CalendarMailMessage) => void | Promise<void>;
+
+export interface CalendarIdentity {
+  /** Every address the user receives mail at (aliases included). */
+  emails: string[];
+  /** Local handle; `<handle>@quantmail.in` is added to `emails` automatically. */
+  handle?: string;
+  displayName?: string;
+}
+
 export interface CalendarRoutesOptions {
   /** SQLite file path or ':memory:'. */
   dbPath: string;
   now?: () => Date;
   notifier?: CalendarNotifier;
+  /** Delivers iTIP REPLY mails to external organizers. Without it responses are recorded but replySent is false. */
+  sendMail?: CalendarSendMail;
+  /** Maps the authenticated owner to mail identities; needed for calendars shared with the user. */
+  resolveIdentity?: (ownerId: string) => CalendarIdentity | null | undefined;
+  /** Max events per export (default 50000). */
+  exportLimit?: number;
+}
+
+export interface IngestInviteOptions {
+  /** Verified envelope/header sender of the inbound mail. */
+  fromEmail?: string;
+  /** The owner's addresses the invite was sent to (optional; identity addresses are used as well). */
+  toEmails?: string[];
+}
+
+export interface CalendarRoutes extends DomainRoutes {
+  /**
+   * Applies an inbound text/calendar part (METHOD REQUEST, CANCEL or REPLY) to the owner's calendar.
+   * Returns { action: 'ignored' } for malformed or unauthorized messages instead of throwing.
+   */
+  ingestInvite(ownerId: string, icsText: string, options?: IngestInviteOptions): IngestResult;
 }
 
 const PREFIX = '/v1/calendar/';
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const SCOPES: readonly EditScope[] = ['this', 'following', 'all'];
+const EXPORT_METHODS = ['PUBLISH', 'REQUEST'] as const;
+const REPLY_LABEL = { accepted: 'Accepted', tentative: 'Tentative', declined: 'Declined' } as const;
 
 function methodNotAllowed(allowed: string[]): RouteError {
   return new RouteError('METHOD_NOT_ALLOWED', 405, `Method not allowed; use ${allowed.join(', ')}`);
@@ -66,16 +123,62 @@ function occurrenceKey(id: string, rec: CalendarEventRecord): string | undefined
   return Number.isNaN(ms) ? undefined : new Date(ms).toISOString();
 }
 
-export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRoutes {
-  const store = new CalendarStore(options.now ? { dbPath: options.dbPath, now: options.now } : { dbPath: options.dbPath });
+export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRoutes {
+  const store = new CalendarStore({
+    dbPath: options.dbPath,
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.exportLimit !== undefined ? { exportLimit: options.exportLimit } : {}),
+  });
   const notifier = options.notifier;
+
+  /** Mail identity of an owner (lower-cased addresses incl. handle@quantmail.in); null without resolveIdentity. */
+  const identityOf = (ownerId: string): { emails: string[]; displayName?: string } | null => {
+    if (!options.resolveIdentity) return null;
+    try {
+      const raw = options.resolveIdentity(ownerId);
+      if (!raw) return null;
+      const emails = new Set<string>(raw.emails.map((e) => e.trim().toLowerCase()).filter((e) => e.includes('@')));
+      const handle = raw.handle?.trim().toLowerCase();
+      if (handle) emails.add(`${handle}@quantmail.in`);
+      return { emails: [...emails], ...(raw.displayName ? { displayName: raw.displayName } : {}) };
+    } catch {
+      return null;
+    }
+  };
+
+  /** Addresses that mean "me" for this owner. */
+  const selfEmails = (ownerId: string): Set<string> => {
+    const out = new Set<string>([ownerId.trim().toLowerCase()]);
+    for (const e of identityOf(ownerId)?.emails ?? []) out.add(e);
+    return out;
+  };
+
+  /** Calendars other users currently share with this owner. Re-read per request, so revoking is immediate. */
+  const grantsFor = (ownerId: string): SharedGrant[] => {
+    const identity = identityOf(ownerId);
+    return identity === null ? [] : store.sharedGrants(ownerId, identity.emails);
+  };
+
+  const asShared = (g: SharedGrant): SharedCalendar => {
+    const name = identityOf(g.ownerId)?.displayName;
+    return { ...g.calendar, shares: [], shared: true, permission: g.permission, ...(name ? { ownerName: name } : {}) };
+  };
+
+  /** Store owner that holds event `id`; throws 403 when a view-only grantee writes. */
+  const eventOwner = (ownerId: string, id: string, write: boolean): string => {
+    if (store.ownsEvent(ownerId, id)) return ownerId;
+    const grant = store.findSharedEvent(id, grantsFor(ownerId));
+    if (!grant) return ownerId; // falls through to the normal 404
+    if (write && grant.permission !== 'edit') throw forbidden('You only have view access to this calendar');
+    return grant.ownerId;
+  };
 
   const ics = (records: CalendarEventRecord[], method: IcsMethod, onlyOccurrence?: string): string =>
     buildIcs(records, onlyOccurrence === undefined ? { method, now: store.now() } : { method, now: store.now(), onlyOccurrence });
 
   const recipientsOf = (ownerId: string, attendees: { email: string }[]): string[] => {
-    const me = ownerEmail(ownerId);
-    return [...new Set(attendees.map((a) => a.email.toLowerCase()))].filter((e) => e !== me);
+    const me = selfEmails(ownerId);
+    return [...new Set(attendees.map((a) => a.email.toLowerCase()))].filter((e) => !me.has(e));
   };
 
   const notify = (
@@ -87,7 +190,7 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
     onlyOccurrence?: string,
   ): void => {
     if (!notifier || recipients.length === 0) return;
-    if (rec.organizer.email.toLowerCase() !== ownerEmail(ownerId)) return;
+    if (!selfEmails(ownerId).has(rec.organizer.email.toLowerCase())) return;
     try {
       notifier(ownerId, kind, event, ics([rec], kind === 'cancel' ? 'CANCEL' : 'REQUEST', onlyOccurrence), recipients);
     } catch {
@@ -99,7 +202,8 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
     const { method, ownerId } = ctx;
     if (parts.length === 1) {
       if (method === 'GET') {
-        ctx.sendJson(200, { calendars: store.listCalendars(ownerId) });
+        const own = store.listCalendars(ownerId);
+        ctx.sendJson(200, { calendars: [...own, ...grantsFor(ownerId).map(asShared)] });
         return true;
       }
       if (method === 'POST') {
@@ -111,6 +215,13 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
     const id = decodeSegment(parts[1]);
     if (parts.length === 2) {
       if (method === 'GET') {
+        if (!store.hasCalendar(ownerId, id)) {
+          const grant = grantsFor(ownerId).find((g) => g.calendar.id === id);
+          if (grant) {
+            ctx.sendJson(200, { calendar: asShared(grant) });
+            return true;
+          }
+        }
         ctx.sendJson(200, { calendar: store.getCalendar(ownerId, id) });
         return true;
       }
@@ -134,23 +245,80 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
     return false;
   }
 
+  async function handleRespond(ctx: RouteContext, id: string): Promise<void> {
+    const { ownerId } = ctx;
+    const body = await ctx.readJson();
+    let sendResponse = true;
+    if (body.sendResponse !== undefined && body.sendResponse !== null) {
+      if (typeof body.sendResponse !== 'boolean') throw new RouteError('INVALID_INPUT', 400, 'sendResponse must be a boolean');
+      sendResponse = body.sendResponse;
+    }
+    const identity = identityOf(ownerId);
+    const result = store.respond(ownerId, id, body, identity?.emails ?? []);
+    const organizer = result.record.organizer.email.toLowerCase();
+    const external = organizer.includes('@') && !selfEmails(ownerId).has(organizer);
+    let replySent = false;
+    if (sendResponse && external && options.sendMail) {
+      try {
+        const replyIcs = buildReplyIcs(result.record, {
+          attendeeEmail: result.attendeeEmail,
+          attendeeName: result.attendeeName ?? identity?.displayName,
+          response: result.response,
+          comment: result.comment,
+          now: store.now(),
+          occurrenceIso: result.occurrenceIso,
+        });
+        const label = REPLY_LABEL[result.response];
+        await options.sendMail(ownerId, {
+          to: [organizer],
+          subject: `${label}: ${result.event.title}`,
+          body: `${result.attendeeName ?? result.attendeeEmail} has ${result.response === 'declined' ? 'declined' : result.response} the invitation: ${result.event.title}${result.comment ? `\n\n${result.comment}` : ''}`,
+          ics: replyIcs,
+          method: 'REPLY',
+          contentType: 'text/calendar; method=REPLY; charset=utf-8',
+          filename: 'reply.ics',
+          fromEmail: result.attendeeEmail,
+        });
+        replySent = true;
+      } catch {
+        replySent = false;
+      }
+    }
+    ctx.sendJson(200, { event: result.event, replySent });
+  }
+
   async function handleEvents(ctx: RouteContext, parts: string[]): Promise<boolean> {
     const { method, ownerId } = ctx;
     if (parts.length === 1) {
       if (method === 'GET') {
-        const events = store.listEvents(ownerId, {
+        const filters = {
           start: optionalQuery(ctx, 'start'),
           end: optionalQuery(ctx, 'end'),
           calendarId: optionalQuery(ctx, 'calendarId') ?? null,
           q: optionalQuery(ctx, 'q') ?? null,
-        });
+        };
+        const grants = grantsFor(ownerId);
+        const onlyShared = filters.calendarId !== null && !store.hasCalendar(ownerId, filters.calendarId) && grants.some((g) => g.calendar.id === filters.calendarId);
+        const own = onlyShared ? [] : store.listEvents(ownerId, filters);
+        const shared = grants.length > 0 ? store.listSharedEvents(grants, filters) : [];
+        const events = shared.length === 0 ? own : [...own, ...shared].sort((a, b) => a.occurrenceStart.localeCompare(b.occurrenceStart) || a.title.localeCompare(b.title));
         ctx.sendJson(200, { events });
         return true;
       }
       if (method === 'POST') {
-        const rec = store.createEvent(ownerId, await ctx.readJson());
+        const body = await ctx.readJson();
+        let target = ownerId;
+        const calendarId = typeof body.calendarId === 'string' && body.calendarId !== '' ? body.calendarId : undefined;
+        if (calendarId !== undefined && !store.hasCalendar(ownerId, calendarId)) {
+          const grant = grantsFor(ownerId).find((g) => g.calendar.id === calendarId);
+          if (grant) {
+            if (grant.permission !== 'edit') throw forbidden('You only have view access to this calendar');
+            target = grant.ownerId;
+          }
+        }
+        const rec = store.createEvent(target, body);
         const event = toPublicEvent(rec);
-        notify(ownerId, 'request', rec, event, recipientsOf(ownerId, rec.attendees));
+        notify(target, 'request', rec, event, recipientsOf(target, rec.attendees));
         ctx.sendJson(201, { event });
         return true;
       }
@@ -159,45 +327,47 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
     const id = decodeSegment(parts[1]);
     if (parts.length === 2) {
       if (method === 'GET') {
-        ctx.sendJson(200, { event: store.getEvent(ownerId, id) });
+        ctx.sendJson(200, { event: store.getEvent(eventOwner(ownerId, id, false), id) });
         return true;
       }
       if (method === 'PATCH') {
+        const actor = eventOwner(ownerId, id, true);
         const scope = parseScope(ctx);
         const body = await ctx.readJson();
-        const result = store.updateEvent(ownerId, id, body, scope);
+        const result = store.updateEvent(actor, id, body, scope);
         const { record, previous } = result;
         if (result.truncated) {
           const head = result.truncated;
-          notify(ownerId, 'update', head, toPublicEvent(head), recipientsOf(ownerId, head.attendees));
-          notify(ownerId, 'request', record, result.event, recipientsOf(ownerId, record.attendees));
+          notify(actor, 'update', head, toPublicEvent(head), recipientsOf(actor, head.attendees));
+          notify(actor, 'request', record, result.event, recipientsOf(actor, record.attendees));
         } else {
-          const current = recipientsOf(ownerId, result.event.attendees);
-          notify(ownerId, 'update', record, result.event, current, result.occurrenceIso);
+          const current = recipientsOf(actor, result.event.attendees);
+          notify(actor, 'update', record, result.event, current, result.occurrenceIso);
           const before =
             result.occurrenceIso !== undefined
               ? (previous.overrides[result.occurrenceIso]?.attendees ?? previous.attendees)
               : previous.attendees;
-          const removed = recipientsOf(ownerId, before).filter((e) => !current.includes(e));
+          const removed = recipientsOf(actor, before).filter((e) => !current.includes(e));
           if (removed.length > 0) {
             const cancelled = structuredClone(record);
             cancelled.status = 'cancelled';
-            notify(ownerId, 'cancel', cancelled, result.event, removed, result.occurrenceIso);
+            notify(actor, 'cancel', cancelled, result.event, removed, result.occurrenceIso);
           }
         }
         ctx.sendJson(200, { event: result.event });
         return true;
       }
       if (method === 'DELETE') {
+        const actor = eventOwner(ownerId, id, true);
         const scope = parseScope(ctx);
-        const result = store.deleteEvent(ownerId, id, scope);
+        const result = store.deleteEvent(actor, id, scope);
         const rec = result.record;
         if (result.scope === 'following') {
-          notify(ownerId, 'update', rec, toPublicEvent(rec), recipientsOf(ownerId, rec.attendees));
+          notify(actor, 'update', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees));
         } else if (result.scope === 'this' && result.occurrenceIso !== undefined) {
-          notify(ownerId, 'cancel', rec, toPublicEvent(rec), recipientsOf(ownerId, rec.attendees), result.occurrenceIso);
+          notify(actor, 'cancel', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees), result.occurrenceIso);
         } else {
-          notify(ownerId, 'cancel', rec, toPublicEvent(rec), recipientsOf(ownerId, rec.attendees));
+          notify(actor, 'cancel', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees));
         }
         ctx.sendRaw(204, '', {});
         return true;
@@ -206,13 +376,12 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
     }
     if (parts.length === 3 && parts[2] === 'respond') {
       if (method !== 'POST') throw methodNotAllowed(['POST']);
-      const { event } = store.respond(ownerId, id, await ctx.readJson());
-      ctx.sendJson(200, { event });
+      await handleRespond(ctx, id);
       return true;
     }
     if (parts.length === 3 && parts[2] === 'ics') {
       if (method !== 'GET') throw methodNotAllowed(['GET']);
-      const rec = store.getEventRecord(ownerId, id);
+      const rec = store.getEventRecord(eventOwner(ownerId, id, false), id);
       const body = ics([rec], 'PUBLISH', occurrenceKey(id, rec));
       ctx.sendRaw(200, body, {
         'content-type': 'text/calendar; charset=utf-8',
@@ -255,18 +424,34 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
       }
       case 'export.ics': {
         if (method !== 'GET') throw methodNotAllowed(['GET']);
+        const rawMethod = (optionalQuery(ctx, 'method') ?? 'PUBLISH').toUpperCase();
+        if (!(EXPORT_METHODS as readonly string[]).includes(rawMethod)) {
+          throw new RouteError('INVALID_INPUT', 400, `method must be one of: ${EXPORT_METHODS.join(', ')}`);
+        }
         const calendarId = optionalQuery(ctx, 'calendarId');
-        const calendar = calendarId === undefined ? undefined : store.getCalendar(ownerId, calendarId);
-        const records = store.listEventRecords(ownerId, calendar?.id);
+        let source = ownerId;
+        let calendarName: string | undefined;
+        if (calendarId !== undefined) {
+          const grant = store.hasCalendar(ownerId, calendarId) ? undefined : grantsFor(ownerId).find((g) => g.calendar.id === calendarId);
+          if (grant) {
+            source = grant.ownerId;
+            calendarName = grant.calendar.name;
+          } else {
+            calendarName = store.getCalendar(ownerId, calendarId).name;
+          }
+        }
+        const { records, truncated } = store.listEventRecordsLimited(source, calendarId);
         const body = buildIcs(records, {
-          method: 'PUBLISH',
+          method: rawMethod as 'PUBLISH' | 'REQUEST',
           now: store.now(),
-          calendarName: calendar?.name ?? 'QuantMail Calendar',
+          calendarName: calendarName ?? 'QuantMail Calendar',
         });
-        ctx.sendRaw(200, body, {
+        const headers: Record<string, string> = {
           'content-type': 'text/calendar; charset=utf-8',
-          'content-disposition': `attachment; filename="${safeFileName(calendar?.name ?? 'calendar')}.ics"`,
-        });
+          'content-disposition': `attachment; filename="${safeFileName(calendarName ?? 'calendar')}.ics"`,
+        };
+        if (truncated) headers['X-QuantMail-Truncated'] = 'true';
+        ctx.sendRaw(200, body, headers);
         return true;
       }
       case 'import': {
@@ -286,6 +471,18 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): DomainRout
 
   return {
     handle,
+    ingestInvite(ownerId: string, icsText: string, opts: IngestInviteOptions = {}): IngestResult {
+      if (typeof icsText !== 'string' || icsText.trim() === '' || icsText.length > MAX_IMPORT_BYTES) return { action: 'ignored' };
+      try {
+        return store.ingestParsed(ownerId, parseIcsMethod(icsText), parseIcs(icsText), {
+          fromEmail: opts.fromEmail,
+          toEmails: [...(opts.toEmails ?? []), ...(identityOf(ownerId)?.emails ?? [])],
+        });
+      } catch (error) {
+        if (error instanceof RouteError) return { action: 'ignored' };
+        throw error;
+      }
+    },
     close(): void {
       store.close();
     },

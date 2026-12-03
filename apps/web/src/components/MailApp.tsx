@@ -305,6 +305,13 @@ export default function MailApp() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  // Browser Back / a #module link changes the app behind the modal; close Settings so it doesn't linger over it.
+  useEffect(() => {
+    const onHash = () => setSettingsOpen(false);
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
   const listSeq = useRef(0);

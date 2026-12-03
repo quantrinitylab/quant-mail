@@ -153,6 +153,17 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
     return out;
   };
 
+  /**
+   * Organizer stamped on events this owner creates or imports without an ORGANIZER. The signup email may be an
+   * outside recovery address, so the @quantmail.in mailbox address wins; undefined falls back to the owner id.
+   */
+  const organizerFor = (ownerId: string): { email: string; name?: string } | undefined => {
+    const identity = identityOf(ownerId);
+    const emails = identity?.emails ?? [];
+    const primary = emails.find((e) => e.endsWith('@quantmail.in')) ?? emails[0];
+    return primary ? { email: primary, ...(identity?.displayName ? { name: identity.displayName } : {}) } : undefined;
+  };
+
   /** Calendars other users currently share with this owner. Re-read per request, so revoking is immediate. */
   const grantsFor = (ownerId: string): SharedGrant[] => {
     const identity = identityOf(ownerId);
@@ -316,15 +327,7 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
             target = grant.ownerId;
           }
         }
-        const targetIdentity = identityOf(target);
-        // The signup email may be an outside recovery address; invites should show the mailbox address.
-        const ownEmails = targetIdentity?.emails ?? [];
-        const primary = ownEmails.find((e) => e.endsWith('@quantmail.in')) ?? ownEmails[0];
-        const rec = store.createEvent(
-          target,
-          body,
-          primary ? { email: primary, ...(targetIdentity?.displayName ? { name: targetIdentity.displayName } : {}) } : undefined,
-        );
+        const rec = store.createEvent(target, body, organizerFor(target));
         const event = toPublicEvent(rec);
         notify(target, 'request', rec, event, recipientsOf(target, rec.attendees));
         ctx.sendJson(201, { event });
@@ -469,7 +472,14 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
           throw new RouteError('INVALID_INPUT', 400, 'ics must be a non-empty iCalendar string');
         }
         const calendarId = typeof body.calendarId === 'string' && body.calendarId !== '' ? body.calendarId : undefined;
-        ctx.sendJson(200, store.importEvents(ownerId, parseIcs(body.ics), calendarId));
+        const organizer = organizerFor(ownerId);
+        ctx.sendJson(
+          200,
+          store.importEvents(ownerId, parseIcs(body.ics), calendarId, {
+            ...(organizer ? { organizer } : {}),
+            emails: identityOf(ownerId)?.emails ?? [],
+          }),
+        );
         return true;
       }
       default:

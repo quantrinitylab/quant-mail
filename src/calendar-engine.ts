@@ -1780,9 +1780,24 @@ export class CalendarStore {
 
   // ---- Import -------------------------------------------------------------
 
-  importEvents(ownerId: string, events: ParsedIcsEvent[], calendarId?: string): { imported: number; skipped: number } {
+  /**
+   * `self` is the owner's mail identity: `organizer` replaces the bare owner id on events without an ORGANIZER,
+   * and `emails` are extra addresses that count as "me" when deciding the owner's RSVP.
+   */
+  importEvents(
+    ownerId: string,
+    events: ParsedIcsEvent[],
+    calendarId?: string,
+    self: { organizer?: { email: string; name?: string }; emails?: string[] } = {},
+  ): { imported: number; skipped: number } {
     const targetCalendar = this.requireCalendarId(ownerId, calendarId);
-    const me = ownerEmail(ownerId);
+    const ownId = ownerEmail(ownerId);
+    const selfOrganizer =
+      self.organizer && self.organizer.email.includes('@')
+        ? { email: self.organizer.email.trim().toLowerCase(), ...(self.organizer.name ? { name: self.organizer.name } : {}) }
+        : { email: ownId };
+    const mineSet = new Set([ownId, selfOrganizer.email, ...(self.emails ?? []).map((e) => e.trim().toLowerCase())]);
+    const isMe = (email: string): boolean => mineSet.has(email.toLowerCase());
     let imported = 0;
     let skipped = 0;
     for (const ev of events.slice(0, 1000)) {
@@ -1806,9 +1821,9 @@ export class CalendarStore {
           status: ev.status,
         };
         const p = parseEventPatch(body);
-        const organizer = ev.organizer ? { ...ev.organizer, email: normalizeEmail(ev.organizer.email) } : { email: me };
-        const mine = (p.attendees ?? []).find((a) => a.email === me);
-        const myResponse: Rsvp = organizer.email === me ? 'accepted' : (mine?.response ?? 'none');
+        const organizer = ev.organizer ? { ...ev.organizer, email: normalizeEmail(ev.organizer.email) } : selfOrganizer;
+        const mine = (p.attendees ?? []).find((a) => isMe(a.email));
+        const myResponse: Rsvp = isMe(organizer.email) ? 'accepted' : (mine?.response ?? 'none');
         const exdates = ev.exdates.map((d) => iso(parseIsoMs(d, 'exdate')));
         const overrides: Record<string, OccurrenceOverride> = {};
         for (const o of ev.overrides) {
@@ -1833,7 +1848,7 @@ export class CalendarStore {
           rec.exdates = exdates;
           rec.overrides = overrides;
           rec.sequence = Math.max(sequence + 1, ev.sequence);
-          if (organizer.email !== me) rec.myResponse = myResponse;
+          if (!isMe(organizer.email)) rec.myResponse = myResponse;
           this.saveRecord(rec, false);
         } else {
           this.createFromPatch(ownerId, p, { uid: ev.uid, organizer, myResponse, sequence: ev.sequence, exdates, overrides });

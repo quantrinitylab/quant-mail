@@ -83,7 +83,7 @@ export function substituteVariables(
 // Pre-built responsive HTML templates with inline styles (React Email inspiration)
 const BASE_STYLE = `
   body { margin: 0; padding: 0; background-color: #090A0E; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #F3F4F6; }
-  .wrapper { width: 100%; max-width: 600px; margin: 0 auto; padding: 32px 16px; }
+  .wrapper { box-sizing: border-box; width: 100%; max-width: 600px; margin: 0 auto; padding: 32px 16px; }
   .card { background-color: #111318; border: 1px solid #1C1F26; border-radius: 12px; padding: 32px 24px; box-shadow: 0 4px 20px rgba(0,0,0,0.4); }
   .header { display: flex; align-items: center; gap: 8px; margin-bottom: 24px; }
   .logo-badge { background: linear-gradient(135deg, #FF7A00, #FF9129); color: #000; font-weight: 800; font-size: 14px; padding: 4px 8px; border-radius: 6px; }

@@ -498,4 +498,48 @@ describe('organizer identity', () => {
     const res = await made.call('POST', '/v1/calendar/events', { title: 'Solo', start: '2027-03-02T09:00:00Z', end: '2027-03-02T10:00:00Z' });
     expect((res.json as { event: { organizer: { email: string } } }).event.organizer.email).toBe(ALICE.toLowerCase());
   });
+
+  it('stamps imported events with the mailbox address and recognises it as an attendee', async () => {
+    const USER_ID = 'usr_5e7d-import';
+    const made = makeRouter({
+      resolveIdentity: (id) => (id === USER_ID ? { emails: ['dana.personal@example.com'], handle: 'dana', displayName: 'Dana D' } : undefined),
+    });
+    routers.push(made.router);
+    const vevent = (uid: string, title: string, extra: string[]): string[] => [
+      'BEGIN:VEVENT',
+      `UID:${uid}`,
+      'DTSTAMP:20270301T000000Z',
+      'DTSTART:20270305T090000Z',
+      'DTEND:20270305T100000Z',
+      `SUMMARY:${title}`,
+      ...extra,
+      'END:VEVENT',
+    ];
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//test//EN',
+      ...vevent('import-own@test', 'Own', []),
+      ...vevent('import-invited@test', 'Invited', ['ORGANIZER:mailto:org@example.com', 'ATTENDEE;PARTSTAT=ACCEPTED:mailto:dana@quantmail.in']),
+      'END:VCALENDAR',
+      '',
+    ].join('\r\n');
+    const imported = await made.call('POST', '/v1/calendar/import', { ics }, USER_ID);
+    expect(imported.json).toEqual({ imported: 2, skipped: 0 });
+
+    const listed = (await made.call('GET', '/v1/calendar/events?start=2027-03-05T00:00:00Z&end=2027-03-06T00:00:00Z', undefined, USER_ID))
+      .json as EventsBody;
+    const byTitle = async (title: string) => {
+      const id = listed.events.find((e) => e.title === title)?.id ?? '';
+      return ((await made.call('GET', `/v1/calendar/events/${id}`, undefined, USER_ID)).json as {
+        event: { organizer: { email: string; name?: string }; myResponse: string };
+      }).event;
+    };
+    const own = await byTitle('Own');
+    expect(own.organizer).toEqual({ email: 'dana@quantmail.in', name: 'Dana D' });
+    expect(own.myResponse).toBe('accepted');
+    const invited = await byTitle('Invited');
+    expect(invited.organizer.email).toBe('org@example.com');
+    expect(invited.myResponse).toBe('accepted');
+  });
 });

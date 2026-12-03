@@ -7,7 +7,7 @@ import {
   scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -3925,17 +3925,47 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
   const startInboundSmtp = async (): Promise<{ port: number; host: string } | null> => {
     if (!inboundSmtpEnabled) return null;
+    const tlsCertPath = process.env['QUANTMAIL_SMTP_TLS_CERT_PATH']?.trim();
+    const tlsKeyPath = process.env['QUANTMAIL_SMTP_TLS_KEY_PATH']?.trim();
+    // Re-read on mtime change so a renewed certificate is used without a restart.
+    let tlsCache: { stamp: string; material: { key: Buffer; cert: Buffer } } | null = null;
+    const loadTls = (): { key: Buffer; cert: Buffer } | undefined => {
+      if (!tlsCertPath || !tlsKeyPath) return undefined;
+      const stamp = `${statSync(tlsCertPath).mtimeMs}:${statSync(tlsKeyPath).mtimeMs}`;
+      if (tlsCache?.stamp !== stamp) {
+        tlsCache = { stamp, material: { cert: readFileSync(tlsCertPath), key: readFileSync(tlsKeyPath) } };
+      }
+      return tlsCache.material;
+    };
+    const isKnownRecipient = (address: string): boolean => {
+      const email = address.trim().toLowerCase();
+      const [localPart, domain] = email.split('@');
+      if (!localPart || !domain || !localMailDomains.includes(domain)) return false;
+      if (getUserByHandle(localPart)) return true;
+      if (sqliteStore) return sqliteStore.listAllAccounts().some((r) => r.email.toLowerCase() === email);
+      return false;
+    };
     inboundServer = new SmtpInboundServer({
       port: Number(process.env['QUANTMAIL_SMTP_INBOUND_PORT'] ?? 25),
       host: process.env['QUANTMAIL_SMTP_INBOUND_HOST'] ?? '0.0.0.0',
-      heloName: process.env['QUANTMAIL_SMTP_HELO'] ?? 'mx.quantmail.in',
+      heloName: process.env['QUANTMAIL_SMTP_HELO'] ?? 'mail.quantmail.in',
       localDomains: localMailDomains,
+      tls: loadTls,
+      isKnownRecipient,
       onError: (error, context) => console.error(`[quant-mail-smtp-in] ${context}: ${error.message}`),
       onMessage: async (envelope) => {
-        deliverToLocalMailboxes(envelope.recipients, envelope.raw);
+        const delivered = deliverToLocalMailboxes(envelope.recipients, envelope.raw);
+        console.log(
+          `[quant-mail-smtp-in] message from ${envelope.remoteAddress ?? 'unknown'} tls=${envelope.tls} delivered=${delivered.length}/${envelope.recipients.length}`,
+        );
+        if (delivered.length === 0) throw new Error('no local mailbox accepted the message');
       },
     });
-    return inboundServer.listen();
+    const bound = await inboundServer.listen();
+    console.log(
+      `[quant-mail] inbound SMTP on ${bound.host}:${bound.port} (STARTTLS ${tlsCertPath && tlsKeyPath ? 'on' : 'off'})`,
+    );
+    return bound;
   };
 
   const listen = async (port = DEFAULT_PORT, host = '127.0.0.1'): Promise<{ port: number; host: string; url: string }> => {

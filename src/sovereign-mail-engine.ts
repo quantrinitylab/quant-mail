@@ -26,7 +26,7 @@ import {
   type Socket,
 } from 'node:net';
 import { hostname as osHostname } from 'node:os';
-import { connect as tlsConnect, type TLSSocket } from 'node:tls';
+import { connect as tlsConnect, createSecureContext, TLSSocket } from 'node:tls';
 
 import {
   assertAttachmentsWithinLimit,
@@ -1126,6 +1126,11 @@ export interface InboundEnvelope {
   authenticatedUser?: string;
 }
 
+export interface SmtpTlsMaterial {
+  key: string | Buffer;
+  cert: string | Buffer;
+}
+
 export interface SmtpInboundServerOptions {
   port?: number;
   host?: string;
@@ -1136,7 +1141,16 @@ export interface SmtpInboundServerOptions {
   timeoutMs?: number;
   onMessage: (envelope: InboundEnvelope) => Promise<void> | void;
   onError?: (error: Error, context: string) => void;
-  tls?: { key: string | Buffer; cert: string | Buffer };
+  /**
+   * Server certificate for STARTTLS. A function is called on every STARTTLS so renewed
+   * certificates on disk are picked up without a restart; returning undefined disables TLS.
+   */
+  tls?: SmtpTlsMaterial | (() => SmtpTlsMaterial | undefined);
+  /**
+   * Checks that a local-domain recipient has a mailbox. When it returns false the server
+   * answers RCPT with 550 5.1.1 so the sending MTA bounces immediately.
+   */
+  isKnownRecipient?: (address: string) => boolean | Promise<boolean>;
   /** Require STARTTLS before accepting mail. */
   requireStartTls?: boolean;
   /**
@@ -1224,6 +1238,18 @@ export class SmtpInboundServer {
     const isLocal = (address: string): boolean => {
       const domain = domainOf(address);
       return Boolean(domain) && localDomains.has(domain);
+    };
+
+    const tlsMaterial = (): SmtpTlsMaterial | undefined => {
+      const source = this.options.tls;
+      return typeof source === 'function' ? source() : source;
+    };
+    const tlsOffered = (): boolean => {
+      try {
+        return Boolean(tlsMaterial());
+      } catch {
+        return false;
+      }
     };
 
     const timer = setTimeout(() => {
@@ -1334,7 +1360,7 @@ export class SmtpInboundServer {
           '250-SMTPUTF8',
           `250 SIZE ${maxBytes}`,
         ];
-        if (this.options.tls && !tls) capabilities.splice(2, 0, '250-STARTTLS');
+        if (!tls && tlsOffered()) capabilities.splice(2, 0, '250-STARTTLS');
         if (authAllowed()) capabilities.splice(2, 0, `250-AUTH ${authMechanisms().join(' ')}`);
         write(capabilities.join('\r\n'));
         return;
@@ -1386,12 +1412,34 @@ export class SmtpInboundServer {
       }
 
       if (upper === 'STARTTLS') {
-        if (!this.options.tls) {
+        if (tls) {
+          write('503 5.5.1 TLS already active');
+          return;
+        }
+        let material: SmtpTlsMaterial | undefined;
+        try {
+          material = tlsMaterial();
+        } catch (error) {
+          this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'tls.load');
+        }
+        if (!material) {
           write('454 4.7.0 TLS not available');
           return;
         }
+        let secureContext;
+        try {
+          secureContext = createSecureContext({ key: material.key, cert: material.cert });
+        } catch (error) {
+          this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'tls.context');
+          write('454 4.7.0 TLS not available');
+          return;
+        }
+        // Stop reading plaintext; everything after this reply belongs to the TLS handshake.
+        rawSocket.removeAllListeners('data');
+        buffer = '';
         write('220 2.0.0 Ready to start TLS');
-        const secure = tlsConnect({ socket, key: this.options.tls.key, cert: this.options.tls.cert }, () => {
+        const secure = new TLSSocket(rawSocket, { isServer: true, secureContext });
+        secure.once('secure', () => {
           socket = secure;
           tls = true;
           buffer = '';
@@ -1432,9 +1480,24 @@ export class SmtpInboundServer {
           write('501 5.1.3 Bad recipient address');
           return;
         }
-        if (!isLocal(recipient) && !authenticatedUser) {
+        const local = isLocal(recipient);
+        if (!local && !authenticatedUser) {
           write('550 5.7.1 Relay access denied for non-local domain');
           return;
+        }
+        if (local && this.options.isKnownRecipient) {
+          let known = false;
+          try {
+            known = (await this.options.isKnownRecipient(recipient)) === true;
+          } catch (error) {
+            this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'isKnownRecipient');
+            write('451 4.3.0 Temporary failure checking recipient');
+            return;
+          }
+          if (!known) {
+            write('550 5.1.1 The email account that you tried to reach does not exist');
+            return;
+          }
         }
         recipients.push(recipient);
         state = 'rcpt';

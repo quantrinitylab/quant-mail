@@ -1,6 +1,11 @@
 import { describe, expect, it, afterEach } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
-import { createServer as createNetServer, type AddressInfo } from 'node:net';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer as createNetServer, connect as netConnect, type AddressInfo, type Socket } from 'node:net';
+import { connect as tlsConnectClient, type TLSSocket } from 'node:tls';
 import {
   SmtpInboundServer,
   SovereignMailEngine,
@@ -13,6 +18,7 @@ import {
   smtpDeliverRaw,
   verifyDkimSignature,
   type InboundEnvelope,
+  type SmtpInboundServerOptions,
 } from '../src/sovereign-mail-engine.js';
 
 function makeKeyPem(): string {
@@ -550,5 +556,155 @@ describe('sovereign local delivery', () => {
       engine.close();
       await inbound.close();
     }
+  });
+});
+
+/** Minimal line-oriented SMTP client: send a command, wait for the final reply line. */
+function smtpSession(socket: Socket | TLSSocket) {
+  let buffer = '';
+  let waiter: ((reply: string) => void) | null = null;
+  const onData = (chunk: Buffer): void => {
+    buffer += chunk.toString('utf8');
+    // A final reply line is "NNN " (space, not dash) followed by CRLF.
+    const match = /(?:^|\r\n)(\d{3}) [^\r\n]*\r\n$/.exec(buffer);
+    if (match && waiter) {
+      const reply = buffer;
+      buffer = '';
+      const resolve = waiter;
+      waiter = null;
+      resolve(reply);
+    }
+  };
+  socket.on('data', onData);
+  const next = (): Promise<string> =>
+    new Promise((resolve, reject) => {
+      waiter = resolve;
+      setTimeout(() => reject(new Error(`SMTP reply timeout; buffer=${JSON.stringify(buffer)}`)), 4000).unref();
+      onData(Buffer.alloc(0));
+    });
+  return {
+    next,
+    send: (line: string): Promise<string> => {
+      socket.write(`${line}\r\n`);
+      return next();
+    },
+    detach: (): void => {
+      socket.off('data', onData);
+    },
+  };
+}
+
+function findOpenssl(): string | null {
+  const candidates = ['openssl', 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'];
+  for (const bin of candidates) {
+    const probe = spawnSync(bin, ['version'], { encoding: 'utf8' });
+    if (probe.status === 0) return bin;
+  }
+  return null;
+}
+
+/** Generates a throwaway self-signed localhost certificate at test time; nothing is committed. */
+function makeSelfSignedCert(): { key: Buffer; cert: Buffer } | null {
+  const openssl = findOpenssl();
+  if (!openssl) return null;
+  const dir = mkdtempSync(join(tmpdir(), 'qm-smtp-tls-'));
+  const keyPath = join(dir, 'key.pem');
+  const certPath = join(dir, 'cert.pem');
+  const result = spawnSync(
+    openssl,
+    ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=localhost'],
+    { encoding: 'utf8' },
+  );
+  if (result.status !== 0) {
+    rmSync(dir, { recursive: true, force: true });
+    return null;
+  }
+  const material = { key: readFileSync(keyPath), cert: readFileSync(certPath) };
+  rmSync(dir, { recursive: true, force: true });
+  return material;
+}
+
+const tlsMaterial = makeSelfSignedCert();
+
+describe('inbound SMTP recipient check and STARTTLS', () => {
+  const servers: SmtpInboundServer[] = [];
+  const sockets: Socket[] = [];
+
+  afterEach(async () => {
+    while (sockets.length) sockets.pop()?.destroy();
+    while (servers.length) await servers.pop()?.close();
+  });
+
+  const start = async (extra: Partial<SmtpInboundServerOptions>, received: InboundEnvelope[] = []) => {
+    const inbound = new SmtpInboundServer({
+      port: 0,
+      host: '127.0.0.1',
+      heloName: 'mail.test.local',
+      localDomains: ['quantmail.in'],
+      onMessage: (env) => {
+        received.push(env);
+      },
+      ...extra,
+    });
+    servers.push(inbound);
+    const { port } = await inbound.listen();
+    const socket = netConnect(port, '127.0.0.1');
+    sockets.push(socket);
+    const session = smtpSession(socket);
+    expect(await session.next()).toMatch(/^220 /);
+    return { socket, session, port };
+  };
+
+  it('answers 550 5.1.1 for a local recipient without a mailbox and 250 for a known one', async () => {
+    const { session } = await start({ isKnownRecipient: (address) => address === 'alice@quantmail.in' });
+    expect(await session.send('EHLO sender.example')).toMatch(/250 SIZE/);
+    expect(await session.send('MAIL FROM:<someone@gmail.com>')).toMatch(/^250 /);
+    expect(await session.send('RCPT TO:<ghost@quantmail.in>')).toMatch(/^550 5\.1\.1 /);
+    expect(await session.send('RCPT TO:<alice@quantmail.in>')).toMatch(/^250 2\.1\.5 /);
+    expect(await session.send('RCPT TO:<stranger@elsewhere.net>')).toMatch(/^550 5\.7\.1 /);
+  });
+
+  it('answers 451 when the recipient lookup throws', async () => {
+    const { session } = await start({
+      isKnownRecipient: () => {
+        throw new Error('db down');
+      },
+      onError: () => undefined,
+    });
+    await session.send('EHLO sender.example');
+    await session.send('MAIL FROM:<someone@gmail.com>');
+    expect(await session.send('RCPT TO:<alice@quantmail.in>')).toMatch(/^451 /);
+  });
+
+  it('does not advertise STARTTLS when the certificate loader returns nothing', async () => {
+    const { session } = await start({ tls: () => undefined });
+    const ehlo = await session.send('EHLO sender.example');
+    expect(ehlo).not.toContain('STARTTLS');
+    expect(await session.send('STARTTLS')).toMatch(/^454 /);
+  });
+
+  it.skipIf(!tlsMaterial)('upgrades with STARTTLS and accepts mail over TLS', async () => {
+    const received: InboundEnvelope[] = [];
+    const { socket, session } = await start({ tls: () => tlsMaterial ?? undefined }, received);
+    expect(await session.send('EHLO sender.example')).toContain('250-STARTTLS');
+    expect(await session.send('STARTTLS')).toMatch(/^220 /);
+    session.detach();
+
+    const secure = tlsConnectClient({ socket, rejectUnauthorized: false, servername: 'localhost' });
+    await new Promise<void>((resolve, reject) => {
+      secure.once('secureConnect', () => resolve());
+      secure.once('error', reject);
+    });
+    const tlsSession = smtpSession(secure);
+    const ehlo = await tlsSession.send('EHLO sender.example');
+    expect(ehlo).not.toContain('STARTTLS');
+    await tlsSession.send('MAIL FROM:<someone@gmail.com>');
+    expect(await tlsSession.send('RCPT TO:<alice@quantmail.in>')).toMatch(/^250 /);
+    expect(await tlsSession.send('DATA')).toMatch(/^354 /);
+    expect(await tlsSession.send('Subject: over tls\r\n\r\nhello\r\n.')).toMatch(/^250 /);
+    expect(received).toHaveLength(1);
+    expect(received[0]?.tls).toBe(true);
+    expect(received[0]?.raw).toContain('Subject: over tls');
+    secure.destroy();
   });
 });

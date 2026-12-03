@@ -53,6 +53,7 @@ import {
   type MailProviderType,
   type MailThreadSummary,
 } from '@/lib/api';
+import { fetchAttachmentBase64 } from '@/lib/api-files';
 import {
   LABEL_COLORS,
   apiErrorMessage,
@@ -986,7 +987,7 @@ export default function MailApp() {
     });
   }, [openCompose, ownAddresses, thread]);
 
-  const openComposeForward = useCallback(() => {
+  const openComposeForward = useCallback(async () => {
     if (!thread) return;
     const last = thread.messages[thread.messages.length - 1];
     if (!last) return;
@@ -1001,14 +1002,23 @@ export default function MailApp() {
       `To: ${last.to.map(person).join(', ')}`,
       ...(last.cc.length > 0 ? [`Cc: ${last.cc.map(person).join(', ')}`] : []),
     ];
-    const attachments = (last.attachments ?? [])
-      .filter((file) => typeof file.contentBase64 === 'string' && file.contentBase64.length > 0)
-      .map((file) => ({
-        filename: file.filename,
-        contentType: file.contentType,
-        sizeBytes: file.sizeBytes,
-        contentBase64: file.contentBase64 as string,
-      }));
+    // Thread payloads may carry attachment metadata only; fetch missing bytes from the Files API.
+    const fetched = await Promise.all(
+      (last.attachments ?? []).map(async (file) => {
+        let contentBase64 = typeof file.contentBase64 === 'string' ? file.contentBase64 : '';
+        if (!contentBase64 && file.id) {
+          try {
+            contentBase64 = await fetchAttachmentBase64(last.id, file);
+          } catch {
+            contentBase64 = '';
+          }
+        }
+        return contentBase64
+          ? { filename: file.filename, contentType: file.contentType, sizeBytes: file.sizeBytes, contentBase64 }
+          : null;
+      }),
+    );
+    const attachments = fetched.filter((file): file is NonNullable<typeof file> => file !== null);
     const skipped = (last.attachments?.length ?? 0) - attachments.length;
     if (skipped > 0) notify(`${skipped} attachment${skipped === 1 ? '' : 's'} could not be included. Download and attach manually.`, 'info');
     const subject = thread.subject || '(no subject)';

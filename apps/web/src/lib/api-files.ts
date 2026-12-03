@@ -150,6 +150,46 @@ export async function downloadFile(file: FileItem): Promise<void> {
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+/** Same id the backend builds in files-routes `encodeFileId`: base64url of `messageId\nattachmentId`. */
+export function attachmentFileId(messageId: string, attachmentId: string): string {
+  const bytes = new TextEncoder().encode(`${messageId}\n${attachmentId}`);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Bytes of a mail attachment whose content was not included in the thread payload. */
+export function fetchAttachmentBlob(
+  messageId: string,
+  attachment: { id: string; filename: string; contentType: string; sizeBytes: number },
+  download = true,
+): Promise<Blob> {
+  return fetchFileBlob(
+    {
+      id: attachmentFileId(messageId, attachment.id),
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      sizeBytes: attachment.sizeBytes,
+      kind: 'other',
+      threadId: '',
+      messageId,
+      subject: '',
+      from: { address: '' },
+      date: '',
+      direction: 'received',
+      hasContent: true,
+    },
+    download,
+  );
+}
+
+export async function fetchAttachmentBase64(
+  messageId: string,
+  attachment: { id: string; filename: string; contentType: string; sizeBytes: number },
+): Promise<string> {
+  return blobToBase64(await fetchAttachmentBlob(messageId, attachment));
+}
+
 /** Base64 (no data: prefix) of a blob, for compose attachments. */
 export function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

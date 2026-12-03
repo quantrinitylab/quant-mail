@@ -137,6 +137,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       try {
         const result = await login(identifier.trim().toLowerCase(), loginPassword);
         setLoginPassword('');
+        if (!window.location.hash) window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#mail`);
         onAuthenticated(result);
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
@@ -260,7 +261,10 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         void submitPassword();
         break;
       case 'su-done':
-        if (session) onAuthenticated(session);
+        if (session) {
+          if (!window.location.hash) window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#mail`);
+          onAuthenticated(session);
+        }
         break;
       default:
         break;

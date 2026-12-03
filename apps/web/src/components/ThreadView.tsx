@@ -33,6 +33,7 @@ import {
   type MailThreadSummary,
   type StoredMailMessage,
 } from '@/lib/api';
+import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 
 export type NotifyKind = 'info' | 'ok' | 'error';
@@ -330,9 +331,24 @@ export default function ThreadView({
         anchor.remove();
         return;
       }
+      if (primaryMessage && attachment.id) {
+        void fetchAttachmentBlob(primaryMessage.id, attachment)
+          .then((blob) => {
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = attachment.filename || 'download';
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+          })
+          .catch((cause) => notify(filesErrorMessage(cause), 'error'));
+        return;
+      }
       notify('Attachment payload is not retained in thread metadata.', 'error');
     },
-    [notify],
+    [notify, primaryMessage],
   );
 
   if (loading) {

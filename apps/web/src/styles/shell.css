@@ -755,6 +755,37 @@
 }
 
 /* Density */
+.qm-suite .app[data-density='roomy'] .thread-row {
+  padding-top: 18px;
+  padding-bottom: 19px;
+  row-gap: 4px;
+}
+
+.qm-suite .app[data-density='roomy'] .thread-row .thread-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+
+.qm-suite .app[data-density='roomy'] .thread-row .thread-sender {
+  font-size: 14px;
+}
+
+.qm-suite .app[data-density='roomy'] .thread-row .thread-snippet {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Reading pane off renders single-line rows with a fixed height; give roomy a taller one. */
+@media (min-width: 1024px) {
+  .qm-suite .app.rp-off[data-density='roomy'] .thread-row {
+    grid-template-rows: 56px;
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+}
+
 .qm-suite .app[data-density='cozy'] .thread-row {
   padding-top: 7px;
   padding-bottom: 7px;
@@ -940,4 +971,93 @@
   .qm-rail-item::after {
     transition: none;
   }
+}
+
+/* Suite search dropdown */
+.qm-search-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
+  padding: 4px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+
+.qm-search-head,
+.qm-search-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.qm-search-clear {
+  border: 0;
+  background: none;
+  color: var(--brand);
+  font: inherit;
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+}
+
+.qm-search-clear:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}
+
+.qm-search-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+
+.qm-search-item.active,
+.qm-search-item:hover {
+  background: var(--selected);
+  box-shadow: inset 3px 0 0 var(--selected-line);
+}
+
+.qm-search-title,
+.qm-search-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qm-search-title {
+  font-size: 14px;
+}
+
+.qm-search-detail {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.qm-search-status,
+.qm-search-foot {
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.qm-search-foot {
+  border-top: 1px solid var(--border-soft);
 }

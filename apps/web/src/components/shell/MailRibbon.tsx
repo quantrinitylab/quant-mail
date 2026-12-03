@@ -74,6 +74,7 @@ const FILTER_OPTIONS: Array<{ key: 'unread' | 'flagged' | 'pinned' | 'hasAttachm
 ];
 
 const DENSITIES: Array<{ value: MailDensity; label: string }> = [
+  { value: 'roomy', label: 'Roomy' },
   { value: 'comfortable', label: 'Comfortable' },
   { value: 'cozy', label: 'Cozy' },
   { value: 'compact', label: 'Compact' },

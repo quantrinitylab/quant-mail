@@ -1,0 +1,357 @@
+'use client';
+
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import type { SuiteModule, SuiteTarget } from '@/lib/app-shell';
+import {
+  SEARCH_GROUP_LIMIT,
+  SEARCH_MIN_CHARS,
+  addSearchHistory,
+  clearSearchHistory,
+  personEmail,
+  readSearchHistory,
+  suiteSearch,
+  type SuiteSearchResult,
+} from '@/lib/api-search';
+import { ApiError } from '@/lib/api';
+
+interface SuiteSearchProps {
+  module: SuiteModule;
+  value: string;
+  onChange: (value: string) => void;
+  /** Plain submit: runs the mail search (current behaviour). */
+  onSubmit: (value: string) => void;
+  /** A result was chosen. */
+  onPick: (target: SuiteTarget) => void;
+  saveHistory: boolean;
+  includeDeleted: boolean;
+}
+
+type GroupKey = 'mail' | 'events' | 'people' | 'files' | 'recent';
+
+interface Item {
+  id: string;
+  group: GroupKey;
+  title: string;
+  detail?: string;
+  target?: SuiteTarget;
+  recent?: string;
+}
+
+const GROUP_LABEL: Record<GroupKey, string> = {
+  mail: 'Mail',
+  events: 'Events',
+  people: 'People',
+  files: 'Files',
+  recent: 'Recent searches',
+};
+
+function formatWhen(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function toItems(result: SuiteSearchResult): Item[] {
+  const items: Item[] = [];
+  for (const thread of result.mail.slice(0, SEARCH_GROUP_LIMIT)) {
+    items.push({
+      id: `mail:${thread.threadId}`,
+      group: 'mail',
+      title: thread.subject || '(no subject)',
+      detail: thread.primarySender || thread.snippet,
+      target: { kind: 'mail', threadId: thread.threadId },
+    });
+  }
+  for (const event of result.events.slice(0, SEARCH_GROUP_LIMIT)) {
+    items.push({
+      id: `event:${event.id}`,
+      group: 'events',
+      title: event.title || '(no title)',
+      detail: [formatWhen(event.start), event.location].filter(Boolean).join(' · '),
+      target: { kind: 'event', id: event.id, calendarId: event.calendarId, start: event.start, title: event.title },
+    });
+  }
+  for (const person of result.people.slice(0, SEARCH_GROUP_LIMIT)) {
+    items.push({
+      id: `person:${person.id}`,
+      group: 'people',
+      title: person.displayName || personEmail(person) || '(no name)',
+      detail: personEmail(person),
+      target: { kind: 'person', id: person.id, name: person.displayName },
+    });
+  }
+  for (const file of result.files.slice(0, SEARCH_GROUP_LIMIT)) {
+    items.push({
+      id: `file:${file.id}`,
+      group: 'files',
+      title: file.name,
+      detail: formatSize(file.size),
+      target: { kind: 'file', id: file.id, name: file.name },
+    });
+  }
+  return items;
+}
+
+function SearchIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden focusable="false">
+      <circle cx="7" cy="7" r="4.75" fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M10.5 10.5 14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export default function SuiteSearch({
+  module,
+  value,
+  onChange,
+  onSubmit,
+  onPick,
+  saveHistory,
+  includeDeleted,
+}: SuiteSearchProps) {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(-1);
+  const [result, setResult] = useState<SuiteSearchResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [history, setHistory] = useState<string[]>([]);
+  const wrapRef = useRef<HTMLFormElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const seq = useRef(0);
+  const listId = useId();
+
+  const query = value.trim();
+  const searching = query.length >= SEARCH_MIN_CHARS;
+
+  // Debounced fetch (250 ms, minimum 2 characters).
+  useEffect(() => {
+    if (!searching) {
+      seq.current += 1;
+      setResult(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    const id = ++seq.current;
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      suiteSearch(query, { scope: 'all', limit: SEARCH_GROUP_LIMIT, includeDeleted })
+        .then((data) => {
+          if (id !== seq.current) return;
+          setResult(data);
+          setError(null);
+          setLoading(false);
+        })
+        .catch((cause: unknown) => {
+          if (id !== seq.current) return;
+          setResult(null);
+          setLoading(false);
+          if (cause instanceof ApiError && (cause.status === 404 || cause.status === 501)) {
+            setError('Search across QuantMail isn’t available yet. Press Enter to search mail.');
+          } else if (cause instanceof ApiError && cause.status === 0) {
+            setError('Can’t reach QuantMail.');
+          } else {
+            setError('Search failed. Press Enter to search mail.');
+          }
+        });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [includeDeleted, query, searching]);
+
+  const showRecent = saveHistory && !searching && query === '' && history.length > 0;
+
+  const items = useMemo<Item[]>(() => {
+    if (searching) return result ? toItems(result) : [];
+    if (showRecent) {
+      return history.map((text) => ({ id: `recent:${text}`, group: 'recent' as const, title: text, recent: text }));
+    }
+    return [];
+  }, [history, result, searching, showRecent]);
+
+  useEffect(() => {
+    setActive(-1);
+  }, [items]);
+
+  // Close when clicking elsewhere.
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    window.addEventListener('mousedown', onPointer);
+    return () => window.removeEventListener('mousedown', onPointer);
+  }, [open]);
+
+  const remember = useCallback(
+    (text: string) => {
+      if (saveHistory) setHistory(addSearchHistory(text));
+    },
+    [saveHistory],
+  );
+
+  const choose = useCallback(
+    (item: Item) => {
+      if (item.recent !== undefined) {
+        onChange(item.recent);
+        inputRef.current?.focus();
+        return;
+      }
+      if (!item.target) return;
+      remember(query);
+      setOpen(false);
+      inputRef.current?.blur();
+      onPick(item.target);
+    },
+    [onChange, onPick, query, remember],
+  );
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const picked = active >= 0 ? items[active] : undefined;
+    if (picked) {
+      choose(picked);
+      return;
+    }
+    if (query) remember(query);
+    setOpen(false);
+    onSubmit(query);
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    const visible = open && items.length > 0;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (!open) setOpen(true);
+      else if (visible) setActive((index) => (index + 1) % items.length);
+    } else if (event.key === 'ArrowUp') {
+      if (!visible) return;
+      event.preventDefault();
+      setActive((index) => (index <= 0 ? items.length - 1 : index - 1));
+    } else if (event.key === 'Escape') {
+      if (open) {
+        event.preventDefault();
+        setOpen(false);
+        setActive(-1);
+        return;
+      }
+      onChange('');
+      onSubmit('');
+      event.currentTarget.blur();
+    }
+  };
+
+  const grouped = useMemo(() => {
+    const order: GroupKey[] = ['recent', 'mail', 'events', 'people', 'files'];
+    return order
+      .map((group) => ({ group, entries: items.map((item, index) => ({ item, index })).filter((e) => e.item.group === group) }))
+      .filter((g) => g.entries.length > 0);
+  }, [items]);
+
+  const placeholder = 'Search mail, events, people and files';
+  const panelOpen = open && (searching || showRecent);
+  const activeId = active >= 0 && items[active] ? `${listId}-${active}` : undefined;
+
+  return (
+    <form className="qm-topbar-search" role="search" onSubmit={submit} ref={wrapRef} data-module={module}>
+      <span className="qm-topbar-search-icon">
+        <SearchIcon />
+      </span>
+      <input
+        id="qm-top-search"
+        ref={inputRef}
+        type="search"
+        role="combobox"
+        aria-expanded={panelOpen}
+        aria-controls={listId}
+        aria-autocomplete="list"
+        aria-activedescendant={activeId}
+        value={value}
+        placeholder={placeholder}
+        aria-label={placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        onFocus={() => {
+          if (saveHistory) setHistory(readSearchHistory());
+          setOpen(true);
+        }}
+        onChange={(event) => {
+          onChange(event.target.value);
+          setOpen(true);
+        }}
+        onKeyDown={onKeyDown}
+      />
+      {panelOpen ? (
+        <div className="qm-search-panel" onMouseDown={(event) => event.preventDefault()}>
+          {showRecent ? (
+            <div className="qm-search-head">
+              <span>Recent searches</span>
+              <button
+                type="button"
+                className="qm-search-clear"
+                onClick={() => {
+                  clearSearchHistory();
+                  setHistory([]);
+                }}
+              >
+                Clear
+              </button>
+            </div>
+          ) : null}
+          <div id={listId} role="listbox" aria-label="Search results" className="qm-search-list">
+            {grouped.map(({ group, entries }) => (
+              <div key={group} role="presentation" className="qm-search-group">
+                {group !== 'recent' ? (
+                  <div className="qm-search-group-title" role="presentation">
+                    {GROUP_LABEL[group]}
+                  </div>
+                ) : null}
+                {entries.map(({ item, index }) => (
+                  <div
+                    key={item.id}
+                    id={`${listId}-${index}`}
+                    role="option"
+                    aria-selected={index === active}
+                    className={`qm-search-item${index === active ? ' active' : ''}`}
+                    onMouseEnter={() => setActive(index)}
+                    onClick={() => choose(item)}
+                  >
+                    <span className="qm-search-title">{item.title}</span>
+                    {item.detail ? <span className="qm-search-detail">{item.detail}</span> : null}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+          {searching && loading && items.length === 0 ? (
+            <div className="qm-search-status" role="status">
+              Searching…
+            </div>
+          ) : null}
+          {searching && !loading && !error && result && items.length === 0 ? (
+            <div className="qm-search-status" role="status">
+              No results for “{query}”.
+            </div>
+          ) : null}
+          {searching && error ? (
+            <div className="qm-search-status" role="alert">
+              {error}
+            </div>
+          ) : null}
+          {searching ? (
+            <div className="qm-search-foot">
+              Press Enter to search all mail for “{query}”
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </form>
+  );
+}

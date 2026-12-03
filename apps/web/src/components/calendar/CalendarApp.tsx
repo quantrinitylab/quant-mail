@@ -287,7 +287,7 @@ function ConfirmDialog({
   );
 }
 
-export default function CalendarApp({ ownerEmail, onCompose, onNotify }: SuiteAppProps) {
+export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled }: SuiteAppProps) {
   const isMobile = useMediaQuery('(max-width: 767px)');
   const notify = useCallback(
     (message: string, kind?: 'info' | 'ok' | 'error') => {
@@ -404,6 +404,43 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify }: SuiteAp
   }, [rangeKey, debouncedQuery, evNonce, calState]);
 
   const reloadEvents = useCallback(() => setEvNonce((n) => n + 1), []);
+
+  /* ---------------- open an event picked in the suite search ---------------- */
+  const targetEvent = target?.kind === 'event' ? target : null;
+  const targetStart = targetEvent?.start;
+  useEffect(() => {
+    if (!targetStart) return;
+    const date = new Date(targetStart);
+    if (!Number.isNaN(date.getTime())) setAnchor(startOfDay(date));
+  }, [targetStart]);
+
+  const peekedTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!targetEvent) {
+      peekedTargetRef.current = null;
+      return;
+    }
+    if (evState !== 'ready' || peekedTargetRef.current === targetEvent.id) return;
+    const occ = events.find(
+      (ev) => ev.id === targetEvent.id || ev.seriesId === targetEvent.id || ev.occurrenceId === targetEvent.id,
+    );
+    if (!occ) {
+      // The range may still be loading for the new anchor; give up only once the right day is showing.
+      const start = new Date(targetEvent.start);
+      if (days.some((d) => sameDay(d, start))) {
+        peekedTargetRef.current = targetEvent.id;
+        notify(`Couldn’t find “${targetEvent.title || 'that event'}” on the calendar.`, 'info');
+        onTargetHandled?.();
+      }
+      return;
+    }
+    peekedTargetRef.current = targetEvent.id;
+    const w = typeof window === 'undefined' ? 1024 : window.innerWidth;
+    const h = typeof window === 'undefined' ? 768 : window.innerHeight;
+    setQuick(null);
+    setPeek({ occ, anchor: new DOMRect(w / 2 - 20, h / 3, 40, 24) });
+    onTargetHandled?.();
+  }, [days, evState, events, notify, onTargetHandled, targetEvent]);
 
   const calendarById = useMemo(() => new Map(calendars.map((c) => [c.id, c])), [calendars]);
   const visibleCalIds = useMemo(() => new Set(calendars.filter((c) => c.visible).map((c) => c.id)), [calendars]);

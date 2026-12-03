@@ -119,6 +119,32 @@ export default function FilesApp(props: SuiteAppProps) {
     notifyRef.current?.(message, level);
   }, []);
 
+  // Suite search picked a file: filter the list to its name, then select it once loaded.
+  const { target, onTargetHandled } = props;
+  const fileTarget = target?.kind === 'file' ? target : null;
+  const fileTargetId = fileTarget?.id ?? null;
+  const fileTargetName = fileTarget?.name ?? '';
+  const pendingFileRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!fileTargetId) return;
+    pendingFileRef.current = fileTargetId;
+    setKind(undefined);
+    setDirection(undefined);
+    setQuery(fileTargetName);
+    setDebounced(fileTargetName);
+  }, [fileTargetId, fileTargetName]);
+
+  useEffect(() => {
+    const wanted = pendingFileRef.current;
+    if (!wanted || loading) return;
+    const match = files.find((file) => file.id === wanted);
+    if (!match && debounced !== fileTargetName) return;
+    pendingFileRef.current = null;
+    if (match) setSelected(match);
+    else notify(`Couldn’t find “${fileTargetName || 'that file'}”.`, 'info');
+    onTargetHandled?.();
+  }, [debounced, fileTargetName, files, loading, notify, onTargetHandled]);
+
   useEffect(() => {
     const timer = window.setTimeout(() => setDebounced(query), 250);
     return () => window.clearTimeout(timer);

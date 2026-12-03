@@ -102,12 +102,12 @@ import { ComposeIcon } from './shell/icons';
 import CalendarApp from './calendar/CalendarApp';
 import PeopleApp from './people/PeopleApp';
 import FilesApp from './files/FilesApp';
-import { SUITE_MODULES, type SuiteAppProps, type SuiteModule } from '@/lib/app-shell';
+import { SUITE_MODULES, type SuiteAppProps, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 
 type View = SuiteModule;
 
 const VIEW_STORAGE_KEY = 'quantmail.view';
-const DENSITY_ORDER: readonly MailDensity[] = ['comfortable', 'cozy', 'compact'];
+const DENSITY_ORDER: readonly MailDensity[] = ['roomy', 'comfortable', 'cozy', 'compact'];
 
 function moduleFromHash(): SuiteModule {
   if (typeof window === 'undefined') return 'mail';
@@ -216,6 +216,8 @@ export default function MailApp() {
   const [userName, setUserName] = useState('');
   const [view, setViewState] = useState<View>('mail');
   const [topSearch, setTopSearch] = useState('');
+  // Item picked in the suite search; the destination module opens it, then clears it.
+  const [suiteTarget, setSuiteTarget] = useState<SuiteTarget | null>(null);
 
   // The active suite module mirrors location.hash (#mail, #calendar, #people, #files).
   const setView = useCallback((next: View) => {
@@ -887,6 +889,23 @@ export default function MailApp() {
     [setView],
   );
 
+  const pickSearchResult = useCallback(
+    (target: SuiteTarget) => {
+      if (target.kind === 'mail') {
+        setView('mail');
+        setNavDrawerOpen(false);
+        void openThreadById(target.threadId);
+        return;
+      }
+      setSuiteTarget(target);
+      setView(target.kind === 'event' ? 'calendar' : target.kind === 'person' ? 'people' : 'files');
+      setNavDrawerOpen(false);
+    },
+    [openThreadById, setView],
+  );
+
+  const clearSuiteTarget = useCallback(() => setSuiteTarget(null), []);
+
   const toggleNavFromTopBar = useCallback(() => {
     if (view !== 'mail') {
       setView('mail');
@@ -1412,6 +1431,8 @@ export default function MailApp() {
     onCompose: (prefill) => openCompose(prefill),
     onNotify: (message, kind) => notify(message, kind ?? 'info'),
     onNavigate: navigateModule,
+    target: suiteTarget,
+    onTargetHandled: clearSuiteTarget,
   };
   const paneClass = view === 'mail' ? ` rp-${readingPane}` : '';
 
@@ -1425,6 +1446,9 @@ export default function MailApp() {
         searchValue={topSearch}
         onSearchChange={setTopSearch}
         onSearchSubmit={submitTopSearch}
+        onSearchPick={pickSearchResult}
+        saveSearchHistory={prefs?.search?.saveHistory !== false}
+        searchIncludeDeleted={prefs?.search?.includeDeleted === true}
         onToggleNav={toggleNavFromTopBar}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenNotifications={() =>

@@ -16,11 +16,13 @@ import {
   Ban,
   Bell,
   Calendar,
+  CalendarClock,
   Check,
   Download,
   Eye,
   Globe,
   LayoutGrid,
+  ListFilter,
   Loader2,
   Lock,
   LogOut,
@@ -33,6 +35,7 @@ import {
   Plus,
   Reply,
   Search,
+  Share2,
   Shield,
   Sun,
   Tag,
@@ -74,10 +77,15 @@ import {
   type MailDensity,
   type MailPrefs,
   type ReadingPanePosition,
+  type SearchPrefs,
   type SwipeAction,
   type ThemeMode,
   type ThemePrefs,
 } from '@/lib/api-settings';
+import RulesPage from './settings/RulesPage';
+import SharedCalendarsPage from './settings/SharedCalendarsPage';
+import CalendarEventsPage from './settings/CalendarEventsPage';
+import SearchSettingsPage, { SEARCH_DEFAULTS } from './settings/SearchSettingsPage';
 
 /* ------------------------------------------------------------------ */
 /* Navigation model                                                    */
@@ -94,13 +102,17 @@ export type SettingsPage =
   | 'general-notifications'
   | 'general-accessibility'
   | 'general-privacy'
+  | 'general-search'
   | 'mail-layout'
   | 'mail-compose'
   | 'mail-autoreply'
   | 'mail-swipe'
   | 'mail-junk'
   | 'mail-labels'
+  | 'mail-rules'
   | 'calendar-view'
+  | 'calendar-events'
+  | 'calendar-shared'
   | 'people-display';
 
 type IconType = typeof User;
@@ -127,17 +139,21 @@ const PAGES: PageDef[] = [
   { key: 'account-security', group: 'account', label: 'Password', icon: Lock, keywords: 'security change password sign in' },
   { key: 'account-accounts', group: 'account', label: 'Mail accounts', icon: Mail, keywords: 'connected accounts add account mailbox' },
   { key: 'general-language', group: 'general', label: 'Language and time', icon: Globe, keywords: 'language time zone region locale' },
-  { key: 'general-appearance', group: 'general', label: 'Appearance', icon: Palette, keywords: 'theme light dark system density compact cozy comfortable' },
+  { key: 'general-appearance', group: 'general', label: 'Appearance', icon: Palette, keywords: 'theme light dark system density roomy compact cozy comfortable' },
   { key: 'general-notifications', group: 'general', label: 'Notifications', icon: Bell, keywords: 'sound desktop do not disturb dnd alerts' },
   { key: 'general-accessibility', group: 'general', label: 'Accessibility', icon: Eye, keywords: 'high contrast keyboard shortcuts' },
   { key: 'general-privacy', group: 'general', label: 'Privacy and data', icon: Shield, keywords: 'export download data privacy' },
+  { key: 'general-search', group: 'general', label: 'Search', icon: Search, keywords: 'search scope history deleted items recent searches clear' },
   { key: 'mail-layout', group: 'mail', label: 'Layout', icon: LayoutGrid, keywords: 'focused inbox conversation reading pane hover actions' },
   { key: 'mail-compose', group: 'mail', label: 'Compose and reply', icon: PenLine, keywords: 'signature undo send' },
   { key: 'mail-autoreply', group: 'mail', label: 'Automatic replies', icon: Reply, keywords: 'out of office vacation auto reply' },
   { key: 'mail-swipe', group: 'mail', label: 'Swipe actions', icon: ArrowLeftRight, keywords: 'swipe left right archive delete' },
   { key: 'mail-junk', group: 'mail', label: 'Junk email', icon: Ban, keywords: 'blocked senders spam block address domain' },
   { key: 'mail-labels', group: 'mail', label: 'Labels', icon: Tag, keywords: 'labels colour color categories' },
+  { key: 'mail-rules', group: 'mail', label: 'Rules', icon: ListFilter, keywords: 'rules filters automatic sort move label flag forward inbox rule' },
   { key: 'calendar-view', group: 'calendar', label: 'View', icon: Calendar, keywords: 'week start work hours work days default view time zone' },
+  { key: 'calendar-events', group: 'calendar', label: 'Events', icon: CalendarClock, keywords: 'event duration length reminder declined invitations week numbers' },
+  { key: 'calendar-shared', group: 'calendar', label: 'Shared calendars', icon: Share2, keywords: 'share calendar permission view edit shared with me delegate' },
   { key: 'people-display', group: 'people', label: 'Display', icon: Users, keywords: 'name order first last contacts' },
 ];
 
@@ -158,6 +174,7 @@ const THEMES: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
 ];
 
 const DENSITIES: Array<{ value: MailDensity; label: string; desc: string }> = [
+  { value: 'roomy', label: 'Roomy', desc: 'Extra space' },
   { value: 'comfortable', label: 'Comfortable', desc: 'Most space' },
   { value: 'cozy', label: 'Cozy', desc: 'Balanced' },
   { value: 'compact', label: 'Compact', desc: 'Most messages' },
@@ -1653,6 +1670,29 @@ export default function SettingsModal({
       </>
     ));
 
+  const renderCalendarEvents = () =>
+    withPrefs(() => (
+      <CalendarEventsPage
+        calendar={calendar}
+        saving={savingPref}
+        onSave={(next) => void savePref({ calendar: next })}
+      />
+    ));
+
+  const renderSharedCalendars = () => <SharedCalendarsPage showToast={showToast} />;
+
+  const renderRules = () => <RulesPage labels={labels} showToast={showToast} />;
+
+  const renderSearch = () =>
+    withPrefs((loaded) => (
+      <SearchSettingsPage
+        search={{ ...SEARCH_DEFAULTS, ...((loaded.search as Partial<SearchPrefs> | undefined) ?? {}) }}
+        saving={savingPref}
+        onSave={(next) => void savePref({ search: next })}
+        showToast={showToast}
+      />
+    ));
+
   /* ---------------- People ---------------- */
 
   const renderPeople = () =>
@@ -1686,7 +1726,11 @@ export default function SettingsModal({
     'mail-swipe': renderSwipe,
     'mail-junk': renderJunk,
     'mail-labels': renderLabels,
+    'general-search': renderSearch,
+    'mail-rules': renderRules,
     'calendar-view': renderCalendarView,
+    'calendar-events': renderCalendarEvents,
+    'calendar-shared': renderSharedCalendars,
     'people-display': renderPeople,
   };
 

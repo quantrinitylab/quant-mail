@@ -23,6 +23,11 @@ export interface Calendar {
   createdAt: string;
   updatedAt: string;
   shares: CalendarShare[];
+  /** True for a calendar another person shared with me. */
+  shared?: boolean;
+  ownerName?: string;
+  /** My permission on a shared calendar. */
+  permission?: SharePermission;
 }
 
 export type Rsvp = 'none' | 'accepted' | 'tentative' | 'declined';
@@ -190,6 +195,21 @@ export async function putCalendarShares(id: string, shares: CalendarShare[]): Pr
     opts({ method: 'PUT', body: { shares } }),
   );
   return data.calendar;
+}
+
+/** Adds (or updates) one share by email, keeping the existing shares. */
+export function addCalendarShare(calendar: Calendar, email: string, permission: SharePermission): Promise<Calendar> {
+  const target = email.trim().toLowerCase();
+  const rest = (calendar.shares ?? []).filter((s) => s.email.toLowerCase() !== target);
+  return putCalendarShares(calendar.id, [...rest, { email: target, permission }]);
+}
+
+export function removeCalendarShare(calendar: Calendar, email: string): Promise<Calendar> {
+  const target = email.trim().toLowerCase();
+  return putCalendarShares(
+    calendar.id,
+    (calendar.shares ?? []).filter((s) => s.email.toLowerCase() !== target),
+  );
 }
 
 /* ------------------------------------------------------------------ */

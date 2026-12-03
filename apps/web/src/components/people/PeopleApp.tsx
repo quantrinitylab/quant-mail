@@ -21,6 +21,7 @@ import {
   createContact,
   deleteContact,
   downloadContactsVcf,
+  getContact,
   importVcf,
   listCategories,
   listContacts,
@@ -92,6 +93,29 @@ export default function PeopleApp(props: SuiteAppProps) {
   const notify = useCallback((message: string, kind?: 'info' | 'ok' | 'error') => {
     notifyRef.current?.(message, kind);
   }, []);
+
+  // Open the contact picked in the suite search.
+  const { target, onTargetHandled } = props;
+  const targetPersonId = target?.kind === 'person' ? target.id : null;
+  useEffect(() => {
+    if (!targetPersonId) return;
+    let live = true;
+    getContact(targetPersonId)
+      .then((contact) => {
+        if (!live) return;
+        setSelected(contact);
+        setMobileDetail(true);
+      })
+      .catch((cause: unknown) => {
+        if (live) notify(peopleErrorMessage(cause), 'error');
+      })
+      .finally(() => {
+        if (live) onTargetHandled?.();
+      });
+    return () => {
+      live = false;
+    };
+  }, [notify, onTargetHandled, targetPersonId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebounced(query), 250);

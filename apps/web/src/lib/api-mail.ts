@@ -72,7 +72,7 @@ export type MailThread = MailThreadSummary & {
 };
 
 export type MailImportance = 'low' | 'normal' | 'high';
-export type MailDensity = 'comfortable' | 'cozy' | 'compact';
+export type MailDensity = 'roomy' | 'comfortable' | 'cozy' | 'compact';
 export type ReadingPanePosition = 'right' | 'bottom' | 'off';
 export type SwipeAction = 'archive' | 'delete' | 'flag' | 'read' | 'move' | 'snooze' | 'none';
 
@@ -92,6 +92,19 @@ export interface CalendarPrefs {
   workEnd: string;
   defaultView: 'day' | 'workweek' | 'week' | 'month';
   timeZone?: string;
+  /** Minutes: 15 | 30 | 45 | 60 | 90 | 120. */
+  defaultDurationMinutes?: number;
+  /** Minutes before start, or null for no reminder. */
+  defaultReminderMinutes?: number | null;
+  showDeclined?: boolean;
+  deleteInviteAfterResponse?: boolean;
+  showWeekNumbers?: boolean;
+}
+
+export interface SearchPrefs {
+  includeDeleted: boolean;
+  defaultScope: 'current' | 'all';
+  saveHistory: boolean;
 }
 
 export type MoveFolder = 'INBOX' | 'ARCHIVE' | 'TRASH' | 'SPAM';
@@ -127,6 +140,7 @@ export interface MailPrefs {
   swipeRight?: SwipeAction;
   dnd?: { enabled: boolean; until?: string };
   calendar?: CalendarPrefs;
+  search?: SearchPrefs;
   [key: string]: unknown;
 }
 

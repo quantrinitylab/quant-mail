@@ -46,6 +46,7 @@ export type {
   MailDensity,
   MailPrefs,
   ReadingPanePosition,
+  SearchPrefs,
   SwipeAction,
 } from './api-mail';
 

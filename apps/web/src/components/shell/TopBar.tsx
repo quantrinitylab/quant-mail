@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
-import { SUITE_MODULES, type SuiteModule } from '@/lib/app-shell';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { SUITE_MODULES, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon } from './icons';
+import SuiteSearch from './SuiteSearch';
 
 interface TopBarProps {
   module: SuiteModule;
@@ -12,6 +13,12 @@ interface TopBarProps {
   searchValue: string;
   onSearchChange: (value: string) => void;
   onSearchSubmit: (value: string) => void;
+  /** A result in the search dropdown was chosen. */
+  onSearchPick?: (target: SuiteTarget) => void;
+  /** prefs.search.saveHistory (default true). */
+  saveSearchHistory?: boolean;
+  /** prefs.search.includeDeleted (default false). */
+  searchIncludeDeleted?: boolean;
   onToggleNav?: () => void;
   onOpenSettings: () => void;
   onOpenNotifications?: () => void;
@@ -40,29 +47,12 @@ function useDismiss(open: boolean, ref: RefObject<HTMLElement | null>, close: ()
   }, [open, ref, close]);
 }
 
-// The shell search box searches mail from every module (module apps have no query input yet).
-const SEARCH_PLACEHOLDER: Record<SuiteModule, string> = {
-  mail: 'Search mail',
-  calendar: 'Search mail',
-  people: 'Search mail',
-  files: 'Search mail',
-};
-
 function WaffleIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden focusable="false">
       {[2, 8, 14].flatMap((y) =>
         [2, 8, 14].map((x) => <rect key={`${x}-${y}`} x={x - 1} y={y - 1} width="3" height="3" rx="0.6" fill="currentColor" />),
       )}
-    </svg>
-  );
-}
-
-function SearchIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden focusable="false">
-      <circle cx="7" cy="7" r="4.75" fill="none" stroke="currentColor" strokeWidth="1.5" />
-      <path d="M10.5 10.5 14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
     </svg>
   );
 }
@@ -112,6 +102,9 @@ export default function TopBar({
   searchValue,
   onSearchChange,
   onSearchSubmit,
+  onSearchPick,
+  saveSearchHistory = true,
+  searchIncludeDeleted = false,
   onToggleNav,
   onOpenSettings,
   onOpenNotifications,
@@ -128,11 +121,6 @@ export default function TopBar({
   const closeLauncher = useCallback(() => setLauncherOpen(false), []);
   useDismiss(menuOpen, menuRef, closeMenu);
   useDismiss(launcherOpen, launcherRef, closeLauncher);
-
-  const submit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    onSearchSubmit(searchValue.trim());
-  };
 
   return (
     <header className="qm-topbar" role="banner">
@@ -195,28 +183,15 @@ export default function TopBar({
         <span className="qm-wordmark">QuantMail</span>
       </div>
 
-      <form className="qm-topbar-search" role="search" onSubmit={submit}>
-        <span className="qm-topbar-search-icon">
-          <SearchIcon />
-        </span>
-        <input
-          id="qm-top-search"
-          type="search"
-          value={searchValue}
-          placeholder={SEARCH_PLACEHOLDER[module]}
-          aria-label={SEARCH_PLACEHOLDER[module]}
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => onSearchChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              onSearchChange('');
-              onSearchSubmit('');
-              (event.target as HTMLInputElement).blur();
-            }
-          }}
-        />
-      </form>
+      <SuiteSearch
+        module={module}
+        value={searchValue}
+        onChange={onSearchChange}
+        onSubmit={onSearchSubmit}
+        onPick={(target) => onSearchPick?.(target)}
+        saveHistory={saveSearchHistory}
+        includeDeleted={searchIncludeDeleted}
+      />
 
       <div className="qm-topbar-end">
         <button

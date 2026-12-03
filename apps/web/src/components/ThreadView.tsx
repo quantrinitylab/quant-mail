@@ -30,6 +30,7 @@ import {
   type MailThreadSummary,
   type StoredMailMessage,
 } from '@/lib/api';
+import { avatarInitials, avatarTone } from '@/lib/avatar';
 
 export type NotifyKind = 'info' | 'ok' | 'error';
 
@@ -71,18 +72,11 @@ function formatBytes(bytes: number): string {
   return `${value >= 10 || exponent === 0 ? Math.round(value) : value.toFixed(1)} ${units[exponent]}`;
 }
 
-function initials(value: string): string {
-  const clean = value.split('<')[0]?.trim() || value;
-  const parts = clean.split(/[\s.]+/).filter(Boolean);
-  const first = parts[0]?.[0] ?? '?';
-  const second = parts.length > 1 ? parts[parts.length - 1]?.[0] ?? '' : '';
-  return `${first}${second}`.toUpperCase();
-}
-
 const DOC_WRAPPER = (inner: string): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
-  html, body { margin: 0; padding: 0; background: #ffffff; }
+  html { margin: 0; padding: 0; background: #ffffff; }
+  body { margin: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     font-size: 14px; line-height: 1.6; color: #16181c; padding: 16px 18px 20px;
@@ -101,6 +95,45 @@ function bodyFor(message: StoredMailMessage): { mode: 'html' | 'text'; content: 
   }
   const text = message.body?.trim() ? message.body : '(empty message body)';
   return { mode: 'text', content: text };
+}
+
+function isPainted(color: string | undefined): color is string {
+  return Boolean(color) && color !== 'transparent' && !/^rgba\(.*,\s*0\)$/.test(color ?? '');
+}
+
+/**
+ * Dark or coloured newsletters paint their own background (on <body> or on a full-width
+ * wrapper table). Extend that colour to the frame edges so the message doesn't sit inside
+ * a white rim. Plain mail keeps the white sheet from DOC_WRAPPER.
+ */
+function matchBackground(frame: HTMLIFrameElement, doc: Document): void {
+  const view = doc.defaultView;
+  if (!view) return;
+  const body = doc.body;
+  let color: string | undefined = view.getComputedStyle(body).backgroundColor;
+  if (!isPainted(color)) {
+    color = undefined;
+    const minWidth = body.clientWidth * 0.9;
+    let node: Element | null = body.firstElementChild;
+    for (let depth = 0; node && depth < 4; depth += 1) {
+      const bg = view.getComputedStyle(node).backgroundColor;
+      if (isPainted(bg) && node.getBoundingClientRect().width >= minWidth) {
+        color = bg;
+        break;
+      }
+      node = node.children.length === 1 ? node.firstElementChild : null;
+    }
+  }
+  const wrap = frame.parentElement;
+  if (color) {
+    doc.documentElement.style.backgroundColor = color;
+    frame.style.backgroundColor = color;
+    if (wrap) wrap.style.backgroundColor = color;
+  } else {
+    doc.documentElement.style.removeProperty('background-color');
+    frame.style.removeProperty('background-color');
+    wrap?.style.removeProperty('background-color');
+  }
 }
 
 /**
@@ -132,6 +165,7 @@ function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
       // only grow. The body's rendered box shrinks too, and reflects the zoom applied above.
       const next = Math.ceil(body.getBoundingClientRect().height);
       if (next > 0) setHeight((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+      matchBackground(frame, doc);
     };
 
     const onLoad = (): void => {
@@ -402,7 +436,6 @@ export default function ThreadView({
               <span>
                 {thread.messageCount} {thread.messageCount === 1 ? 'message' : 'messages'}
               </span>
-              <span className="badge neutral">{thread.category.toLowerCase()}</span>
               {thread.flagged ? <span className="badge mox">flagged</span> : null}
             </div>
           </div>
@@ -534,15 +567,18 @@ export default function ThreadView({
           {messages.map((message) => {
             const rendered = bodyFor(message);
             const attachmentCount = message.attachments?.length ?? 0;
+            const senderName = message.from.name?.trim() || '';
+            const senderLabel = senderName || message.from.address;
+            const showAddress = Boolean(senderName) && senderName.toLowerCase() !== message.from.address.toLowerCase();
             return (
               <article key={message.id} className="msg">
                 <div className="msg-head">
-                  <span className="msg-avatar" aria-hidden>
-                    {initials(message.from.name || message.from.address)}
+                  <span className={`msg-avatar tone-${avatarTone(senderLabel)}`} aria-hidden>
+                    {avatarInitials(senderLabel)}
                   </span>
                   <div className="msg-ident">
                     <div className="msg-from">
-                      {message.from.name || message.from.address}
+                      {senderLabel}
                       {message.phishing.verdict !== 'SAFE' ? (
                         <span className="badge warn">{message.phishing.verdict.toLowerCase()}</span>
                       ) : null}
@@ -553,7 +589,7 @@ export default function ThreadView({
                         </span>
                       ) : null}
                     </div>
-                    <div className="msg-addr">{message.from.address}</div>
+                    {showAddress ? <div className="msg-addr">{message.from.address}</div> : null}
                   </div>
                   <span className="msg-date">{formatStamp(message.date)}</span>
                 </div>

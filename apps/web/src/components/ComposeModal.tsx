@@ -4,7 +4,6 @@ import {
   CalendarClock,
   Paperclip,
   Send,
-  Sparkles,
   Trash2,
   Wand2,
   X,
@@ -292,7 +291,6 @@ export default function ComposeModal({
       <div className="modal" role="dialog" aria-modal="true" aria-label="Compose message">
         <div className="modal-head">
           <h2 className="modal-title">{prefill?.draftId ? 'Edit draft' : prefill?.inReplyTo ? 'Reply' : 'New message'}</h2>
-          <span className="badge accent">end-to-end audited</span>
           <button type="button" className="act" onClick={onClose} aria-label="Close composer">
             <X size={16} aria-hidden />
           </button>
@@ -360,7 +358,7 @@ export default function ComposeModal({
               <button
                 key={option.style}
                 type="button"
-                className="tool mox"
+                className="tool"
                 onClick={() => void handleRewrite(option.style)}
                 disabled={rewriting !== null}
                 title={`Quanty rewrite: ${option.label}`}
@@ -472,8 +470,7 @@ export default function ComposeModal({
 
           {error ? <div className="inline-error">{error}</div> : null}
           <p className="hint">
-            Sends are routed through the sovereign engine and audited. Scheduled messages can be cancelled from
-            Sent.
+            Scheduled messages can be cancelled from Sent.
           </p>
         </div>
 

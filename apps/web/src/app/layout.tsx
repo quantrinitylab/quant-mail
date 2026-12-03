@@ -7,9 +7,8 @@ import '../styles/settings.css';
 import '../styles/auth.css';
 
 export const metadata: Metadata = {
-  title: 'QuantMail - Sovereign Email',
-  description:
-    'QuantMail sovereign webmail: multi-account inbox, smart classification, phishing audit, and an integrated transactional email developer platform.',
+  title: 'QuantMail',
+  description: 'QuantMail: fast, private email with a focused inbox, labels, snooze and phishing protection.',
   applicationName: 'QuantMail',
   robots: { index: false, follow: false },
 };

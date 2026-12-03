@@ -52,6 +52,7 @@ import {
   type MailThread,
   type MoveFolder,
 } from '@/lib/api-mail';
+import { avatarInitials, avatarTone } from '@/lib/avatar';
 
 export type FocusFilter = '' | InboxFocus;
 
@@ -115,9 +116,6 @@ const CATEGORY_META: Array<{ value: MailCategory; label: string; icon: typeof Ma
   { value: 'FORUMS', label: 'Forums', icon: MessagesSquare },
 ];
 
-/** Avatar tones map to `.tone-N` classes in mail.css (theme variables only). */
-const AVATAR_TONES = 6;
-
 const HOVER_META: Record<HoverActionKey, { label: string }> = {
   archive: { label: 'Archive' },
   trash: { label: 'Delete' },
@@ -173,34 +171,7 @@ function senderLabel(thread: MailThreadSummary): string {
   return namePart && namePart.length > 0 ? namePart.replace(/^"|"$/g, '') : raw;
 }
 
-function hashString(value: string): number {
-  let hash = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    hash = (hash * 31 + value.charCodeAt(index)) | 0;
-  }
-  return Math.abs(hash);
-}
 
-function senderTone(name: string): number {
-  return hashString(name.toLowerCase()) % AVATAR_TONES;
-}
-
-function senderInitials(name: string): string {
-  const trimmed = name.trim();
-  // A bare address ("alice@example.com") gets one letter from the local part, like Gmail/Outlook.
-  if (/^[^\s@<>]+@[^\s@<>]+$/.test(trimmed)) {
-    return trimmed.charAt(0).toUpperCase() || '?';
-  }
-  const words = name
-    .replace(/["'<>]/g, ' ')
-    .split(/[\s._@-]+/)
-    .filter(Boolean);
-  if (words.length >= 2) {
-    return `${words[0]?.charAt(0) ?? ''}${words[1]?.charAt(0) ?? ''}`.toUpperCase();
-  }
-  const token = words[0] ?? name.trim();
-  return token.slice(0, 2).toUpperCase() || '?';
-}
 
 function participantCount(thread: MailThreadSummary): number {
   const unique = new Set(
@@ -1496,8 +1467,8 @@ export default function MailList({
                     {selected ? <Check size={11} strokeWidth={3} aria-hidden /> : null}
                   </button>
 
-                  <span className={`thread-avatar tone-${senderTone(sender)}`} aria-hidden>
-                    {senderInitials(sender)}
+                  <span className={`thread-avatar tone-${avatarTone(sender)}`} aria-hidden>
+                    {avatarInitials(sender)}
                   </span>
 
                   <div className="thread-body">

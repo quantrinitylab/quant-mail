@@ -115,7 +115,7 @@ const CATEGORY_META: Array<{ value: MailCategory; label: string; icon: typeof Ma
 ];
 
 const PROVIDERS: Array<{ value: MailProviderType; label: string }> = [
-  { value: 'QUANT_MOX', label: 'Quant Mox (sovereign)' },
+  { value: 'QUANT_MOX', label: 'QuantMail' },
   { value: 'GMAIL_OAUTH', label: 'Gmail OAuth' },
   { value: 'OUTLOOK_GRAPH', label: 'Outlook Graph' },
   { value: 'CUSTOM_IMAP', label: 'Custom IMAP / SMTP' },
@@ -1624,9 +1624,14 @@ export default function MailApp() {
       <SettingsModal
         isOpen={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        owner={owner}
         activeAccountEmail={activeAccount?.email || defaultFrom}
         accounts={accounts}
+        onAddAccount={() => {
+          setSettingsOpen(false);
+          setConnectOpen(true);
+        }}
+        onPrefsChange={setPrefs}
+        onLabelsChange={() => void refreshLabels()}
         onSignOut={() => {
           setSettingsOpen(false);
           void signOut();

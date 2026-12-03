@@ -3,12 +3,12 @@
 
 /* Avatar tones (replace hardcoded gradients) ---------------------- */
 
-.thread-avatar.tone-0 { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
-.thread-avatar.tone-1 { background: var(--mox-soft); color: var(--mox); }
-.thread-avatar.tone-2 { background: var(--card-raised); color: var(--text); }
-.thread-avatar.tone-3 { background: var(--ok-soft); color: var(--ok); }
-.thread-avatar.tone-4 { background: var(--warn-soft); color: var(--warn); }
-.thread-avatar.tone-5 { background: var(--card-hover); color: var(--muted); }
+.thread-avatar.tone-0, .msg-avatar.tone-0 { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+.thread-avatar.tone-1, .msg-avatar.tone-1 { background: var(--mox-soft); color: var(--mox); }
+.thread-avatar.tone-2, .msg-avatar.tone-2 { background: var(--card-raised); color: var(--text); }
+.thread-avatar.tone-3, .msg-avatar.tone-3 { background: var(--ok-soft); color: var(--ok); }
+.thread-avatar.tone-4, .msg-avatar.tone-4 { background: var(--warn-soft); color: var(--warn); }
+.thread-avatar.tone-5, .msg-avatar.tone-5 { background: var(--card-hover); color: var(--muted); }
 
 .thread-avatar {
   box-shadow: none;

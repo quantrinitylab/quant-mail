@@ -1200,10 +1200,11 @@ a:hover {
   display: grid;
   place-items: center;
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 600;
   flex: none;
-  color: #ffffff;
-  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 60%, white), var(--accent));
+  border: 1px solid transparent;
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .msg-ident {

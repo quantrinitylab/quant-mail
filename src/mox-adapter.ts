@@ -1588,7 +1588,7 @@ function evaluateMxRecords(mxInput: DomainDnsRecordsInput['mx']): DnsRecordCheck
       maxScore: 20,
       summary: 'No MX records configured',
       issues: ['Missing MX record: inbound SMTP servers cannot route mail to this domain.'],
-      recommendations: ['Add an MX record pointing to your sovereign Mox mail host (e.g. `10 mail.<domain>`).'],
+      recommendations: ['Add an MX record pointing to your QuantMail mail host (e.g. `10 mail.<domain>`).'],
       recordsChecked,
     };
   }

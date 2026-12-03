@@ -3979,7 +3979,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const address = server.address();
     const boundPort = typeof address === 'object' && address ? address.port : port;
     const boundHost = typeof address === 'object' && address ? address.address : host;
-    await startInboundSmtp();
+    try {
+      await startInboundSmtp();
+    } catch (error) {
+      // Keep the HTTP API up even if the MX port cannot be bound (EACCES / EADDRINUSE).
+      console.error(
+        `[quant-mail] inbound SMTP failed to start: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      inboundServer = null;
+    }
     return { port: boundPort, host: boundHost, url: `http://${boundHost}:${boundPort}` };
   };
 

@@ -1482,6 +1482,7 @@ export default function MailList({
               const active = highlightIndex === index;
               const sender = senderLabel(thread);
               const participants = participantCount(thread);
+              const messageCount = thread.messageCount || thread.messages?.length || 1;
               const security = securityState(thread);
               const SecurityIcon = security.Icon;
               const category = categoryMeta(thread.category);
@@ -1522,9 +1523,12 @@ export default function MailList({
                     <div className="thread-top">
                       {unread ? <span className="unread-dot" role="img" aria-label="Unread" /> : null}
                       <span className="thread-sender">{sender}</span>
-                      {participants > 1 ? (
-                        <span className="participant-pill" title={`${participants} participants`}>
-                          {participants}
+                      {messageCount > 1 ? (
+                        <span
+                          className="participant-pill"
+                          title={`${messageCount} messages, ${participants} participant${participants === 1 ? '' : 's'}`}
+                        >
+                          {messageCount}
                         </span>
                       ) : null}
                       <span className={`security-icon ${security.tone}`} title={security.label} aria-label={security.label}>

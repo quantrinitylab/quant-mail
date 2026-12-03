@@ -15,6 +15,7 @@ import {
   type MailAccount,
 } from '@/lib/api';
 import { logout } from '@/lib/api-settings';
+import { avatarInitials } from '@/lib/avatar';
 
 export interface AccountSwitcherProps {
   /** Called after the active account changes (undefined = all/primary). */
@@ -29,12 +30,9 @@ export interface AccountSwitcherProps {
   compact?: boolean;
 }
 
+/** Same rule as every other avatar in the app, so the top bar and sidebar always match. */
 function initials(name: string, email: string): string {
-  const source = name.trim() || email.split('@')[0] || '?';
-  const parts = source.split(/[\s._-]+/).filter(Boolean);
-  const first = parts[0]?.[0] ?? '?';
-  const second = parts.length > 1 ? parts[parts.length - 1]?.[0] ?? '' : '';
-  return (first + second).toUpperCase();
+  return avatarInitials(name.trim() || email.split('@')[0] || '?');
 }
 
 export default function AccountSwitcher({

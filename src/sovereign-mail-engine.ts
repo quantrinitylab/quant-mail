@@ -928,8 +928,9 @@ export class SovereignMailEngine implements MoxClientPort {
         continue;
       }
       let item: QueuedDelivery = { messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 };
-      // The relay already refused this sender once; skip the doomed first attempt.
-      if (this.canUseRelayFallback(envelopeFrom) && this.isRelayRefused(envelopeFrom)) {
+      // The relay already refused this sender once; skip the doomed first attempt. With a
+      // secondary relay the user's own address may still go out there, so keep trying it.
+      if (!this.secondaryRelay && this.canUseRelayFallback(envelopeFrom) && this.isRelayRefused(envelopeFrom)) {
         item = this.toRelayFallback(item, request);
       }
       try {

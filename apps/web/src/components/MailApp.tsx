@@ -92,6 +92,7 @@ type MailDialog = { kind: 'label' } | { kind: 'view' } | null;
 import AuthFlow from './AuthFlow';
 import AccountSwitcher from './AccountSwitcher';
 import { logout } from '@/lib/api-settings';
+import { avatarInitials } from '@/lib/avatar';
 import SettingsModal from './SettingsModal';
 import ThreadView, { type NotifyKind } from './ThreadView';
 import AppRail from './shell/AppRail';
@@ -1250,7 +1251,7 @@ export default function MailApp() {
     [accounts, activeAccountId],
   );
 
-  const avatarLabel = (activeAccount?.displayName || owner).slice(0, 2).toUpperCase();
+  const avatarLabel = avatarInitials((activeAccount?.displayName || owner).split('@')[0] || '?');
 
   // Labels nest by parentId. Orphans (unknown parent) render at the root.
   const labelChildren = useMemo(() => {

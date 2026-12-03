@@ -810,6 +810,7 @@
   width: 520px;
   max-width: 100%;
   max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
   display: flex;
   flex-direction: column;
   background: var(--card);
@@ -946,6 +947,7 @@
   width: 360px;
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
   overflow-y: auto;
   padding: 8px 16px 16px;
   background: var(--card);

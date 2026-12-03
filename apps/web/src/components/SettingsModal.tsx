@@ -18,6 +18,7 @@ import {
   Calendar,
   CalendarClock,
   Check,
+  ChevronLeft,
   Download,
   Eye,
   Globe,
@@ -441,6 +442,8 @@ export default function SettingsModal({
 }: SettingsModalProps) {
   const [page, setPage] = useState<SettingsPage>(isPageKey(initialPage) ? initialPage : 'account-profile');
   const [query, setQuery] = useState('');
+  // Narrow screens show one pane at a time: the section list, then the chosen page.
+  const [mobilePane, setMobilePane] = useState<'nav' | 'content'>(isPageKey(initialPage) ? 'content' : 'nav');
   const [user, setUser] = useState<AuthUser | null>(null);
   const [theme, setTheme] = useState<ThemePrefs>({ theme: 'system', highContrast: false });
 
@@ -1742,7 +1745,10 @@ export default function SettingsModal({
         type="button"
         className="qs-nav-item"
         aria-current={page === item.key ? 'page' : undefined}
-        onClick={() => setPage(item.key)}
+        onClick={() => {
+          setPage(item.key);
+          setMobilePane('content');
+        }}
       >
         <Icon aria-hidden />
         <span className="qs-nav-label">{item.label}</span>
@@ -1760,9 +1766,15 @@ export default function SettingsModal({
         aria-labelledby="qs-settings-title"
         ref={dialogRef}
         tabIndex={-1}
+        data-pane={mobilePane}
       >
         <nav className="qs-nav" aria-label="Settings sections">
-          <div className="qs-nav-head">Settings</div>
+          <div className="qs-nav-head">
+            <span>Settings</span>
+            <button type="button" className="qs-icon-btn qs-nav-close" aria-label="Close settings" onClick={onClose}>
+              <X aria-hidden />
+            </button>
+          </div>
           <label className="qs-search">
             <Search aria-hidden />
             <input
@@ -1776,6 +1788,7 @@ export default function SettingsModal({
                 if (event.key === 'Enter' && matches[0]) {
                   event.preventDefault();
                   setPage(matches[0].key);
+                  setMobilePane('content');
                 }
               }}
             />
@@ -1805,6 +1818,10 @@ export default function SettingsModal({
         <div className="qs-content">
           <button type="button" className="qs-icon-btn qs-close" aria-label="Close settings" onClick={onClose}>
             <X aria-hidden />
+          </button>
+          <button type="button" className="qs-back" aria-label="Back to all settings" onClick={() => setMobilePane('nav')}>
+            <ChevronLeft aria-hidden />
+            <span>Settings</span>
           </button>
           <div className="qs-crumb">{activeGroup}</div>
           <h2 className="qs-title" id="qs-settings-title">

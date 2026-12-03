@@ -326,7 +326,7 @@ export default function ThreadView({
       <section className="pane reader" aria-label="Reading pane">
         <div className="reader-head">
           <div className="reader-head-top">
-            <button type="button" className="act reader-close" onClick={onBack} aria-label="Close" title="Close (Esc)">
+            <button type="button" className="act reader-close" onClick={onBack} aria-label="Back to message list" title="Close (Esc)">
               <ArrowLeft size={16} className="icon-narrow" aria-hidden />
               <X size={16} className="icon-wide" aria-hidden />
             </button>
@@ -402,7 +402,7 @@ export default function ThreadView({
       <div className="reader-head">
         <div className="reader-head-top">
           <div className="reader-nav">
-            <button type="button" className="act reader-close" onClick={onBack} aria-label="Close" title="Close (Esc)">
+            <button type="button" className="act reader-close" onClick={onBack} aria-label="Back to message list" title="Close (Esc)">
               <ArrowLeft size={16} className="icon-narrow" aria-hidden />
               <X size={16} className="icon-wide" aria-hidden />
             </button>

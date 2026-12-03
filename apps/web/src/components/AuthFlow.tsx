@@ -350,6 +350,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
           {step === 'signin-password' ? (
             <>
               <h1 className="auth-h1">Enter password</h1>
+              {/* type="text" + hidden, placed before the password: Chrome only pairs a preceding username field. */}
+              <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
               <Field
                 label="Password"
                 value={loginPassword}
@@ -359,8 +361,6 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 autoFocus
                 trailing={<RevealButton shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
               />
-              {/* type="text" + hidden: Chrome ignores type="hidden" when pairing a username with the password. */}
-              <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
               <ErrorLine message={error} />
               <Primary busy={busy}>Sign in</Primary>
             </>

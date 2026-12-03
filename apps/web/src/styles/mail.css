@@ -18,13 +18,13 @@
 
 .row-actions {
   position: absolute;
-  top: 8px;
-  right: 10px;
+  top: 5px;
+  right: 8px;
   z-index: 5;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 3px;
+  gap: 1px;
+  padding: 1px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--card-raised);
@@ -43,9 +43,28 @@
   transform: none;
 }
 
+/* The toolbar sits on the sender line, where the time is. Hide the time under it so the
+   toolbar never lands on top of text, and keep it to one line high (26px). */
+.thread-row:hover .thread-time,
+.thread-row:focus-within .thread-time,
+.thread-row:has(.row-actions.pinned) .thread-time {
+  visibility: hidden;
+}
+
+/* Touch screens have swipe actions and no hover; a toolbar left by a tap covers the row. */
+@media (hover: none) {
+  .row-actions:not(.pinned) {
+    display: none;
+  }
+  .thread-row:hover .thread-time,
+  .thread-row:focus-within .thread-time {
+    visibility: visible;
+  }
+}
+
 .row-act {
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border-radius: calc(var(--radius-sm) - 2px);

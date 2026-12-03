@@ -228,12 +228,20 @@ export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDa
     [days, occurrences],
   );
   const busy = useMemo(() => new Set(groups.filter((g) => g.items.length).map((g) => dayKey(g.day))), [groups]);
+  // Empty days are noise in an agenda. Keep today and the picked day so there is always a
+  // place to add an event; the day strip above still shows every day of the range.
+  const visible = useMemo(
+    () => groups.filter((g) => g.items.length || sameDay(g.day, now) || sameDay(g.day, anchor)),
+    [groups, now, anchor],
+  );
+  const rangeEmpty = busy.size === 0;
 
   return (
     <div className="qm-cal-agenda">
       <DayStrip anchor={anchor} weekStart={weekStart} now={now} busy={busy} onPick={onPickDay} />
       <div className="qm-cal-agenda-scroll">
-        {groups.map(({ day, items }) => (
+        {rangeEmpty ? <p className="qm-cal-agenda-empty">Nothing scheduled in this range.</p> : null}
+        {visible.map(({ day, items }) => (
           <section key={dayKey(day)} className="qm-cal-agenda-day" aria-label={fmtDate(day, { weekday: 'long', month: 'long', day: 'numeric' })}>
             <header className={sameDay(day, now) ? 'today' : ''}>
               <span>
@@ -275,7 +283,7 @@ export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDa
                   );
                 })}
               </ul>
-            ) : (
+            ) : rangeEmpty ? null : (
               <p className="qm-cal-agenda-empty">No events</p>
             )}
           </section>

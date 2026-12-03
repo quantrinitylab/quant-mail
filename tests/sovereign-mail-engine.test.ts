@@ -444,6 +444,33 @@ describe('sovereign relay sender fallback', () => {
     }
   });
 
+  it('forgets a relay refusal after the TTL and reports refused senders', async () => {
+    const relay = await startStrictRelay(['no-reply@quantmail.in']);
+    const refused: string[] = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: relay.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+      relayFallbackFrom: 'no-reply@quantmail.in',
+      relayRefusalTtlMs: 0,
+      onRelaySenderRefused: (sender) => refused.push(sender),
+    });
+    try {
+      await engine.sendMessage({ from: 'Alice@QuantMail.in', to: ['a@elsewhere.net'], subject: 'one', text: 'hi' });
+      expect(refused).toEqual(['alice@quantmail.in']);
+      // TTL 0: the refusal has expired, so the next send tries the user address first again.
+      const before = relay.attempts();
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 'two', text: 'hi' });
+      expect(relay.attempts() - before).toBe(2);
+      expect(refused).toHaveLength(2);
+    } finally {
+      engine.close();
+      await relay.close();
+    }
+  });
+
   it('keeps the user address when the relay approves it', async () => {
     const relay = await startStrictRelay(['alice@quantmail.in', 'no-reply@quantmail.in']);
     const engine = relayEngine(relay.port, 'no-reply@quantmail.in');

@@ -752,6 +752,10 @@ export interface SovereignMailEngineOptions {
    * pointing back at the user, so replies still reach them.
    */
   relayFallbackFrom?: string;
+  /** How long a relay refusal of a sender is remembered before retrying as the sender (default 5 min). */
+  relayRefusalTtlMs?: number;
+  /** Called when the relay refuses a sender, so the host can get it approved (e.g. OCI approved senders). */
+  onRelaySenderRefused?: (sender: string) => void;
   onDelivery?: (event: {
     messageId: string;
     domain: string;
@@ -788,8 +792,14 @@ export class SovereignMailEngine implements MoxClientPort {
   private readonly localDomains: Set<string>;
   private readonly localDeliver?: SovereignMailEngineOptions['localDeliver'];
   private readonly relayFallbackFrom?: string;
-  /** Sender addresses the relay has refused; later sends go straight to the fallback. */
-  private readonly relayRefusedSenders = new Set<string>();
+  /**
+   * Sender addresses the relay refused, with the time the refusal expires. Until then
+   * sends go straight to the fallback. Entries expire so a sender approved later
+   * (e.g. by the sender sync job) is tried as itself again without a restart.
+   */
+  private readonly relayRefusedSenders = new Map<string, number>();
+  private readonly relayRefusalTtlMs: number;
+  private readonly onRelaySenderRefused?: (sender: string) => void;
   private readonly suppressions: MoxSuppressionEntry[] = [];
   private readonly retryTimers = new Set<NodeJS.Timeout>();
   private readonly pending = new Map<string, QueuedDelivery>();
@@ -811,6 +821,19 @@ export class SovereignMailEngine implements MoxClientPort {
     this.localDeliver = options.localDeliver;
     const fallback = options.relayFallbackFrom ? parseEmailAddress(options.relayFallbackFrom)?.address : undefined;
     this.relayFallbackFrom = fallback?.toLowerCase();
+    this.relayRefusalTtlMs = options.relayRefusalTtlMs ?? 5 * 60_000;
+    this.onRelaySenderRefused = options.onRelaySenderRefused;
+  }
+
+  private isRelayRefused(sender: string): boolean {
+    const key = sender.toLowerCase();
+    const until = this.relayRefusedSenders.get(key);
+    if (until === undefined) return false;
+    if (Date.now() >= until) {
+      this.relayRefusedSenders.delete(key);
+      return false;
+    }
+    return true;
   }
 
   getSuppressionList(): Promise<MoxSuppressionEntry[]> {
@@ -895,7 +918,7 @@ export class SovereignMailEngine implements MoxClientPort {
       }
       let item: QueuedDelivery = { messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 };
       // The relay already refused this sender once; skip the doomed first attempt.
-      if (this.canUseRelayFallback(envelopeFrom) && this.relayRefusedSenders.has(envelopeFrom.toLowerCase())) {
+      if (this.canUseRelayFallback(envelopeFrom) && this.isRelayRefused(envelopeFrom)) {
         item = this.toRelayFallback(item, request);
       }
       try {
@@ -904,7 +927,8 @@ export class SovereignMailEngine implements MoxClientPort {
           result = await this.deliverDomain(item);
         } catch (error) {
           if (!this.canUseRelayFallback(item.envelopeFrom) || !isSenderNotAuthorized(error)) throw error;
-          this.relayRefusedSenders.add(item.envelopeFrom.toLowerCase());
+          this.relayRefusedSenders.set(item.envelopeFrom.toLowerCase(), Date.now() + this.relayRefusalTtlMs);
+          this.onRelaySenderRefused?.(item.envelopeFrom.toLowerCase());
           item = this.toRelayFallback(item, request);
           result = await this.deliverDomain(item);
         }

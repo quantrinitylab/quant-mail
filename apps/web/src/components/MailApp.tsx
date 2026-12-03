@@ -535,6 +535,18 @@ export default function MailApp() {
 
   const folder = useMemo(() => FOLDERS.find((item) => item.key === folderKey) ?? FOLDERS[0], [folderKey]);
   const flaggedOnly = folderKey === 'FLAGGED';
+  // Server default for prefs.search.defaultScope is 'all'; only an explicit 'current' keeps search in the folder.
+  const searchScopeAll = prefs?.search?.defaultScope !== 'current';
+  const searchIncludeDeleted = prefs?.search?.includeDeleted === true;
+  // Searching from inside Trash or Spam keeps looking there, like Outlook.
+  const searchingEverywhere =
+    searchScopeAll &&
+    Boolean(query.trim()) &&
+    !activeLabelId &&
+    !activeView &&
+    folderKey !== 'TRASH' &&
+    folderKey !== 'SPAM' &&
+    folderKey !== 'DRAFTS';
 
   useEffect(() => {
     if (!identityReady) return;
@@ -563,9 +575,11 @@ export default function MailApp() {
     const viewFilters: ThreadFilters = activeView?.filters ?? {};
     const labelFilter = activeLabelId ?? (listFilters.label || viewFilters.label || undefined);
     const scoped = Boolean(activeLabelId || activeView);
+    // A typed query searches every folder unless the user chose "Current folder" in Settings > Search.
+    const searchEverywhere = searchingEverywhere;
     searchThreadsPage({
       ...viewFilters,
-      folder: scoped ? viewFilters.folder : folderToFolder(folderKey),
+      folder: scoped ? viewFilters.folder : searchEverywhere ? undefined : folderToFolder(folderKey),
       focus: (focus || viewFilters.focus) || undefined,
       category: (category || viewFilters.category) || undefined,
       q: query || viewFilters.q,
@@ -582,7 +596,12 @@ export default function MailApp() {
     })
       .then((page) => {
         if (seq !== listSeq.current) return;
-        setThreads(page.threads);
+        // All-folder search skips Trash and Spam unless Settings > Search > Include deleted items is on.
+        const visible =
+          searchEverywhere && !searchIncludeDeleted
+            ? page.threads.filter((entry) => entry.folder !== 'TRASH' && entry.folder !== 'SPAM')
+            : page.threads;
+        setThreads(visible);
         setHasMore(page.hasMore);
         setDrafts([]);
       })
@@ -609,6 +628,8 @@ export default function MailApp() {
     pageOffset,
     query,
     reloadToken,
+    searchIncludeDeleted,
+    searchingEverywhere,
   ]);
 
   const displayThreads = useMemo(
@@ -1465,10 +1486,20 @@ export default function MailApp() {
     ? activeLabel.name
     : activeView
       ? activeView.name
-      : category
-        ? CATEGORY_META.find((item) => item.value === category)?.label ?? 'Inbox'
-        : folder.label;
-  const listSubtitle = activeLabel ? 'label' : activeView ? 'view' : category ? 'category' : folder.short;
+      : searchingEverywhere
+        ? 'Search results'
+        : category
+          ? CATEGORY_META.find((item) => item.value === category)?.label ?? 'Inbox'
+          : folder.label;
+  const listSubtitle = activeLabel
+    ? 'label'
+    : activeView
+      ? 'view'
+      : searchingEverywhere
+        ? 'all folders'
+        : category
+          ? 'category'
+          : folder.short;
 
   // Account menu, opened from the sidebar switcher.
   const readerIndex = selectedId ? displayThreads.findIndex((entry) => entry.threadId === selectedId) : -1;
@@ -1559,7 +1590,7 @@ export default function MailApp() {
         onSearchSubmit={submitTopSearch}
         onSearchPick={pickSearchResult}
         saveSearchHistory={prefs?.search?.saveHistory !== false}
-        searchIncludeDeleted={prefs?.search?.includeDeleted === true}
+        searchIncludeDeleted={searchIncludeDeleted}
         onToggleNav={toggleNavFromTopBar}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenNotifications={() =>

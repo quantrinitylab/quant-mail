@@ -8,7 +8,7 @@ import { Row, Segment, Switch } from './parts';
 
 export const SEARCH_DEFAULTS: SearchPrefs = {
   includeDeleted: false,
-  defaultScope: 'current',
+  defaultScope: 'all',
   saveHistory: true,
 };
 

@@ -88,9 +88,14 @@ jobs:
       - name: Restore or generate release keystore
         id: keystore
         env:
-          KEYSTORE_B64: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_BASE64 || secrets.QUANTZING_RELEASE_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: 'QuantMailSovereignRelease2026'
+          KEYSTORE_B64: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_PASSWORD }}
         run: |
+          if [ -z "$KEYSTORE_PASS" ]; then
+            echo "::error::QUANTMAIL_RELEASE_KEYSTORE_PASSWORD secret is not set"
+            exit 1
+          fi
+          echo "::add-mask::$KEYSTORE_PASS"
           mkdir -p ~/.secrets
           KEYSTORE_PATH="$HOME/.secrets/quantmail-release.keystore"
           if [ -n "$KEYSTORE_B64" ]; then
@@ -109,7 +114,6 @@ jobs:
               -dname "CN=QuantMail, OU=QuantOS, O=Quantrinity, L=Mumbai, ST=Maharashtra, C=IN"
           fi
           echo "keystore_path=$KEYSTORE_PATH" >> $GITHUB_OUTPUT
-          echo "keystore_pass=$KEYSTORE_PASS" >> $GITHUB_OUTPUT
 
       - name: Run Expo Prebuild for Android
         working-directory: apps/mobile
@@ -168,7 +172,7 @@ jobs:
         env:
           BUILD_TYPE: ${{ inputs.build_type || 'release' }}
           KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
-          KEYSTORE_PASS: ${{ steps.keystore.outputs.keystore_pass }}
+          KEYSTORE_PASS: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           cd apps/mobile/android
           chmod +x gradlew

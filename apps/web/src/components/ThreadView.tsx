@@ -459,6 +459,20 @@ export default function ThreadView({
         </div>
 
         <div className="actionbar">
+          <button
+            type="button"
+            className="act"
+            onClick={() => {
+              const el = replyRef.current;
+              if (!el) return;
+              el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+              el.focus({ preventScroll: true });
+            }}
+            title="Reply (r)"
+          >
+            <Reply size={15} aria-hidden />
+            <span className="label">Reply</span>
+          </button>
           {onReplyAll ? (
             <button type="button" className="act" onClick={onReplyAll} title="Reply all">
               <ReplyAll size={15} aria-hidden />

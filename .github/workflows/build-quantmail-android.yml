@@ -98,21 +98,13 @@ jobs:
           echo "::add-mask::$KEYSTORE_PASS"
           mkdir -p ~/.secrets
           KEYSTORE_PATH="$HOME/.secrets/quantmail-release.keystore"
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
-            echo "Restored persistent keystore from GitHub secret."
-          else
-            echo "Generating production release keystore..."
-            keytool -genkeypair -v -storetype PKCS12 \
-              -keystore "$KEYSTORE_PATH" \
-              -alias quantmail \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$KEYSTORE_PASS" \
-              -keypass "$KEYSTORE_PASS" \
-              -dname "CN=QuantMail, OU=QuantOS, O=Quantrinity, L=Mumbai, ST=Maharashtra, C=IN"
+          # A fresh key per run would make every APK un-updatable over the last one, so fail instead.
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::QUANTMAIL_RELEASE_KEYSTORE_BASE64 secret is not set"
+            exit 1
           fi
+          echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+          echo "Restored persistent keystore from GitHub secret."
           echo "keystore_path=$KEYSTORE_PATH" >> $GITHUB_OUTPUT
 
       - name: Run Expo Prebuild for Android

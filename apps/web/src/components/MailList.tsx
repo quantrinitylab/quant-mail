@@ -187,6 +187,35 @@ function senderLabel(thread: MailThreadSummary): string {
 
 
 
+function displayName(raw: string): string {
+  const namePart = raw.split('<')[0]?.trim().replace(/^"|"$/g, '');
+  if (namePart) return namePart;
+  const address = raw.match(/<([^>]+)>/)?.[1] ?? raw;
+  return address.trim();
+}
+
+/**
+ * Mail you sent is labelled by its recipients ("To: Bob, Carol"), not by your
+ * own address, so Sent and Drafts rows can be told apart at a glance.
+ */
+function recipientLabel(thread: MailThreadSummary): string | null {
+  const latest = thread.messages?.length ? thread.messages[thread.messages.length - 1] : undefined;
+  const fromLatest = (latest?.to ?? [])
+    .map((entry) => (entry.name && entry.name.trim()) || entry.address)
+    .filter((value) => value && value.trim().length > 0);
+  if (fromLatest.length > 0) return fromLatest.join(', ');
+  const sender = (thread.primarySender || '').trim().toLowerCase();
+  const senderAddress = sender.match(/<([^>]+)>/)?.[1] ?? sender;
+  const others = thread.participants
+    .filter((entry) => {
+      const value = entry.trim().toLowerCase();
+      const address = value.match(/<([^>]+)>/)?.[1] ?? value;
+      return value.length > 0 && address !== senderAddress;
+    })
+    .map(displayName);
+  return others.length > 0 ? Array.from(new Set(others)).join(', ') : null;
+}
+
 function participantCount(thread: MailThreadSummary): number {
   const unique = new Set(
     thread.participants
@@ -991,7 +1020,19 @@ export default function MailList({
   );
 
   const isSearching = query.trim().length > 0;
-  const emptyKind: 'filters' | 'search' | 'trash' | 'spam' | 'label' | 'inbox' | 'quiet' = filtersActive
+  const emptyKind:
+    | 'filters'
+    | 'search'
+    | 'trash'
+    | 'spam'
+    | 'label'
+    | 'inbox'
+    | 'sent'
+    | 'drafts'
+    | 'flagged'
+    | 'archive'
+    | 'category'
+    | 'quiet' = filtersActive
     ? 'filters'
     : isSearching
       ? 'search'
@@ -1003,7 +1044,17 @@ export default function MailList({
             ? 'label'
             : subtitle === 'inbox'
               ? 'inbox'
-              : 'quiet';
+              : subtitle === 'sent'
+                ? 'sent'
+                : subtitle === 'drafts'
+                  ? 'drafts'
+                  : subtitle === 'flagged'
+                    ? 'flagged'
+                    : subtitle === 'archive'
+                      ? 'archive'
+                      : subtitle === 'category'
+                        ? 'category'
+                        : 'quiet';
   const emptyCopy: Record<typeof emptyKind, { title: string; text: string }> = {
     filters: { title: 'No mail matches these filters', text: 'Remove a filter to widen the results.' },
     search: { title: 'No matching mail', text: 'Try a different search term or clear the focus filter.' },
@@ -1011,6 +1062,11 @@ export default function MailList({
     spam: { title: 'No spam', text: 'Suspicious mail QuantMail quarantines will show up here.' },
     label: { title: 'Nothing here yet', text: 'Threads you label or that match this view will appear here.' },
     inbox: { title: 'All caught up', text: 'Inbox zero. Nothing needs your attention right now.' },
+    sent: { title: 'Nothing sent yet', text: 'Mail you send appears here.' },
+    drafts: { title: 'No drafts', text: 'Unsent messages are saved here automatically while you write.' },
+    flagged: { title: 'No flagged mail', text: 'Flag a message to keep it here until you are done with it.' },
+    archive: { title: 'Archive is empty', text: 'Archived threads leave the inbox but stay searchable here.' },
+    category: { title: 'Nothing in this category', text: 'Mail QuantMail sorts into this category will appear here.' },
     quiet: { title: 'All caught up', text: 'This view is quiet. New mail will surface here.' },
   };
   const emptyTitle = emptyCopy[emptyKind].title;
@@ -1480,7 +1536,10 @@ export default function MailList({
               const unread = thread.unread;
               const selected = selectedIds.has(thread.threadId);
               const active = highlightIndex === index;
-              const sender = senderLabel(thread);
+              const outgoing = subtitle === 'sent' || subtitle === 'drafts' || thread.folder === 'SENT' || thread.folder === 'DRAFTS';
+              const recipients = outgoing ? recipientLabel(thread) : null;
+              const sender = recipients ?? senderLabel(thread);
+              const senderDisplay = recipients ? `To: ${recipients}` : sender;
               const participants = participantCount(thread);
               const messageCount = thread.messageCount || thread.messages?.length || 1;
               const security = securityState(thread);
@@ -1522,7 +1581,7 @@ export default function MailList({
                   <div className="thread-body">
                     <div className="thread-top">
                       {unread ? <span className="unread-dot" role="img" aria-label="Unread" /> : null}
-                      <span className="thread-sender">{sender}</span>
+                      <span className="thread-sender">{senderDisplay}</span>
                       {messageCount > 1 ? (
                         <span
                           className="participant-pill"

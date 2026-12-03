@@ -9,11 +9,13 @@ import {
   Download,
   FileText,
   Flag,
+  Forward,
   Mail,
   MailOpen,
   Paperclip,
   Pin,
   Reply,
+  ReplyAll,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -51,6 +53,12 @@ interface ThreadViewProps {
   onCategory: (category: MailCategory) => void;
   onReplySend: (body: string) => Promise<void>;
   onReplyDraft: (body: string) => Promise<void>;
+  /** Open full compose addressed to everyone on the last message. */
+  onReplyAll?: () => void;
+  /** Open full compose with the last message quoted and its attachments. */
+  onForward?: () => void;
+  /** Who the inline reply goes to, already resolved (Sent threads reply to their recipients). */
+  replyToLabel?: string;
   notify: (message: string, kind?: NotifyKind) => void;
 }
 
@@ -83,6 +91,9 @@ const DOC_WRAPPER = (inner: string): string => `<!DOCTYPE html><html><head><meta
     font-size: 14px; line-height: 1.6; color: #16181c; padding: 16px 18px 20px;
     overflow-wrap: anywhere;
   }
+  /* "width:100%" plus padding is common in mail HTML and overflows the frame by the padding,
+     which zoom cannot fix because the 100% scales with it. Count padding inside the width. */
+  div, section, header, footer, main, article, aside, p, center { box-sizing: border-box; }
   img { max-width: 100%; height: auto; }
   table { max-width: 100%; }
   a { color: #0b72b8; }
@@ -225,6 +236,9 @@ export default function ThreadView({
   onCategory,
   onReplySend,
   onReplyDraft,
+  onReplyAll,
+  onForward,
+  replyToLabel,
   notify,
 }: ThreadViewProps) {
   const [replyBody, setReplyBody] = useState('');
@@ -445,6 +459,18 @@ export default function ThreadView({
         </div>
 
         <div className="actionbar">
+          {onReplyAll ? (
+            <button type="button" className="act" onClick={onReplyAll} title="Reply all">
+              <ReplyAll size={15} aria-hidden />
+              <span className="label">Reply all</span>
+            </button>
+          ) : null}
+          {onForward ? (
+            <button type="button" className="act" onClick={onForward} title="Forward">
+              <Forward size={15} aria-hidden />
+              <span className="label">Forward</span>
+            </button>
+          ) : null}
           <button type="button" className="act" onClick={onArchive} title="Archive (e)">
             <Archive size={15} aria-hidden />
             <span className="label">Archive</span>
@@ -654,7 +680,7 @@ export default function ThreadView({
         <div className="reply">
           <div className="reply-head">
             <Reply size={14} aria-hidden />
-            Reply to {thread.primarySender.split('<')[0]?.trim() || 'sender'}
+            Reply to {replyToLabel || thread.primarySender.split('<')[0]?.trim() || 'sender'}
           </div>
           <div className="reply-chips">
             {suggestionsLoading && suggestions.length === 0 ? (

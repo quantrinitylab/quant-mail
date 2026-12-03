@@ -208,6 +208,25 @@ function replySubject(subject: string): string {
   return /^re:/i.test(subject) ? subject : `Re: ${subject || '(no subject)'}`;
 }
 
+/**
+ * Who a reply goes to. Replying to your own sent message addresses its original
+ * recipients (so a reply from Sent never lands back in your inbox); otherwise the
+ * sender's Reply-To wins over From.
+ */
+function replyRecipients(
+  last: { from: { address: string }; to: { address: string }[]; replyTo?: { address: string }[] },
+  ownAddresses: Set<string>,
+): string[] {
+  const norm = (value: string) => value.trim().toLowerCase();
+  const fromSelf = ownAddresses.has(norm(last.from.address));
+  if (fromSelf) {
+    const others = last.to.map((entry) => entry.address).filter((address) => address && !ownAddresses.has(norm(address)));
+    if (others.length > 0) return Array.from(new Set(others));
+  }
+  const replyTo = (last.replyTo ?? []).map((entry) => entry.address).filter(Boolean);
+  return replyTo.length > 0 ? replyTo : [last.from.address];
+}
+
 export default function MailApp() {
   // Data effects run only while a server-validated session exists.
   const [identityReady, setIdentityReady] = useState(false);
@@ -793,6 +812,11 @@ export default function MailApp() {
     [notify, reloadAll, refreshThread, thread],
   );
 
+  const ownAddresses = useMemo(
+    () => new Set(accounts.map((account) => (account.email || '').trim().toLowerCase()).filter(Boolean)),
+    [accounts],
+  );
+
   const replyPayload = useCallback(
     (body: string) => {
       if (!thread) return null;
@@ -802,14 +826,14 @@ export default function MailApp() {
       return {
         accountId: thread.accountIds[0],
         from: accounts.find((account) => account.accountId === thread.accountIds[0])?.email,
-        to: [last.from.address],
+        to: replyRecipients(last, ownAddresses),
         subject: replySubject(thread.subject),
         body,
         inReplyTo: last.messageId,
         references,
       };
     },
-    [accounts, thread],
+    [accounts, ownAddresses, thread],
   );
 
   const sendReply = useCallback(
@@ -923,13 +947,82 @@ export default function MailApp() {
     if (!thread) return;
     const last = thread.messages[thread.messages.length - 1];
     openCompose({
-      to: last ? [last.from.address] : [],
+      to: last ? replyRecipients(last, ownAddresses) : [],
       subject: replySubject(thread.subject),
       inReplyTo: last?.messageId,
       references: last ? [...last.references, last.messageId] : undefined,
       threadId: thread.threadId,
     });
-  }, [openCompose, thread]);
+  }, [openCompose, ownAddresses, thread]);
+
+  const openComposeReplyAll = useCallback(() => {
+    if (!thread) return;
+    const last = thread.messages[thread.messages.length - 1];
+    if (!last) return;
+    const norm = (value: string) => value.trim().toLowerCase();
+    const to = replyRecipients(last, ownAddresses);
+    const taken = new Set(to.map(norm));
+    const cc: string[] = [];
+    for (const entry of [...last.to, ...last.cc]) {
+      const key = norm(entry.address || '');
+      if (!key || ownAddresses.has(key) || taken.has(key)) continue;
+      taken.add(key);
+      cc.push(entry.address);
+    }
+    openCompose({
+      to,
+      cc,
+      subject: replySubject(thread.subject),
+      inReplyTo: last.messageId,
+      references: [...last.references, last.messageId],
+      threadId: thread.threadId,
+    });
+  }, [openCompose, ownAddresses, thread]);
+
+  const openComposeForward = useCallback(() => {
+    if (!thread) return;
+    const last = thread.messages[thread.messages.length - 1];
+    if (!last) return;
+    const person = (entry: { name?: string; address: string }) =>
+      entry.name && entry.name.trim() ? `${entry.name.trim()} <${entry.address}>` : entry.address;
+    const sent = new Date(last.date);
+    const header = [
+      '---------- Forwarded message ----------',
+      `From: ${person(last.from)}`,
+      `Date: ${Number.isNaN(sent.getTime()) ? last.date : sent.toLocaleString()}`,
+      `Subject: ${last.subject || thread.subject || '(no subject)'}`,
+      `To: ${last.to.map(person).join(', ')}`,
+      ...(last.cc.length > 0 ? [`Cc: ${last.cc.map(person).join(', ')}`] : []),
+    ];
+    const attachments = (last.attachments ?? [])
+      .filter((file) => typeof file.contentBase64 === 'string' && file.contentBase64.length > 0)
+      .map((file) => ({
+        filename: file.filename,
+        contentType: file.contentType,
+        sizeBytes: file.sizeBytes,
+        contentBase64: file.contentBase64 as string,
+      }));
+    const skipped = (last.attachments?.length ?? 0) - attachments.length;
+    if (skipped > 0) notify(`${skipped} attachment${skipped === 1 ? '' : 's'} could not be included. Download and attach manually.`, 'info');
+    const subject = thread.subject || '(no subject)';
+    openCompose({
+      to: [],
+      subject: /^(fwd?|fw):/i.test(subject) ? subject : `Fwd: ${subject}`,
+      body: `\n\n${header.join('\n')}\n\n${last.body || ''}`,
+      attachments,
+    });
+  }, [notify, openCompose, thread]);
+
+  const replyToLabel = useMemo(() => {
+    const last = thread?.messages[thread.messages.length - 1];
+    if (!last) return undefined;
+    const known = new Map<string, string>();
+    for (const entry of [last.from, ...last.to, ...last.cc, ...(last.replyTo ?? [])]) {
+      if (entry?.address && entry.name?.trim()) known.set(entry.address.trim().toLowerCase(), entry.name.trim());
+    }
+    const names = replyRecipients(last, ownAddresses).map((address) => known.get(address.trim().toLowerCase()) || address);
+    return names.length > 0 ? names.join(', ') : undefined;
+  }, [ownAddresses, thread]);
 
   const handlePaletteCompose = useCallback(() => {
     openCompose(null);
@@ -1880,6 +1973,9 @@ export default function MailApp() {
             onCategory={(next) => void changeCategory(next)}
             onReplySend={sendReply}
             onReplyDraft={saveReplyDraft}
+            onReplyAll={openComposeReplyAll}
+            onForward={openComposeForward}
+            replyToLabel={replyToLabel}
             notify={notify}
           />
         </>

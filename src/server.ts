@@ -7,13 +7,15 @@ import {
   scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { createSovereignMailEngine, SmtpInboundServer } from './sovereign-mail-engine.js';
 import {
   evaluateDomainDnsRecords,
+  extractMessageIds,
   InMemoryMoxClient,
   MoxAdapterError,
   parseMoxOutgoingWebhook,
@@ -38,6 +40,7 @@ import {
   type ClassificationResult,
   type CreateDraftInput,
   type IngestEmailInput,
+  type IngestObserverEvent,
   type MailAttachmentInput,
   type MailCategory,
   type MailDraft,
@@ -74,6 +77,8 @@ import { RouteError, domainDbPath, type DomainRoutes, type RouteContext } from '
 import { createCalendarRoutes, type CalendarNotifier } from './calendar-routes.js';
 import { createPeopleRoutes } from './people-routes.js';
 import { createFilesRoutes } from './files-routes.js';
+import { createMailRulesRoutes } from './mail-rules.js';
+import { createSearchRoutes } from './search-routes.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -731,10 +736,91 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const resolveLocalPart = (localPart: string): string =>
     roleAliasTarget && ROLE_ALIASES.has(localPart) ? roleAliasTarget : localPart;
 
+  // Relays such as OCI Email Delivery only accept approved senders; unapproved user
+  // addresses are resent from this shared address with Reply-To set to the user.
+  const relayFallbackFrom =
+    process.env['QUANTMAIL_RELAY_FALLBACK_FROM']?.trim() ||
+    process.env['QUANTMAIL_OTP_FROM']?.trim() ||
+    'QuantMail <no-reply@quantmail.in>';
+  const relayFallbackAddress = (/<([^<>\s]+@[^<>\s]+)>/.exec(relayFallbackFrom)?.[1] ?? relayFallbackFrom)
+    .trim()
+    .toLowerCase();
+  const isRelayFallbackAddress = (address: string): boolean => address.trim().toLowerCase() === relayFallbackAddress;
+
+  // Approves new senders with the relay (OCI approved senders) right away instead of waiting
+  // for the per-minute cron: runs after signup and whenever the relay refuses a sender.
+  const senderSyncCmd = (process.env['QUANTMAIL_SENDER_SYNC_CMD'] ?? '/usr/local/sbin/qm-sync-senders').trim();
+  let lastSenderSyncAt = 0;
+  const requestSenderSync = (): void => {
+    if (!senderSyncCmd || !existsSync(senderSyncCmd)) return;
+    const nowMs = Date.now();
+    if (nowMs - lastSenderSyncAt < 30_000) return;
+    lastSenderSyncAt = nowMs;
+    try {
+      const child = spawn(senderSyncCmd, [], { detached: true, stdio: 'ignore', shell: false });
+      child.on('error', (error) => console.error(`[quant-mail] sender sync failed: ${error.message}`));
+      child.unref();
+    } catch (error) {
+      console.error(`[quant-mail] sender sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  /** In-Reply-To and References ids of a raw message (header block only, folded lines joined). */
+  const replyMessageIds = (raw: string): string[] => {
+    const end = raw.search(/\r?\n\r?\n/);
+    const head = (end === -1 ? raw : raw.slice(0, end)).replace(/\r?\n[ \t]+/g, ' ');
+    const ids: string[] = [];
+    for (const line of head.split(/\r?\n/)) {
+      const match = /^(in-reply-to|references)\s*:(.*)$/i.exec(line);
+      if (match) ids.push(...extractMessageIds(match[2]));
+    }
+    return [...new Set(ids)];
+  };
+
+  /**
+   * Owner of the sent message a reply refers to. Replies to the shared fallback sender
+   * carry the Message-ID of the user's original mail, which is stored in their SENT folder.
+   */
+  const findReplyOwner = (raw: string): string | null => {
+    const ids = replyMessageIds(raw);
+    if (ids.length === 0) return null;
+    if (sqliteStore) {
+      try {
+        const owner = sqliteStore.findSentMessageOwner(ids);
+        if (owner) return owner;
+      } catch (error) {
+        logPersistError('reply owner lookup', error);
+      }
+    }
+    const wanted = new Set(ids.flatMap((id) => [id, id.replace(/^<|>$/g, '')]));
+    for (const thread of inbox.listThreads({})) {
+      for (const message of thread.messages ?? []) {
+        if (message.folder === 'SENT' && wanted.has(message.messageId)) return message.ownerId;
+      }
+    }
+    return null;
+  };
+
   /** Stores a raw message in the mailbox of each local recipient. Returns the recipients that had a mailbox. */
   const deliverToLocalMailboxes = (recipients: string[], raw: string): string[] => {
     const delivered: string[] = [];
     for (const original of recipients) {
+      if (isRelayFallbackAddress(original)) {
+        // Accept and route, or drop with a log line: throwing here turns into 451 and the
+        // remote sender would keep retrying for days.
+        const ownerId = findReplyOwner(raw);
+        const owner = ownerId ? getUserById(ownerId) : null;
+        const ownerAddress = owner ? `${owner.handle.toLowerCase()}@${localMailDomains[0] ?? 'quantmail.in'}` : undefined;
+        const account = ownerId ? ensureLocalMailbox(ownerId, ownerAddress ?? '', owner) : undefined;
+        if (account) {
+          inbox.ingestEmail({ ownerId: account.ownerId, accountId: account.accountId, rawEmail: raw });
+          console.log(`[quant-mail] reply to ${original} routed to its sender's mailbox`);
+        } else {
+          console.log(`[quant-mail] dropped mail to ${original}: no matching sent message`);
+        }
+        delivered.push(original);
+        continue;
+      }
       const [rawLocal, domain] = original.toLowerCase().split('@');
       const localPart = rawLocal ? resolveLocalPart(rawLocal) : rawLocal;
       const recipient = localPart && domain ? `${localPart}@${domain}` : original;
@@ -760,12 +846,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         ? {
             relay: relayConfig,
             starttls: 'require' as const,
-            // Relays such as OCI Email Delivery only accept approved senders; unapproved
-            // user addresses are resent from this address with Reply-To set to the user.
-            relayFallbackFrom:
-              process.env['QUANTMAIL_RELAY_FALLBACK_FROM']?.trim() ||
-              process.env['QUANTMAIL_OTP_FROM']?.trim() ||
-              'QuantMail <no-reply@quantmail.in>',
+            relayFallbackFrom,
+            onRelaySenderRefused: () => requestSenderSync(),
           }
         : {}),
       localDomains: localMailDomains,
@@ -793,8 +875,24 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   // Auto-reply (prefs.autoReply): at most one reply per sender per 4 days; never to
   // no-reply/mailer-daemon, mailing lists, auto-submitted mail, blocked senders or the owner.
   const AUTO_REPLY_SKIP_LOCAL = /^(?:no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster|bounces?)$/i;
+  // The People and rules routes are created further down; the ingest observer reaches
+  // them through these late-bound slots so it never touches a const before its declaration.
+  let isSavedContact: (ownerId: string, email: string) => boolean = () => false;
+  let applyMailRules: (event: IngestObserverEvent) => void = () => undefined;
+  let ingestCalendarInvites: (event: IngestObserverEvent) => void = () => undefined;
   if (typeof inbox.setIngestObserver === 'function') {
-    inbox.setIngestObserver(({ message, headers, blockedBySender }) => {
+    inbox.setIngestObserver((event) => {
+      const { message, headers, blockedBySender } = event;
+      try {
+        if (!blockedBySender) applyMailRules(event);
+      } catch (error) {
+        console.error(`[quant-mail] mail rules skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        if (!blockedBySender && message.folder !== 'SPAM' && message.folder !== 'TRASH') ingestCalendarInvites(event);
+      } catch (error) {
+        console.error(`[quant-mail] calendar invite skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
       try {
         if (blockedBySender || message.folder === 'SPAM' || message.folder === 'TRASH') return;
         const prefs = userDataStore.getPrefs(message.ownerId);
@@ -828,10 +926,18 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!internal) {
           if (ar.externalAudience === 'none') return;
           if (ar.externalAudience === 'contacts') {
-            const known = inbox
-              .listContacts(message.ownerId, { q: sender, limit: 5 })
-              .some((c) => c.email === sender && c.count > 1);
-            if (!known) return;
+            // A contact is a saved People contact or anyone the owner has sent mail to.
+            const saved = isSavedContact(message.ownerId, sender);
+            const mailedBefore =
+              saved ||
+              inbox.listThreads(message.ownerId).some((thread) =>
+                thread.messages.some(
+                  (m) =>
+                    (m.folder === 'SENT' || selfAddresses.has(m.from.address.toLowerCase())) &&
+                    [...m.to, ...m.cc].some((r) => r.address.toLowerCase() === sender),
+                ),
+              );
+            if (!saved && !mailedBefore) return;
           }
         }
         if (!text?.trim()) text = ar.internalMessage || ar.externalMessage;
@@ -1497,6 +1603,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       created = sqliteStore.createUser(user);
     }
     inMemoryUsers.set(created.id, created);
+    requestSenderSync();
     return created;
   };
 
@@ -1602,7 +1709,51 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const calendarRoutes = createCalendarRoutes({
     dbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
     notifier: calendarNotifier,
+    // iTIP REPLY (accept/decline) mails to the organizer; a throw or rejection means replySent:false.
+    sendMail: async (ownerId, message) => {
+      const identity = resolveOutboundIdentity({ ownerId, from: message.fromEmail });
+      await inbox.queueOrSendEmail(
+        {
+          ownerId,
+          accountId: identity.accountId,
+          from: identity.from,
+          to: message.to,
+          subject: message.subject,
+          body: message.body,
+          attachments: [
+            {
+              filename: message.filename,
+              contentType: message.contentType,
+              contentBase64: Buffer.from(message.ics, 'utf8').toString('base64'),
+            },
+          ],
+        },
+        moxClient,
+      );
+    },
+    resolveIdentity: (ownerId) => {
+      const user = getUserById(ownerId);
+      const emails = new Set<string>();
+      if (user?.email) emails.add(user.email.toLowerCase());
+      for (const account of accountSync.listAccounts(ownerId)) emails.add(account.email.toLowerCase());
+      if (!user && emails.size === 0) return null;
+      return { emails: [...emails], handle: user?.handle, displayName: user?.displayName };
+    },
   });
+  // Inbound invitations, updates, cancellations and replies (text/calendar parts) update the calendar.
+  ingestCalendarInvites = (event) => {
+    const { message } = event;
+    for (const attachment of message.attachments ?? []) {
+      const isCalendar =
+        /^text\/calendar\b/i.test(attachment.contentType) || /\.ics$/i.test(attachment.filename);
+      if (!isCalendar || !attachment.contentBase64) continue;
+      const ics = Buffer.from(attachment.contentBase64, 'base64').toString('utf8');
+      calendarRoutes.ingestInvite(message.ownerId, ics, {
+        fromEmail: message.from.address,
+        toEmails: [...message.to, ...message.cc].map((a) => a.address),
+      });
+    }
+  };
   const peopleRoutes = createPeopleRoutes({
     dbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
     frequentContacts: (ownerId, q, limit) => {
@@ -1614,8 +1765,33 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     },
   });
   const filesRoutes = createFilesRoutes({ inbox, ensureOwnerLoaded });
-  const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes];
-  const DOMAIN_PATH = /^\/v1\/(calendar|people|files)(\/|$)/;
+  isSavedContact = (ownerId, email) =>
+    peopleRoutes.searchSaved(ownerId, email, 50).some((c) => c.email.toLowerCase() === email);
+  const rulesRoutes = createMailRulesRoutes({
+    dbPath: domainDbPath('mail-rules.sqlite', dbPath, domainDataDir, join, dirname),
+    inbox,
+    forward: async (input) => {
+      const identity = resolveOutboundIdentity({ ownerId: input.ownerId });
+      await inbox.queueOrSendEmail({ ...input, accountId: identity.accountId, from: identity.from }, moxClient);
+    },
+    selfAddresses: (ownerId) => {
+      const out = accountSync.listAccounts(ownerId).map((account) => account.email.toLowerCase());
+      const user = getUserById(ownerId);
+      if (user?.email) out.push(user.email.toLowerCase());
+      return out;
+    },
+    resolveLabelName: (ownerId, labelId) => userDataStore.listLabels(ownerId).find((label) => label.id === labelId)?.name,
+    ensureOwnerLoaded,
+  });
+  applyMailRules = rulesRoutes.applyToIngest;
+  const searchRoutes = createSearchRoutes({
+    inbox,
+    ensureOwnerLoaded,
+    calendarDbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
+    peopleDbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
+  });
+  const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes, rulesRoutes, searchRoutes];
+  const DOMAIN_PATH = /^\/v1\/(calendar|people|files|search|mail\/rules)(\/|$)/;
 
   const readJsonObject = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
     const body = parseJsonBuffer<unknown>(await readRawBody(req));
@@ -3041,14 +3217,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           folder?: MailFolder;
         }>(rawBuf);
 
-        const ownerId = body.ownerId?.trim() || authenticatedOwnerId || '';
+        // Resolve handle -> user id once so the load and the ownership check use the same owner.
+        const ownerId = resolveOwnerId(body.ownerId?.trim() || authenticatedOwnerId || '') ?? '';
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
         if (body.pinned !== undefined && typeof body.pinned !== 'boolean') {
           throw new QuantMailServerError('INVALID_PINNED', 'pinned must be a boolean', 400);
         }
-        ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
+        ensureThreadLoaded(ownerId, threadId);
         const thread = inbox.updateThreadState(ownerId, threadId, {
           unread: body.unread,
           flagged: body.flagged,
@@ -3951,6 +4128,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const [rawLocal, domain] = email.split('@');
       const localPart = rawLocal ? resolveLocalPart(rawLocal) : rawLocal;
       if (!localPart || !domain || !localMailDomains.includes(domain)) return false;
+      if (isRelayFallbackAddress(email)) return true;
       if (getUserByHandle(localPart)) return true;
       if (sqliteStore) return sqliteStore.listAllAccounts().some((r) => r.email.toLowerCase() === `${localPart}@${domain}`);
       return false;

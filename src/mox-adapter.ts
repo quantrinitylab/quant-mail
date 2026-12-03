@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { resolveMx, resolveTxt } from 'node:dns/promises';
+import { MAX_TOTAL_ATTACHMENT_BYTES } from './attachment-limits.js';
 
 export class MoxAdapterError extends Error {
   readonly code: string;
@@ -1166,6 +1167,20 @@ export interface ParsedRawEmail {
   precedence?: string;
   autoSubmitted?: string;
   headers: Record<string, string[]>;
+  /** MIME attachments and inline parts with a filename or Content-ID. */
+  attachments: ParsedRawAttachment[];
+  /** True when attachments were dropped because the decoded total exceeded MAX_TOTAL_ATTACHMENT_BYTES. */
+  attachmentsTruncated?: boolean;
+}
+
+export interface ParsedRawAttachment {
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  /** Omitted when the part was over the total size cap (metadata is kept). */
+  contentBase64?: string;
+  disposition: 'attachment' | 'inline';
+  contentId?: string;
 }
 
 /**
@@ -1316,7 +1331,7 @@ export function extractMessageIds(headerValue: string | undefined): string[] {
   return ids;
 }
 
-function decodeQuotedPrintable(input: string): string {
+function decodeQuotedPrintableBytes(input: string): Buffer {
   const softUnwrapped = input.replace(/=\r?\n/g, '');
   const bytes: number[] = [];
   for (let i = 0; i < softUnwrapped.length; i += 1) {
@@ -1334,7 +1349,200 @@ function decodeQuotedPrintable(input: string): string {
       bytes.push(b);
     }
   }
-  return Buffer.from(bytes).toString('utf8');
+  return Buffer.from(bytes);
+}
+
+function decodeQuotedPrintable(input: string): string {
+  return decodeQuotedPrintableBytes(input).toString('utf8');
+}
+
+/** Decodes a part body to raw bytes according to its Content-Transfer-Encoding. */
+function decodeTransferBytes(body: string, encoding: string | undefined): Buffer {
+  const enc = (encoding ?? '').trim().toLowerCase();
+  if (enc === 'base64') return Buffer.from(body.replace(/\s+/g, ''), 'base64');
+  if (enc === 'quoted-printable') return decodeQuotedPrintableBytes(body);
+  return Buffer.from(body, 'utf8');
+}
+
+/** Splits `value; a=b; c="d;e"` into the main value and lowercase-keyed raw parameters. */
+function splitHeaderParams(header: string): { value: string; raw: Array<[string, string]> } {
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < header.length; i += 1) {
+    const ch = header[i] ?? '';
+    if (ch === '\\' && inQuotes && i + 1 < header.length) {
+      current += header[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === ';' && !inQuotes) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  const value = (parts.shift() ?? '').trim();
+  const raw: Array<[string, string]> = [];
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    raw.push([part.slice(0, eq).trim().toLowerCase(), part.slice(eq + 1).trim()]);
+  }
+  return { value, raw };
+}
+
+function decodeRfc2231Value(value: string, charset: string | undefined): string {
+  try {
+    const bytes: number[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value[i] ?? '';
+      if (ch === '%' && /^[0-9a-fA-F]{2}$/.test(value.slice(i + 1, i + 3))) {
+        bytes.push(Number.parseInt(value.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else {
+        for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+      }
+    }
+    const cs = (charset ?? 'utf-8').toLowerCase();
+    const encoding: BufferEncoding = cs === 'iso-8859-1' || cs === 'latin1' || cs === 'us-ascii' ? 'latin1' : 'utf8';
+    return Buffer.from(bytes).toString(encoding);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Parses MIME header parameters, including RFC 2231 extended (`name*=utf-8''...`) and
+ * continuation (`name*0=`, `name*1*=`) forms. Extended values win over plain ones.
+ */
+export function parseMimeHeaderParams(header: string | undefined): { value: string; params: Record<string, string> } {
+  if (!header) return { value: '', params: {} };
+  const { value, raw } = splitHeaderParams(header);
+  const plain: Record<string, string> = {};
+  const continued = new Map<string, Array<{ index: number; value: string; encoded: boolean }>>();
+  const extended: Record<string, string> = {};
+
+  for (const [key, val] of raw) {
+    const contMatch = /^([^*]+)\*(\d+)(\*?)$/.exec(key);
+    if (contMatch) {
+      const name = contMatch[1] ?? '';
+      const list = continued.get(name) ?? [];
+      list.push({ index: Number(contMatch[2]), value: val, encoded: contMatch[3] === '*' });
+      continued.set(name, list);
+      continue;
+    }
+    if (key.endsWith('*')) {
+      const name = key.slice(0, -1);
+      const m = /^([^']*)'[^']*'(.*)$/.exec(val);
+      extended[name] = m ? decodeRfc2231Value(m[2] ?? '', m[1] || undefined) : decodeRfc2231Value(val, undefined);
+      continue;
+    }
+    plain[key] = val;
+  }
+
+  for (const [name, list] of continued) {
+    list.sort((a, b) => a.index - b.index);
+    let charset: string | undefined;
+    let out = '';
+    for (const [i, piece] of list.entries()) {
+      let text = piece.value;
+      if (piece.encoded) {
+        if (i === 0) {
+          const m = /^([^']*)'[^']*'(.*)$/.exec(text);
+          if (m) {
+            charset = m[1] || undefined;
+            text = m[2] ?? '';
+          }
+        }
+        out += decodeRfc2231Value(text, charset);
+      } else {
+        out += text;
+      }
+    }
+    extended[name] = out;
+  }
+
+  return { value, params: { ...plain, ...extended } };
+}
+
+interface AttachmentCollector {
+  attachments: ParsedRawAttachment[];
+  totalBytes: number;
+  truncated: boolean;
+}
+
+/** Cleans a MIME filename: decodes encoded words, strips paths and control characters. */
+function cleanAttachmentFilename(name: string): string {
+  const decoded = decodeRfc2047(name).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const base = decoded.split(/[/\\]/).pop() ?? '';
+  return base.slice(0, 255).trim();
+}
+
+const MIME_EXTENSIONS: Record<string, string> = {
+  'message/rfc822': 'eml',
+  'text/calendar': 'ics',
+  'application/pdf': 'pdf',
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'text/plain': 'txt',
+};
+
+/**
+ * Returns the attachment for a leaf MIME part, or null when the part is message body text.
+ * A part is an attachment when it has `Content-Disposition: attachment`, a filename, a
+ * Content-ID on a non-text part, or a non-text, non-multipart type.
+ */
+function collectAttachmentPart(
+  partHeaders: Record<string, string[]>,
+  partBodyRaw: string,
+  collector: AttachmentCollector,
+): boolean {
+  const ct = parseMimeHeaderParams(partHeaders['content-type']?.[0] ?? 'text/plain');
+  const type = (ct.value || 'text/plain').toLowerCase();
+  const cd = parseMimeHeaderParams(partHeaders['content-disposition']?.[0]);
+  const disposition = cd.value.toLowerCase();
+  const rawName = cd.params['filename'] ?? ct.params['name'];
+  const contentIdRaw = partHeaders['content-id']?.[0]?.trim();
+  const contentId = contentIdRaw ? contentIdRaw.replace(/^<|>$/g, '') : undefined;
+  const isText = type.startsWith('text/plain') || type.startsWith('text/html');
+
+  const isAttachment =
+    disposition === 'attachment' ||
+    rawName !== undefined ||
+    (contentId !== undefined && !isText) ||
+    (!isText && !type.startsWith('multipart/'));
+  if (!isAttachment) return false;
+
+  let filename = rawName ? cleanAttachmentFilename(rawName) : '';
+  if (!filename) {
+    const ext = MIME_EXTENSIONS[type] ?? 'bin';
+    filename = `attachment-${collector.attachments.length + 1}.${ext}`;
+  }
+  const bytes = decodeTransferBytes(partBodyRaw, partHeaders['content-transfer-encoding']?.[0]);
+  const attachment: ParsedRawAttachment = {
+    filename,
+    contentType: type,
+    sizeBytes: bytes.length,
+    disposition: disposition === 'inline' ? 'inline' : 'attachment',
+    ...(contentId ? { contentId } : {}),
+  };
+  if (!collector.truncated && collector.totalBytes + bytes.length <= MAX_TOTAL_ATTACHMENT_BYTES) {
+    attachment.contentBase64 = bytes.toString('base64');
+    collector.totalBytes += bytes.length;
+  } else {
+    // Over the cap: keep metadata so the message still lists the file, but drop the content.
+    collector.truncated = true;
+  }
+  collector.attachments.push(attachment);
+  return true;
 }
 
 function decodeTransferBody(body: string, encoding: string | undefined): string {
@@ -1398,21 +1606,24 @@ function parseRawHeaderBlock(headerBlock: string): Record<string, string[]> {
 function extractMultipartBodies(
   rawBody: string,
   contentType: string,
+  collector?: AttachmentCollector,
+  depth = 0,
 ): { textBody?: string; htmlBody?: string } {
-  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
-  const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
-  if (!boundary) {
+  const boundary = parseMimeHeaderParams(contentType).params['boundary'];
+  if (!boundary || depth > 20) {
     return {};
   }
 
   const delimiter = `--${boundary}`;
   const segments = rawBody.split(delimiter);
+  // The preamble before the first delimiter is never a part.
+  segments.shift();
   let textBody: string | undefined;
   let htmlBody: string | undefined;
 
   for (const segment of segments) {
     const trimmedSegment = segment.trim();
-    if (!trimmedSegment || trimmedSegment === '--' || trimmedSegment.startsWith('--')) {
+    if (!trimmedSegment || trimmedSegment === '--' || segment.startsWith('--')) {
       continue;
     }
 
@@ -1426,9 +1637,11 @@ function extractMultipartBodies(
     const partEncoding = partHeaders['content-transfer-encoding']?.[0];
 
     if (partContentType.startsWith('multipart/')) {
-      const nested = extractMultipartBodies(partBodyRaw, partHeaders['content-type']?.[0] ?? partContentType);
+      const nested = extractMultipartBodies(partBodyRaw, partHeaders['content-type']?.[0] ?? partContentType, collector, depth + 1);
       if (!textBody && nested.textBody) textBody = nested.textBody;
       if (!htmlBody && nested.htmlBody) htmlBody = nested.htmlBody;
+    } else if (collector && collectAttachmentPart(partHeaders, partBodyRaw, collector)) {
+      continue;
     } else if (partContentType.startsWith('text/plain') && textBody === undefined) {
       textBody = decodeTransferBody(partBodyRaw, partEncoding).trim();
     } else if (partContentType.startsWith('text/html') && htmlBody === undefined) {
@@ -1489,16 +1702,20 @@ export function parseRawEmail(rawEmail: string): ParsedRawEmail {
 
   let textBody = '';
   let htmlBody: string | undefined;
+  const collector: AttachmentCollector = { attachments: [], totalBytes: 0, truncated: false };
 
   if (/^multipart\//i.test(contentType)) {
-    const extracted = extractMultipartBodies(rawBody, contentType);
+    const extracted = extractMultipartBodies(rawBody, contentType, collector);
     textBody = extracted.textBody ?? (extracted.htmlBody ? stripHtmlTags(extracted.htmlBody) : rawBody.trim());
     htmlBody = extracted.htmlBody;
   } else if (/^text\/html/i.test(contentType)) {
     htmlBody = decodeTransferBody(rawBody, transferEncoding).trim();
     textBody = stripHtmlTags(htmlBody);
-  } else {
+  } else if (/^text\//i.test(contentType) || !/^[a-z]+\//i.test(contentType)) {
     textBody = decodeTransferBody(rawBody, transferEncoding).trim();
+  } else {
+    // Single-part non-text message (e.g. a bare application/pdf): the body is the attachment.
+    collectAttachmentPart(headers, rawBody, collector);
   }
 
   return {
@@ -1523,6 +1740,8 @@ export function parseRawEmail(rawEmail: string): ParsedRawEmail {
     precedence: firstHeader('precedence'),
     autoSubmitted: firstHeader('auto-submitted'),
     headers,
+    attachments: collector.attachments,
+    ...(collector.truncated ? { attachmentsTruncated: true } : {}),
   };
 }
 

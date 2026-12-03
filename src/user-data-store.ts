@@ -85,7 +85,7 @@ export interface UserPrefs {
   notifications: Record<string, unknown>;
   /** `true`/`false` toggles keyboard shortcuts; an object maps action -> key binding. */
   shortcuts: boolean | Record<string, string>;
-  density: 'comfortable' | 'cozy' | 'compact';
+  density: 'roomy' | 'comfortable' | 'cozy' | 'compact';
   readingPane: 'right' | 'bottom' | 'off';
   conversationView: boolean;
   focusedInbox: boolean;
@@ -98,6 +98,13 @@ export interface UserPrefs {
   calendar: CalendarPrefs;
   /** How People shows names: "First Last" or "Last, First". */
   peopleNameOrder: 'first' | 'last';
+  search: SearchPrefs;
+}
+
+export interface SearchPrefs {
+  includeDeleted: boolean;
+  defaultScope: 'current' | 'all';
+  saveHistory: boolean;
 }
 
 export type SwipeAction = 'archive' | 'delete' | 'flag' | 'read' | 'move' | 'snooze' | 'none';
@@ -121,7 +128,16 @@ export interface CalendarPrefs {
   workEnd: string;
   defaultView: 'day' | 'workweek' | 'week' | 'month';
   timeZone?: string | null;
+  /** Default length of new events: 15, 30, 45, 60, 90 or 120. */
+  defaultDurationMinutes: number;
+  /** Default reminder for new events; null = none. 0..40320 (4 weeks). */
+  defaultReminderMinutes: number | null;
+  showDeclined: boolean;
+  deleteInviteAfterResponse: boolean;
+  showWeekNumbers: boolean;
 }
+
+export const CALENDAR_DURATIONS: readonly number[] = [15, 30, 45, 60, 90, 120];
 
 const ACTION_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,49}$/;
 
@@ -168,8 +184,14 @@ export const DEFAULT_PREFS: Readonly<UserPrefs> = Object.freeze<UserPrefs>({
     workEnd: '17:00',
     defaultView: 'workweek',
     timeZone: null,
+    defaultDurationMinutes: 30,
+    defaultReminderMinutes: 15,
+    showDeclined: false,
+    deleteInviteAfterResponse: false,
+    showWeekNumbers: false,
   },
   peopleNameOrder: 'first',
+  search: { includeDeleted: false, defaultScope: 'all', saveHistory: true },
 });
 
 export interface BlockedSender {
@@ -389,7 +411,25 @@ function validateFilters(value: unknown): ViewFilters {
 }
 
 const AUTO_REPLY_KEYS = new Set(['enabled', 'start', 'end', 'internalMessage', 'externalMessage', 'externalAudience']);
-const CALENDAR_KEYS = new Set(['weekStart', 'workDays', 'workStart', 'workEnd', 'defaultView', 'timeZone']);
+const CALENDAR_KEYS = new Set([
+  'weekStart',
+  'workDays',
+  'workStart',
+  'workEnd',
+  'defaultView',
+  'timeZone',
+  'defaultDurationMinutes',
+  'defaultReminderMinutes',
+  'showDeclined',
+  'deleteInviteAfterResponse',
+  'showWeekNumbers',
+]);
+const SEARCH_KEYS = new Set(['includeDeleted', 'defaultScope', 'saveHistory']);
+
+const isOptionalBool = (v: unknown): boolean => v === undefined || typeof v === 'boolean';
+
+/** Nested pref objects that gained keys over time: stored values are merged over these defaults on read. */
+const NESTED_DEFAULT_KEYS = ['calendar', 'search'] as const;
 const SWIPE_ACTIONS = new Set(['archive', 'delete', 'flag', 'read', 'move', 'snooze', 'none']);
 
 function isSwipeAction(v: unknown): boolean {
@@ -437,7 +477,7 @@ const PREF_VALIDATORS: Record<keyof UserPrefs, (value: unknown) => boolean> = {
     (isPlainObject(v) &&
       Object.keys(v).length <= 100 &&
       Object.entries(v).every(([k, b]) => k.length <= 50 && typeof b === 'string' && b.length <= 30)),
-  density: (v) => v === 'comfortable' || v === 'cozy' || v === 'compact',
+  density: (v) => v === 'roomy' || v === 'comfortable' || v === 'cozy' || v === 'compact',
   readingPane: (v) => v === 'right' || v === 'bottom' || v === 'off',
   conversationView: (v) => typeof v === 'boolean',
   focusedInbox: (v) => typeof v === 'boolean',
@@ -474,9 +514,36 @@ const PREF_VALIDATORS: Record<keyof UserPrefs, (value: unknown) => boolean> = {
     isClockTime(v.workStart) &&
     isClockTime(v.workEnd) &&
     (v.defaultView === 'day' || v.defaultView === 'workweek' || v.defaultView === 'week' || v.defaultView === 'month') &&
-    (v.timeZone === undefined || v.timeZone === null || isTimeZone(v.timeZone)),
+    (v.timeZone === undefined || v.timeZone === null || isTimeZone(v.timeZone)) &&
+    (v.defaultDurationMinutes === undefined ||
+      (typeof v.defaultDurationMinutes === 'number' && CALENDAR_DURATIONS.includes(v.defaultDurationMinutes))) &&
+    (v.defaultReminderMinutes === undefined ||
+      v.defaultReminderMinutes === null ||
+      (typeof v.defaultReminderMinutes === 'number' &&
+        Number.isInteger(v.defaultReminderMinutes) &&
+        v.defaultReminderMinutes >= 0 &&
+        v.defaultReminderMinutes <= 40320)) &&
+    isOptionalBool(v.showDeclined) &&
+    isOptionalBool(v.deleteInviteAfterResponse) &&
+    isOptionalBool(v.showWeekNumbers),
   peopleNameOrder: (v) => v === 'first' || v === 'last',
+  search: (v) =>
+    isPlainObject(v) &&
+    Object.keys(v).every((k) => SEARCH_KEYS.has(k)) &&
+    isOptionalBool(v.includeDeleted) &&
+    (v.defaultScope === undefined || v.defaultScope === 'current' || v.defaultScope === 'all') &&
+    isOptionalBool(v.saveHistory),
 };
+
+/** Fills keys missing from nested pref objects (calendar, search) with their defaults. */
+function fillNestedDefaults(prefs: UserPrefs): UserPrefs {
+  const target = prefs as unknown as Record<string, Record<string, unknown>>;
+  const defaults = DEFAULT_PREFS as unknown as Record<string, Record<string, unknown>>;
+  for (const key of NESTED_DEFAULT_KEYS) {
+    target[key] = { ...structuredClone(defaults[key]), ...target[key] };
+  }
+  return prefs;
+}
 
 function cloneDefaults(): UserPrefs {
   return structuredClone(DEFAULT_PREFS) as UserPrefs;
@@ -822,7 +889,7 @@ export class UserDataStore {
       // Ignore keys dropped from the schema or values that no longer validate.
       if (validate && validate(value)) target[key] = value;
     }
-    return prefs;
+    return fillNestedDefaults(prefs);
   }
 
   /** Shallow-merges `partial` over the stored prefs. Nested objects are replaced, not merged. */
@@ -834,7 +901,7 @@ export class UserDataStore {
       if (!validate) throw new UserDataError('INVALID_PREFS', 400, `unknown preference: ${key}`);
       if (!validate(value)) throw new UserDataError('INVALID_PREFS', 400, `invalid value for preference: ${key}`);
     }
-    const merged = { ...this.getPrefs(ownerId), ...structuredClone(partial) } as UserPrefs;
+    const merged = fillNestedDefaults({ ...this.getPrefs(ownerId), ...structuredClone(partial) } as UserPrefs);
     this.db
       .prepare(
         `INSERT INTO ud_prefs (owner_id, prefs_json, updated_at) VALUES (?, ?, ?)

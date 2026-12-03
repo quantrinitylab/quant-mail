@@ -229,4 +229,51 @@ describe('local @quantmail.in delivery', () => {
       else process.env['QUANTMAIL_POSTMASTER_HANDLE'] = previous;
     }
   });
+
+  it('routes replies sent to the shared no-reply sender back to the original sender', async () => {
+    const url = await startServer();
+    const alice = await signup(url, 'alicereply');
+    const bob = await signup(url, 'bobreply');
+    const auth = (token: string) => ({ headers: { authorization: `Bearer ${token}` } });
+
+    const sent = await post(
+      url,
+      '/v1/mail/send',
+      { from: 'alicereply@quantmail.in', to: ['bobreply@quantmail.in'], subject: 'Original', body: 'hello' },
+      alice.token,
+    );
+    expect(sent.status, await sent.clone().text()).toBe(201);
+    const sentList = (await (await fetch(`${url}/v1/mail/threads?folder=SENT`, auth(alice.token))).json()) as {
+      threads: Array<{ threadId: string; subject: string }>;
+    };
+    const sentThread = sentList.threads.find((t) => t.subject === 'Original');
+    expect(sentThread, 'alice has a sent copy').toBeTruthy();
+    const detail = (await (await fetch(`${url}/v1/mail/threads/${sentThread!.threadId}`, auth(alice.token))).json()) as {
+      thread: { messages: Array<{ messageId: string; folder: string }> };
+    };
+    const originalId = detail.thread.messages.find((m) => m.folder === 'SENT')?.messageId;
+    expect(originalId).toBeTruthy();
+
+    // Bob's client replied to the fallback From address instead of Reply-To.
+    const reply = await post(
+      url,
+      '/v1/mail/send',
+      { from: 'bobreply@quantmail.in', to: ['no-reply@quantmail.in'], subject: 'Re: Original', body: 'got it', inReplyTo: originalId },
+      bob.token,
+    );
+    expect(reply.status, await reply.clone().text()).toBe(201);
+    const aliceInbox = (await (await fetch(`${url}/v1/mail/threads?folder=INBOX`, auth(alice.token))).json()) as {
+      threads: Array<{ subject: string; primarySender?: string }>;
+    };
+    expect(aliceInbox.threads.some((t) => t.primarySender?.includes('bobreply@quantmail.in'))).toBe(true);
+
+    // A message to no-reply@ that answers nothing is accepted and dropped, never bounced.
+    const stray = await post(
+      url,
+      '/v1/mail/send',
+      { from: 'bobreply@quantmail.in', to: ['no-reply@quantmail.in'], subject: 'Hi', body: 'nobody home' },
+      bob.token,
+    );
+    expect(stray.status, await stray.clone().text()).toBe(201);
+  });
 });

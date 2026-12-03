@@ -465,6 +465,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, sent_at);
 CREATE INDEX IF NOT EXISTS idx_messages_owner ON messages(owner_id, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_rfc_id ON messages(rfc_message_id);
 
 CREATE TABLE IF NOT EXISTS drafts (
   draft_id TEXT PRIMARY KEY,
@@ -1206,6 +1207,29 @@ export class SqliteMailStore {
   getMessage(id: string): SqliteMessageRecord | null {
     const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Row | undefined;
     return row ? rowToMessage(row) : null;
+  }
+
+  /**
+   * Owner of the most recent SENT message whose RFC Message-ID is one of `rfcMessageIds`
+   * (with or without angle brackets). Used to route replies that reach a shared sender address.
+   */
+  findSentMessageOwner(rfcMessageIds: string[]): string | null {
+    const ids = [
+      ...new Set(
+        rfcMessageIds.flatMap((id) => {
+          const bare = id.trim().replace(/^<+|>+$/g, '');
+          return bare ? [`<${bare}>`, bare] : [];
+        }),
+      ),
+    ].slice(0, 100);
+    if (ids.length === 0) return null;
+    const row = this.db
+      .prepare(
+        `SELECT owner_id FROM messages WHERE folder = 'SENT' AND rfc_message_id IN (${ids.map(() => '?').join(', ')})
+         ORDER BY sent_at DESC LIMIT 1`,
+      )
+      .get(...ids) as Row | undefined;
+    return row ? toText(row.owner_id) : null;
   }
 
   listMessagesByThread(threadId: string): SqliteMessageRecord[] {

@@ -383,6 +383,10 @@ export interface MailAttachment {
   contentType: string;
   sizeBytes: number;
   contentBase64?: string;
+  /** Content-ID (without angle brackets) for parts referenced from HTML via cid:. */
+  contentId?: string;
+  /** True for Content-Disposition: inline parts. */
+  inline?: boolean;
 }
 
 export interface MailAttachmentInput {
@@ -568,12 +572,20 @@ export interface ThreadQueryFilters {
 }
 
 /** Observer fired after an inbound (non-SENT/DRAFTS) message is ingested; carries header facts not stored on the message. */
-export type IngestObserver = (event: {
+export interface IngestObserverEvent {
   message: StoredMailMessage;
   thread: MailThreadSummary;
-  headers: { listId?: string; listUnsubscribe?: string; precedence?: string; autoSubmitted?: string };
+  headers: {
+    listId?: string;
+    listUnsubscribe?: string;
+    precedence?: string;
+    autoSubmitted?: string;
+    /** True when the raw message carried X-QuantMail-Forwarded (a rule forward). */
+    quantmailForwarded?: boolean;
+  };
   blockedBySender: boolean;
-}) => void;
+}
+export type IngestObserver = (event: IngestObserverEvent) => void;
 
 /** Decides whether an inbound sender is blocked. UserDataStore satisfies this shape. */
 export interface IngestPolicy {
@@ -725,6 +737,8 @@ export interface SendMailInput {
   scheduledAt?: string;
   approvalGrantId?: string;
   importance?: MailImportance;
+  /** Extra outbound headers for immediate sends. Only `X-` prefixed names are passed through. */
+  extraHeaders?: Record<string, string>;
 }
 
 /** Backwards-compatible alias requested by external callers. */
@@ -1158,9 +1172,23 @@ export class SmartInboxEngine {
     let listId = input.listId;
     let precedence = input.precedence;
     let autoSubmitted = input.autoSubmitted;
+    let parsedAttachments: MailAttachment[] | undefined;
+    let forwardedByRule = false;
 
     if (input.rawEmail) {
       const parsed = parseRawEmail(input.rawEmail);
+      forwardedByRule = (parsed.headers['x-quantmail-forwarded']?.length ?? 0) > 0;
+      if (parsed.attachments.length > 0) {
+        parsedAttachments = parsed.attachments.map((att) => ({
+          id: `att_${randomUUID()}`,
+          filename: att.filename,
+          contentType: att.contentType,
+          sizeBytes: att.sizeBytes,
+          ...(att.contentBase64 ? { contentBase64: att.contentBase64 } : {}),
+          ...(att.contentId ? { contentId: att.contentId } : {}),
+          ...(att.disposition === 'inline' ? { inline: true } : {}),
+        }));
+      }
       from = parsed.from;
       to = parsed.to;
       cc = parsed.cc;
@@ -1200,7 +1228,8 @@ export class SmartInboxEngine {
 
     const explicitFolder: MailFolder | undefined =
       input.folder && isValidMailFolder(input.folder) ? input.folder : undefined;
-    const attachments = normalizeAttachments(input.attachments);
+    // Explicit attachments from the caller win; otherwise use what the raw MIME carried.
+    const attachments = normalizeAttachments(input.attachments) ?? parsedAttachments;
     const importance: MailImportance | undefined =
       parseMailImportance(input.importance) ?? (input.rawEmail ? importanceFromRawHeaders(input.rawEmail) : undefined);
 
@@ -1339,7 +1368,12 @@ export class SmartInboxEngine {
         existingThread.primarySender = from.address;
         existingThread.category = storedMessage.category;
         existingThread.focus = storedMessage.focus;
-        if (existingThread.folder === 'ARCHIVE' || existingThread.folder === 'SNOOZED') {
+        // A reply to something the owner sent (thread only in SENT) or archived/snoozed comes back to INBOX.
+        if (
+          existingThread.folder === 'ARCHIVE' ||
+          existingThread.folder === 'SNOOZED' ||
+          existingThread.folder === 'SENT'
+        ) {
           existingThread.folder = 'INBOX';
           existingThread.snoozedUntil = null;
         }
@@ -1368,7 +1402,7 @@ export class SmartInboxEngine {
         this.ingestObserver({
           message: { ...storedMessage },
           thread: this.cloneThread(thread),
-          headers: { listId, listUnsubscribe, precedence, autoSubmitted },
+          headers: { listId, listUnsubscribe, precedence, autoSubmitted, ...(forwardedByRule ? { quantmailForwarded: true } : {}) },
           blockedBySender,
         });
       } catch (err) {
@@ -1562,7 +1596,7 @@ export class SmartInboxEngine {
   updateThreadState(
     ownerId: string,
     threadId: string,
-    patch: { unread?: boolean; flagged?: boolean; pinned?: boolean; folder?: MailFolder },
+    patch: { unread?: boolean; flagged?: boolean; pinned?: boolean; folder?: MailFolder; importance?: MailImportance },
   ): MailThreadSummary {
     const thread = this.threads.get(threadId);
     if (!thread) {
@@ -1598,6 +1632,11 @@ export class SmartInboxEngine {
     }
     if (typeof patch.pinned === 'boolean') {
       thread.pinned = patch.pinned;
+    }
+    if (patch.importance !== undefined) {
+      const importance = parseMailImportance(patch.importance);
+      if (importance === 'normal' || importance === undefined) delete thread.importance;
+      else thread.importance = importance;
     }
 
     const messagesChanged = patch.folder !== undefined || typeof patch.unread === 'boolean';
@@ -2143,7 +2182,14 @@ export class SmartInboxEngine {
       if (resolved) sender = resolved;
     }
     const importance = parseMailImportance(input.importance);
+    const extra: Record<string, string> = {};
+    for (const [name, value] of Object.entries(input.extraHeaders ?? {})) {
+      if (/^X-[A-Za-z0-9-]{1,64}$/.test(name) && typeof value === 'string' && !/[\r\n]/.test(value)) {
+        extra[name] = value.slice(0, 998);
+      }
+    }
     const sendHeaders: Record<string, string> = {
+      ...extra,
       ...importanceHeaders(importance),
       ...(input.approvalGrantId ? { 'X-Quant-Approval-Grant': input.approvalGrantId } : {}),
     };

@@ -92,11 +92,12 @@ if [[ "${MODE}" == "--systemd" ]]; then
     echo "[QuantMail Deploy] Warning: deploy/systemd/quantmail.service not found."
   fi
 
-  # Deploy Caddy reverse proxy configuration if Caddy is installed
-  if command -v caddy >/dev/null 2>&1 && [[ -f "${APP_DIR}/deploy/Caddyfile" ]]; then
+  # Install the Caddy config only on a fresh host. An existing /etc/caddy/Caddyfile is
+  # shared with other sites and managed on the host, so it is never overwritten here.
+  if command -v caddy >/dev/null 2>&1 && [[ -f "${APP_DIR}/deploy/Caddyfile" ]] && [[ ! -s /etc/caddy/Caddyfile ]]; then
     mkdir -p /etc/caddy
     cp "${APP_DIR}/deploy/Caddyfile" /etc/caddy/Caddyfile
-    systemctl reload caddy || systemctl restart caddy || true
+    systemctl restart caddy || true
   fi
 
   echo "[QuantMail Deploy] Waiting for QuantMail health check on :4200..."

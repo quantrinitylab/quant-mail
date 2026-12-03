@@ -107,11 +107,9 @@ jobs:
               sudo systemctl enable quantmail.service
             fi
 
-            if [ -f /opt/quantmail/deploy/Caddyfile ] && command -v caddy >/dev/null 2>&1; then
-              sudo mkdir -p /etc/caddy
-              sudo cp /opt/quantmail/deploy/Caddyfile /etc/caddy/Caddyfile
-              sudo systemctl reload caddy || sudo systemctl restart caddy || true
-            fi
+            # /etc/caddy/Caddyfile is shared with other sites on this VM (web app on :4201,
+            # quantzing, cooks) and is managed on the host. Overwriting it here sent
+            # quantmail.in to the legacy backend UI, so the deploy leaves it alone.
 
             sudo systemctl restart quantmail.service
 

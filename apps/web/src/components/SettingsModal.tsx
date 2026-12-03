@@ -775,6 +775,15 @@ export default function SettingsModal({
     [confirmDeleteId, editingId, onClose, query],
   );
 
+  // Switching panes on a narrow screen hides the control that had focus; keep focus inside
+  // the dialog so Escape and Tab keep working.
+  useEffect(() => {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || active === document.body || active.offsetParent === null) {
+      dialogRef.current?.focus();
+    }
+  }, [mobilePane, page]);
+
   const calendarTimeZone = prefs?.calendar?.timeZone;
   const zones = useMemo(() => timeZoneList(calendarTimeZone), [calendarTimeZone]);
 

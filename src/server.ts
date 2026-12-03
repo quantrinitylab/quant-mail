@@ -709,6 +709,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
   const relayHost = process.env['QUANTMAIL_SMTP_RELAY_HOST']?.trim();
   const relayPort = Number(process.env['QUANTMAIL_SMTP_RELAY_PORT'] ?? 587) || 587;
+  const relayMaxBytes = Number(process.env['QUANTMAIL_SMTP_RELAY_MAX_BYTES'] ?? '') || undefined;
   const relayConfig = relayHost
     ? {
         host: relayHost,
@@ -716,12 +717,32 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         username: process.env['QUANTMAIL_SMTP_RELAY_USER'],
         password: process.env['QUANTMAIL_SMTP_RELAY_PASS'],
         tls: relayPort === 465,
+        maxMessageBytes: relayMaxBytes,
       }
     : undefined;
+  // Optional second relay (e.g. Cloudflare Email Sending on smtps 465): used when the primary
+  // fails, refuses a sender, or the message is over QUANTMAIL_SMTP_RELAY_MAX_BYTES.
+  const relay2Host = process.env['QUANTMAIL_SMTP_RELAY2_HOST']?.trim();
+  const relay2Port = Number(process.env['QUANTMAIL_SMTP_RELAY2_PORT'] ?? 465) || 465;
+  const secondaryRelayConfig =
+    relayConfig && relay2Host
+      ? {
+          host: relay2Host,
+          port: relay2Port,
+          username: process.env['QUANTMAIL_SMTP_RELAY2_USER'],
+          password: process.env['QUANTMAIL_SMTP_RELAY2_PASS'],
+          tls: relay2Port === 465,
+        }
+      : undefined;
   if (relayConfig && !deps.moxClient) {
     console.log(
       `[quant-mail] outbound relay ${relayConfig.host}:${relayConfig.port} (${relayConfig.tls ? 'implicit TLS' : 'STARTTLS'}, auth ${relayConfig.username ? 'on' : 'off'})`,
     );
+    if (secondaryRelayConfig) {
+      console.log(
+        `[quant-mail] secondary relay ${secondaryRelayConfig.host}:${secondaryRelayConfig.port} (${secondaryRelayConfig.tls ? 'implicit TLS' : 'STARTTLS'}, auth ${secondaryRelayConfig.username ? 'on' : 'off'})`,
+      );
+    }
   }
 
   const localMailDomains = (process.env['QUANTMAIL_LOCAL_DOMAINS'] ?? 'quantmail.in')
@@ -845,6 +866,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       ...(relayConfig
         ? {
             relay: relayConfig,
+            ...(secondaryRelayConfig ? { secondaryRelay: secondaryRelayConfig } : {}),
             starttls: 'require' as const,
             relayFallbackFrom,
             onRelaySenderRefused: () => requestSenderSync(),

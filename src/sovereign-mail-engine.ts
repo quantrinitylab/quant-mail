@@ -716,19 +716,28 @@ export interface DkimKeyMaterial {
   privateKeyPem: string;
 }
 
+export interface SmtpRelayConfig {
+  host: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  /** Implicit TLS (SMTPS, usually port 465). When false/absent, STARTTLS is used. */
+  tls?: boolean;
+  /** Permit AUTH over an unencrypted connection. Loopback tests only. */
+  allowInsecureAuth?: boolean;
+  /** Largest message (bytes) this relay accepts. Larger messages go to the secondary relay first. */
+  maxMessageBytes?: number;
+}
+
 export interface SovereignMailEngineOptions {
   heloName?: string;
   /** Smart host / relay. When absent, mail is delivered direct-to-MX. */
-  relay?: {
-    host: string;
-    port?: number;
-    username?: string;
-    password?: string;
-    /** Implicit TLS (SMTPS, usually port 465). When false/absent, STARTTLS is used. */
-    tls?: boolean;
-    /** Permit AUTH over an unencrypted connection. Loopback tests only. */
-    allowInsecureAuth?: boolean;
-  };
+  relay?: SmtpRelayConfig;
+  /**
+   * Second smart host, tried when the primary relay fails, refuses the sender, or the
+   * message is larger than `relay.maxMessageBytes`. Only used together with `relay`.
+   */
+  secondaryRelay?: SmtpRelayConfig;
   /** Ports used for direct-to-MX delivery attempts, in order. */
   mxPorts?: number[];
   timeoutMs?: number;
@@ -780,6 +789,7 @@ interface QueuedDelivery {
 export class SovereignMailEngine implements MoxClientPort {
   private readonly heloName: string;
   private readonly relay?: SovereignMailEngineOptions['relay'];
+  private readonly secondaryRelay?: SmtpRelayConfig;
   private readonly mxPorts: number[];
   private readonly timeoutMs: number;
   private readonly starttls: 'require' | 'opportunistic' | 'off';
@@ -808,6 +818,7 @@ export class SovereignMailEngine implements MoxClientPort {
   constructor(options: SovereignMailEngineOptions = {}) {
     this.heloName = options.heloName ?? osHostname() ?? 'quantmail.local';
     this.relay = options.relay;
+    this.secondaryRelay = options.relay ? options.secondaryRelay : undefined;
     this.mxPorts = options.mxPorts ?? [25, 587, 2525];
     this.timeoutMs = options.timeoutMs ?? 20_000;
     this.starttls = options.starttls ?? 'opportunistic';
@@ -934,7 +945,8 @@ export class SovereignMailEngine implements MoxClientPort {
         }
         acceptedTotal += result.accepted.length;
         if (result.rejected.length > 0) {
-          this.scheduleRetry(item);
+          // Retry only the recipients that were refused; the accepted ones already have the message.
+          this.scheduleRetry({ ...item, recipients: result.rejected.map((entry) => entry.recipient) });
         }
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
@@ -1041,10 +1053,54 @@ export class SovereignMailEngine implements MoxClientPort {
     return raw;
   }
 
+  /** Relays to try for a message, in order. Oversized messages skip a primary that cannot take them. */
+  private relayOrder(rawMessage: string): SmtpRelayConfig[] {
+    if (!this.relay) return [];
+    if (!this.secondaryRelay) return [this.relay];
+    const limit = this.relay.maxMessageBytes;
+    if (limit !== undefined && Buffer.byteLength(rawMessage, 'utf8') > limit) {
+      return [this.secondaryRelay, this.relay];
+    }
+    return [this.relay, this.secondaryRelay];
+  }
+
   private async deliverDomain(queueItem: QueuedDelivery): Promise<RawSmtpDeliveryResult> {
-    const hosts = this.relay ? [this.relay.host] : await this.mxResolver(queueItem.domain);
-    const ports = this.relay ? [this.relay.port ?? (this.relay.tls ? 465 : 587)] : this.mxPorts;
-    const relay = this.relay;
+    const relays = this.relayOrder(queueItem.rawMessage);
+    if (relays.length === 0) return this.deliverVia(queueItem, undefined);
+    let senderRefusal: Error | undefined;
+    let lastError: Error | undefined;
+    let remaining = queueItem.recipients;
+    const accepted: string[] = [];
+    let rejected: RawSmtpDeliveryResult['rejected'] = [];
+    let usedTls = false;
+    let attempted = false;
+    for (const relay of relays) {
+      try {
+        // Only recipients the previous relay refused are offered to the next one, so nobody gets a duplicate.
+        const result = await this.deliverVia({ ...queueItem, recipients: remaining }, relay);
+        attempted = true;
+        accepted.push(...result.accepted);
+        rejected = result.rejected;
+        usedTls ||= result.usedTls;
+        if (rejected.length === 0) break;
+        remaining = rejected.map((entry) => entry.recipient);
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        if (isSenderNotAuthorized(err)) senderRefusal ??= err;
+        lastError = err;
+      }
+    }
+    if (accepted.length > 0) return { accepted, rejected, usedTls };
+    // No relay took the message. A sender refusal wins so the caller can resend from the
+    // approved fallback address instead of retrying a sender that will never be accepted.
+    if (senderRefusal) throw senderRefusal;
+    if (attempted) return { accepted, rejected, usedTls };
+    throw lastError ?? new MoxAdapterError('SMTP_NO_HOSTS', `No relay reachable for ${queueItem.domain}`, 502);
+  }
+
+  private async deliverVia(queueItem: QueuedDelivery, relay: SmtpRelayConfig | undefined): Promise<RawSmtpDeliveryResult> {
+    const hosts = relay ? [relay.host] : await this.mxResolver(queueItem.domain);
+    const ports = relay ? [relay.port ?? (relay.tls ? 465 : 587)] : this.mxPorts;
     const auth =
       relay?.username !== undefined && relay.password !== undefined
         ? { username: relay.username, password: relay.password }
@@ -1113,10 +1169,9 @@ export class SovereignMailEngine implements MoxClientPort {
       if (!current || this.closed) return;
       try {
         const result = await this.deliverDomain(current);
-        if (result.accepted.length > 0) {
-          this.pending.delete(key);
-        } else {
-          this.scheduleRetry(current);
+        this.pending.delete(key);
+        if (result.rejected.length > 0) {
+          this.scheduleRetry({ ...current, recipients: result.rejected.map((entry) => entry.recipient) });
         }
       } catch (error) {
         this.pending.delete(key);

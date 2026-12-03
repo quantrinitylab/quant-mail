@@ -344,13 +344,14 @@ describe('sovereign MX resolution and error reporting', () => {
 
 describe('sovereign relay sender fallback', () => {
   /** Minimal relay that only accepts approved senders, like OCI Email Delivery. */
-  async function startStrictRelay(approved: string[]) {
-    const messages: Array<{ envelopeFrom: string; data: string }> = [];
+  async function startStrictRelay(approved: string[], rejectRecipients: string[] = []) {
+    const messages: Array<{ envelopeFrom: string; data: string; recipients: string[] }> = [];
     let mailFromAttempts = 0;
     const server = createNetServer((socket) => {
       let buffer = '';
       let inData = false;
       let envelopeFrom = '';
+      let recipients: string[] = [];
       socket.write('220 relay.test ESMTP\r\n');
       socket.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
@@ -363,11 +364,12 @@ describe('sovereign relay sender fallback', () => {
             inData = false;
             const fromHeader = /^From: .*<([^>]+)>/im.exec(data)?.[1] ?? /^From: (\S+)/im.exec(data)?.[1] ?? '';
             if (approved.includes(fromHeader.toLowerCase())) {
-              messages.push({ envelopeFrom, data });
+              messages.push({ envelopeFrom, data, recipients });
               socket.write('250 queued\r\n');
             } else {
               socket.write(`535 Authorization failed: Body From address <${fromHeader}> not authorized\r\n`);
             }
+            recipients = [];
             continue;
           }
           const lineEnd = buffer.indexOf('\r\n');
@@ -384,8 +386,14 @@ describe('sovereign relay sender fallback', () => {
                 ? '250 ok\r\n'
                 : `535 Authorization failed: Envelope From address <${envelopeFrom}> not authorized\r\n`,
             );
-          } else if (upper.startsWith('RCPT TO:')) socket.write('250 ok\r\n');
-          else if (upper === 'DATA') {
+          } else if (upper.startsWith('RCPT TO:')) {
+            const rcpt = (/<([^>]*)>/.exec(line)?.[1] ?? '').toLowerCase();
+            if (rejectRecipients.includes(rcpt)) socket.write('550 5.1.1 recipient not allowed\r\n');
+            else {
+              recipients.push(rcpt);
+              socket.write('250 ok\r\n');
+            }
+          } else if (upper === 'DATA') {
             inData = true;
             socket.write('354 go ahead\r\n');
           } else if (upper === 'QUIT') {
@@ -495,6 +503,132 @@ describe('sovereign relay sender fallback', () => {
     } finally {
       engine.close();
       await relay.close();
+    }
+  });
+
+  it('sends as the user through the secondary relay when the primary refuses the sender', async () => {
+    const primary = await startStrictRelay(['no-reply@quantmail.in']);
+    const secondary = await startStrictRelay(['alice@quantmail.in', 'no-reply@quantmail.in']);
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: primary.port },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+      relayFallbackFrom: 'no-reply@quantmail.in',
+    });
+    try {
+      const result = await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(result.status).toBe('ACCEPTED');
+      expect(primary.messages).toHaveLength(0);
+      expect(secondary.messages).toHaveLength(1);
+      expect(secondary.messages[0]!.envelopeFrom).toBe('alice@quantmail.in');
+      expect(secondary.messages[0]!.data).not.toMatch(/via QuantMail/);
+    } finally {
+      engine.close();
+      await primary.close();
+      await secondary.close();
+    }
+  });
+
+  it('fails over to the secondary relay when the primary is unreachable', async () => {
+    const dead = await startStrictRelay([]);
+    const deadPort = dead.port;
+    await dead.close();
+    const secondary = await startStrictRelay(['alice@quantmail.in']);
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: deadPort },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+    });
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(secondary.messages).toHaveLength(1);
+      expect(engine.pendingCount).toBe(0);
+    } finally {
+      engine.close();
+      await secondary.close();
+    }
+  });
+
+  it('sends messages over the primary size limit through the secondary relay first', async () => {
+    const primary = await startStrictRelay(['alice@quantmail.in']);
+    const secondary = await startStrictRelay(['alice@quantmail.in']);
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: primary.port, maxMessageBytes: 2048 },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+    });
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 'small', text: 'hi' });
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 'big', text: 'x'.repeat(8000) });
+      expect(primary.messages.map((m) => /^Subject: (.*)$/m.exec(m.data)?.[1]?.trim())).toEqual(['small']);
+      expect(secondary.messages.map((m) => /^Subject: (.*)$/m.exec(m.data)?.[1]?.trim())).toEqual(['big']);
+    } finally {
+      engine.close();
+      await primary.close();
+      await secondary.close();
+    }
+  });
+
+  it('uses the no-reply fallback on the primary when the secondary refuses every recipient', async () => {
+    const primary = await startStrictRelay(['no-reply@quantmail.in']);
+    const secondary = await startStrictRelay(['alice@quantmail.in'], ['b@elsewhere.net']);
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: primary.port },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+      relayFallbackFrom: 'no-reply@quantmail.in',
+    });
+    try {
+      const result = await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(result.status).toBe('ACCEPTED');
+      expect(secondary.messages).toHaveLength(0);
+      expect(primary.messages).toHaveLength(1);
+      expect(primary.messages[0]!.envelopeFrom).toBe('no-reply@quantmail.in');
+      expect(primary.messages[0]!.data).toMatch(/^Reply-To: .*alice@quantmail\.in/im);
+    } finally {
+      engine.close();
+      await primary.close();
+      await secondary.close();
+    }
+  });
+
+  it('offers only the refused recipients to the secondary relay', async () => {
+    const primary = await startStrictRelay(['alice@quantmail.in'], ['c@elsewhere.net']);
+    const secondary = await startStrictRelay(['alice@quantmail.in']);
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: primary.port },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+    });
+    try {
+      await engine.sendMessage({
+        from: 'alice@quantmail.in',
+        to: ['b@elsewhere.net', 'c@elsewhere.net'],
+        subject: 's',
+        text: 'hi',
+      });
+      expect(primary.messages.map((m) => m.recipients)).toEqual([['b@elsewhere.net']]);
+      expect(secondary.messages.map((m) => m.recipients)).toEqual([['c@elsewhere.net']]);
+      expect(engine.pendingCount).toBe(0);
+    } finally {
+      engine.close();
+      await primary.close();
+      await secondary.close();
     }
   });
 });

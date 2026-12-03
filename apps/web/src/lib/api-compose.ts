@@ -29,7 +29,8 @@ export function isValidEmail(value: string): boolean {
 
 /** Max decoded attachment total accepted by the backend (20 MiB). */
 export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
-export const UNDO_SEND_MAX_SECONDS = 30;
+/** The send endpoint accepts an undo-send hold of 1..60 seconds. */
+export const UNDO_SEND_MAX_SECONDS = 60;
 
 /** Turns an ApiError into a short user-facing message for compose flows. */
 export function composeErrorMessage(err: unknown, fallback: string): string {
@@ -41,6 +42,9 @@ export function composeErrorMessage(err: unknown, fallback: string): string {
     if (err.status === 403 && err.code === 'APPROVAL_REQUIRED') {
       return 'This send needs approval before it can go out.';
     }
+    if (err.status === 409 && err.code === 'UNDO_WINDOW_CLOSED') {
+      return 'Too late to undo. The message was already sent.';
+    }
     if (err.status === 404) return `${fallback} The server does not support this yet.`;
     if (err.status === 401) return 'Your session expired. Sign in again.';
     return err.message || fallback;
@@ -50,6 +54,11 @@ export function composeErrorMessage(err: unknown, fallback: string): string {
 
 export function isNotFound(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404;
+}
+
+/** True when an undo request arrived after the hold expired (409 UNDO_WINDOW_CLOSED). */
+export function isUndoWindowClosed(err: unknown): boolean {
+  return err instanceof ApiError && (err.code === 'UNDO_WINDOW_CLOSED' || err.status === 409);
 }
 
 /* ------------------------------------------------------------------ */
@@ -89,6 +98,9 @@ export async function searchContacts(query: string, limit = 8): Promise<ContactS
 
 export interface ComposePrefs {
   undoSendSeconds: number;
+  /** Signature text; only meaningful when `signatureEnabled` is true. */
+  signature?: string;
+  signatureEnabled?: boolean;
 }
 
 export async function getComposePrefs(): Promise<ComposePrefs> {
@@ -98,7 +110,52 @@ export async function getComposePrefs(): Promise<ComposePrefs> {
   const prefs = (data?.prefs ?? data ?? {}) as Record<string, unknown>;
   const raw = Number(prefs.undoSendSeconds);
   const undoSendSeconds = Number.isFinite(raw) ? Math.min(Math.max(Math.round(raw), 0), UNDO_SEND_MAX_SECONDS) : 0;
-  return { undoSendSeconds };
+  const signature = typeof prefs.signature === 'string' ? prefs.signature : undefined;
+  const signatureEnabled = prefs.signatureEnabled === true;
+  return { undoSendSeconds, signature, signatureEnabled };
+}
+
+/* ------------------------------------------------------------------ */
+/* Availability ("Insert available times")                             */
+/* ------------------------------------------------------------------ */
+
+export interface AvailabilitySlot {
+  start: string;
+  end: string;
+}
+
+/**
+ * Free slots from the calendar. Resolves to `null` when the calendar service is
+ * not available (404/501), so the caller can say so instead of showing an error.
+ */
+export async function getFreeSlots(
+  start: Date,
+  end: Date,
+  durationMinutes = 30,
+): Promise<AvailabilitySlot[] | null> {
+  const params = new URLSearchParams({
+    start: start.toISOString(),
+    end: end.toISOString(),
+    durationMinutes: String(durationMinutes),
+  });
+  try {
+    const data = await request<{ free?: unknown }>(`/v1/calendar/availability?${params.toString()}`, {
+      ownerOverride: getOwnerId(),
+    });
+    const raw = Array.isArray(data?.free) ? data.free : [];
+    const out: AvailabilitySlot[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.start !== 'string' || typeof rec.end !== 'string') continue;
+      if (Number.isNaN(new Date(rec.start).getTime()) || Number.isNaN(new Date(rec.end).getTime())) continue;
+      out.push({ start: rec.start, end: rec.end });
+    }
+    return out;
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 404 || err.status === 501)) return null;
+    throw err;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -127,9 +184,13 @@ export async function saveDraft(draftId: string | undefined, payload: SendPayloa
 /* Send with undo                                                      */
 /* ------------------------------------------------------------------ */
 
+export type ComposeImportance = 'low' | 'normal' | 'high';
+
 export interface ComposeSendPayload extends SendPayload {
   undoSendSeconds?: number;
   threadId?: string;
+  /** Omitted for normal importance. */
+  importance?: ComposeImportance;
 }
 
 export type ComposeSendOutcome =
@@ -172,7 +233,8 @@ export async function sendComposedMail(payload: ComposeSendPayload): Promise<Com
   const res = await request<Record<string, unknown>>('/v1/mail/send', { method: 'POST', body });
   const status = String(res?.status ?? '').toLowerCase();
   const jobId = typeof res?.jobId === 'string' ? res.jobId : undefined;
-  if (status === 'pending' && jobId) {
+  // Undo-send replies 202 { jobId } (status may be omitted); treat any held job as pending.
+  if (jobId && (status === 'pending' || (!status && body.undoSendSeconds !== undefined))) {
     const parsed = typeof res.sendAt === 'string' || typeof res.sendAt === 'number' ? new Date(res.sendAt).getTime() : NaN;
     const sendAt = Number.isFinite(parsed) ? parsed : Date.now() + (body.undoSendSeconds ?? 0) * 1000;
     return { kind: 'pending', jobId, sendAt };
@@ -194,7 +256,11 @@ export async function sendComposedMail(payload: ComposeSendPayload): Promise<Com
   };
 }
 
-/** Cancels a message held by undo-send before the server dispatches it. */
+/**
+ * Cancels a message held by undo-send before the server dispatches it.
+ * Throws ApiError 409 UNDO_WINDOW_CLOSED when the message already left;
+ * use `isUndoWindowClosed` to detect that case.
+ */
 export async function undoPendingSend(jobId: string): Promise<void> {
   await request(`/v1/mail/send/${encodeURIComponent(jobId)}/undo`, {
     method: 'POST',

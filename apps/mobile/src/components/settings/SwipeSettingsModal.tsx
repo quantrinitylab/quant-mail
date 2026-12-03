@@ -8,11 +8,12 @@ import { radii, spacing, typography } from '../../theme/spacing';
 import { storage } from '../../lib/storage';
 import { errorText, Prefs, readCachedPrefs, savePrefs } from '../../lib/api-settings';
 import { SheetHeader } from './SettingsPrimitives';
+import { PinIcon } from '../mail-icons';
 
 /** Local mirror read by ThreadCard (`{ left, right }`, one action string per side). */
 export const SWIPE_PREFS_STORAGE_KEY = 'quantmail.swipePrefs';
 
-export type SwipeActionValue = 'archive' | 'trash' | 'mark_read' | 'star' | 'snooze' | 'none';
+export type SwipeActionValue = 'archive' | 'trash' | 'mark_read' | 'star' | 'pin' | 'snooze' | 'none';
 export type SwipeSide = 'left' | 'right';
 
 /** Ordered actions per side. The first entry is the short swipe, the second the long swipe. */
@@ -69,6 +70,13 @@ export const SWIPE_ACTION_OPTIONS: SwipeActionMeta[] = [
     renderIcon: (c, s = 16) => <Star size={s} color={c} />,
   },
   {
+    value: 'pin',
+    label: 'Pin',
+    description: 'Pin or unpin the thread',
+    colorKey: 'accent',
+    renderIcon: (c, s = 16) => <PinIcon size={s} color={c} />,
+  },
+  {
     value: 'snooze',
     label: 'Snooze',
     description: 'Hide until later',
@@ -108,6 +116,7 @@ function normalizeAction(raw: unknown): SwipeActionValue | null {
   if (key === 'trash' || key === 'delete') return 'trash';
   if (['read', 'unread', 'markread', 'markunread', 'toggleread', 'readtoggle'].includes(key)) return 'mark_read';
   if (['star', 'starred', 'flag', 'toggleflag', 'togglestar'].includes(key)) return 'star';
+  if (['pin', 'unpin', 'pinned', 'togglepin'].includes(key)) return 'pin';
   if (key === 'snooze') return 'snooze';
   return null;
 }

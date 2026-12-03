@@ -7,7 +7,6 @@ import {
   Mail,
   Paperclip,
   ShieldAlert,
-  Star,
   Trash2,
 } from 'lucide-react-native';
 import { Text, TouchableOpacity, View } from 'react-native';
@@ -25,8 +24,9 @@ import {
   threadSenderAddress,
   threadSenderName,
 } from '../lib/mail-utils';
+import { FlagIcon, MailOpenIcon, PinIcon, PinOffIcon } from './mail-icons';
 
-export type ThreadAction = 'toggleRead' | 'toggleFlag' | 'archive' | 'trash' | 'snooze';
+export type ThreadAction = 'toggleRead' | 'toggleFlag' | 'togglePin' | 'archive' | 'trash' | 'snooze';
 
 export interface SwipePrefs {
   left: ThreadAction | null;
@@ -62,6 +62,11 @@ function normalizeSwipeAction(value: unknown, fallback: ThreadAction | null): Th
     case 'toggleflag':
     case 'togglestar':
       return 'toggleFlag';
+    case 'pin':
+    case 'unpin':
+    case 'pinned':
+    case 'togglepin':
+      return 'togglePin';
     case 'snooze':
       return 'snooze';
     case 'none':
@@ -93,7 +98,9 @@ export function swipeActionVerb(action: ThreadAction | null): string | null {
     case 'toggleRead':
       return 'mark read or unread';
     case 'toggleFlag':
-      return 'star';
+      return 'flag';
+    case 'togglePin':
+      return 'pin or unpin';
     case 'snooze':
       return 'snooze';
     default:
@@ -174,28 +181,34 @@ function draftSnippet(body: string): string {
 }
 
 function specFor(action: ThreadAction | null, thread: Thread, colors: ThemeColors): SwipeActionSpec | null {
-  const ORANGE = colors.secondaryAccent;
   switch (action) {
     case 'archive':
-      return { key: 'archive', label: 'Archive', color: colors.success, Icon: Archive };
+      return { key: 'archive', label: 'Archive', color: colors.swipeArchive, Icon: Archive };
     case 'trash':
-      return { key: 'trash', label: 'Trash', color: colors.danger, Icon: Trash2 };
+      return { key: 'trash', label: 'Delete', color: colors.swipeDelete, Icon: Trash2 };
     case 'toggleRead':
       return {
         key: 'toggleRead',
         label: thread.unread ? 'Read' : 'Unread',
-        color: ORANGE,
-        Icon: Mail,
+        color: colors.swipeRead,
+        Icon: thread.unread ? MailOpenIcon : Mail,
       };
     case 'toggleFlag':
       return {
         key: 'toggleFlag',
-        label: thread.flagged ? 'Unstar' : 'Star',
-        color: colors.accent,
-        Icon: Star,
+        label: thread.flagged ? 'Unflag' : 'Flag',
+        color: colors.swipeFlag,
+        Icon: FlagIcon,
+      };
+    case 'togglePin':
+      return {
+        key: 'togglePin',
+        label: thread.pinned ? 'Unpin' : 'Pin',
+        color: colors.swipeFlag,
+        Icon: thread.pinned ? PinOffIcon : PinIcon,
       };
     case 'snooze':
-      return { key: 'snooze', label: 'Snooze', color: colors.accent, Icon: Clock };
+      return { key: 'snooze', label: 'Snooze', color: colors.swipeSnooze, Icon: Clock };
     default:
       return null;
   }
@@ -297,7 +310,7 @@ function SwipeRow({
             { backgroundColor: rightAction.color, opacity: rightOpacity },
           ]}
         >
-          <rightAction.Icon size={20} color={colors.text} />
+          <rightAction.Icon size={20} color={colors.headerText} />
           <Text style={styles.swipeLabel}>{rightAction.label}</Text>
         </rn.Animated.View>
       ) : null}
@@ -311,7 +324,7 @@ function SwipeRow({
           ]}
         >
           <Text style={styles.swipeLabel}>{leftAction.label}</Text>
-          <leftAction.Icon size={20} color={colors.text} />
+          <leftAction.Icon size={20} color={colors.headerText} />
         </rn.Animated.View>
       ) : null}
       <rn.Animated.View
@@ -387,7 +400,8 @@ export function ThreadCard({
           { name: 'archive', label: 'Archive' },
           { name: 'trash', label: 'Trash' },
           { name: 'snooze', label: 'Snooze' },
-          { name: 'flag', label: thread.flagged ? 'Unstar' : 'Star' },
+          { name: 'flag', label: thread.flagged ? 'Unflag' : 'Flag' },
+          { name: 'pin', label: thread.pinned ? 'Unpin' : 'Pin' },
           { name: 'read', label: unread ? 'Mark as read' : 'Mark as unread' },
         ]}
         onAccessibilityAction={(event: any) => {
@@ -396,6 +410,7 @@ export function ThreadCard({
           else if (name === 'trash') onAction('trash', thread);
           else if (name === 'snooze') onAction('snooze', thread);
           else if (name === 'flag') onAction('toggleFlag', thread);
+          else if (name === 'pin') onAction('togglePin', thread);
           else if (name === 'read') onAction('toggleRead', thread);
         }}
         style={[styles.card, selected && styles.cardSelected]}
@@ -434,6 +449,11 @@ export function ThreadCard({
               <Text style={styles.count}>{thread.messageCount}</Text>
             ) : null}
             <View style={styles.flexSpacer} />
+            {thread.pinned ? (
+              <View style={styles.inlineIcon} accessibilityLabel="Pinned">
+                <PinIcon size={12} color={colors.accent} />
+              </View>
+            ) : null}
             {risky ? (
               <View style={styles.inlineIcon}>
                 <ShieldAlert size={13} color={riskColor} />
@@ -475,12 +495,12 @@ export function ThreadCard({
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               style={styles.starToggle}
               accessibilityRole="button"
-              accessibilityLabel={thread.flagged ? 'Remove star' : 'Star conversation'}
+              accessibilityLabel={thread.flagged ? 'Remove flag' : 'Flag conversation'}
             >
-              <Star
+              <FlagIcon
                 size={15}
-                color={thread.flagged ? ORANGE : colors.textDisabled}
-                fill={thread.flagged ? ORANGE : 'transparent'}
+                color={thread.flagged ? colors.flag : colors.textDisabled}
+                fill={thread.flagged ? colors.flag : 'transparent'}
               />
             </TouchableOpacity>
           </View>
@@ -648,7 +668,7 @@ const useStyles = makeStyles((colors) => ({
     justifyContent: 'flex-end',
   },
   swipeLabel: {
-    color: colors.text,
+    color: colors.headerText,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.bold,
   },
@@ -663,7 +683,7 @@ const useStyles = makeStyles((colors) => ({
     paddingRight: 14,
   },
   cardSelected: {
-    backgroundColor: colors.surfaceActive,
+    backgroundColor: colors.selected,
   },
   gutter: {
     width: 16,
@@ -674,7 +694,7 @@ const useStyles = makeStyles((colors) => ({
     width: 8,
     height: 8,
     borderRadius: radii.full,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.unread,
   },
   avatar: {
     width: AVATAR_SIZE,
@@ -691,7 +711,7 @@ const useStyles = makeStyles((colors) => ({
     letterSpacing: typography.letterSpacing.wide,
   },
   selectedAvatar: {
-    backgroundColor: colors.accent,
+    backgroundColor: colors.brand,
   },
   unselectedAvatar: {
     borderWidth: 1.5,
@@ -739,7 +759,7 @@ const useStyles = makeStyles((colors) => ({
     fontSize: typography.fontSizes.xs,
   },
   timeUnread: {
-    color: colors.accent,
+    color: colors.unread,
     fontWeight: typography.fontWeights.semibold,
   },
   subject: {

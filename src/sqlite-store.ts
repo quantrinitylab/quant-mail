@@ -104,6 +104,10 @@ export interface SqliteThreadRecord {
   updatedAt: string;
   /** User labels. When omitted on upsert, stored labels are left unchanged. */
   labels?: string[];
+  /** Pinned threads sort first. Defaults to false. */
+  pinned?: boolean;
+  /** Highest importance of any message in the thread: 'low' | 'normal' | 'high'. */
+  importance?: string | null;
 }
 
 export interface SqliteThreadQueryFilters {
@@ -123,6 +127,10 @@ export interface SqliteThreadQueryFilters {
   flagged?: boolean;
   /** true = threads with at least one attachment, false = without. */
   hasAttachments?: boolean;
+  /** true = pinned only, false = unpinned only. */
+  pinned?: boolean;
+  /** Threads whose message bodies mention any of these terms (e.g. "@handle", an address). */
+  mentions?: string[];
   /** Substring match on any message sender address/name in the thread. */
   from?: string;
   /** ISO timestamp; last_message_at >= since. */
@@ -748,6 +756,9 @@ export class SqliteMailStore {
   /** Guarded additive migrations: only ADD COLUMN when PRAGMA table_info lacks it. */
   private applyColumnMigrations(): void {
     this.addColumnIfMissing('threads', 'labels_json', "TEXT NOT NULL DEFAULT '[]'");
+    // Pinned threads and message importance (low/normal/high).
+    this.addColumnIfMissing('threads', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('threads', 'importance', 'TEXT');
     // Full phishing scan report and classification, so restored messages keep their verdicts.
     this.addColumnIfMissing('messages', 'phishing_json', 'TEXT');
     this.addColumnIfMissing('messages', 'classification_json', 'TEXT');
@@ -877,8 +888,9 @@ export class SqliteMailStore {
       .prepare(
         `INSERT INTO threads (thread_id, owner_id, account_ids_json, subject, snippet, participants_json,
            primary_sender, folder, previous_folder, category, focus, unread, flagged, snoozed_until,
-           highest_phishing_risk, phishing_verdict, message_count, last_message_at, created_at, updated_at, labels_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '[]'))
+           highest_phishing_risk, phishing_verdict, message_count, last_message_at, created_at, updated_at, labels_json,
+           pinned, importance)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '[]'), ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
            owner_id = excluded.owner_id,
            account_ids_json = excluded.account_ids_json,
@@ -898,7 +910,9 @@ export class SqliteMailStore {
            message_count = excluded.message_count,
            last_message_at = excluded.last_message_at,
            updated_at = excluded.updated_at,
-           labels_json = CASE WHEN ? IS NULL THEN threads.labels_json ELSE excluded.labels_json END`,
+            pinned = excluded.pinned,
+            importance = excluded.importance,
+            labels_json = CASE WHEN ? IS NULL THEN threads.labels_json ELSE excluded.labels_json END`,
       )
       .run(
         thread.threadId,
@@ -922,6 +936,8 @@ export class SqliteMailStore {
         createdAt,
         updatedAt,
         labelsParam,
+        thread.pinned ? 1 : 0,
+        thread.importance ?? null,
         labelsParam,
       );
   }
@@ -935,7 +951,7 @@ export class SqliteMailStore {
     const { where, params } = this.buildThreadWhere(filters);
     const limit = clamp(filters.limit, 1, 1_000, 50);
     const offset = clamp(filters.offset, 0, 1_000_000, 0);
-    const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY last_message_at DESC LIMIT ? OFFSET ?`;
+    const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY pinned DESC, last_message_at DESC LIMIT ? OFFSET ?`;
     const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
     return rows.map(rowToThread);
   }
@@ -1061,6 +1077,17 @@ export class SqliteMailStore {
         `${filters.hasAttachments ? '' : 'NOT '}EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
            AND json_array_length(m.attachments_json) > 0)`,
       );
+    }
+    if (typeof filters.pinned === 'boolean') {
+      where.push(`pinned = ${filters.pinned ? 1 : 0}`);
+    }
+    if (filters.mentions && filters.mentions.length > 0) {
+      const terms = filters.mentions.map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0);
+      if (terms.length > 0) {
+        const clauses = terms.map(() => `lower(m.body_text) LIKE ? ESCAPE '\\'`).join(' OR ');
+        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND (${clauses}))`);
+        for (const term of terms) params.push(likePattern(term));
+      }
     }
     if (filters.from && filters.from.trim()) {
       const like = likePattern(filters.from.trim().toLowerCase());
@@ -1885,6 +1912,17 @@ export class SqliteMailStore {
     return row ? rowToUser(row) : null;
   }
 
+  /** Replaces a user's stored password hash. Returns false when the user does not exist. */
+  updateUserPassword(id: string, passwordHash: string): boolean {
+    if (!passwordHash) {
+      throw new SqliteStoreError('INVALID_PASSWORD', 'Password hash is required');
+    }
+    const result = this.db
+      .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+      .run(passwordHash, new Date().toISOString(), id.trim());
+    return Number(result.changes) > 0;
+  }
+
   getUserByEmail(email: string): SqliteUserRecord | null {
     let norm: string;
     try {
@@ -2328,6 +2366,8 @@ function rowToThread(row: Row): SqliteThreadRecord {
     createdAt: toText(row.created_at),
     updatedAt: toText(row.updated_at),
     labels: normalizeLabels(parseJson<unknown>(row.labels_json, [])),
+    pinned: toBoolean(row.pinned),
+    importance: toOptionalText(row.importance),
   };
 }
 

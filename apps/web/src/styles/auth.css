@@ -1,11 +1,11 @@
-/* Outlook-style auth pages (DESIGN.md section 3). Theme variables only. */
+/* QuantMail sign-in and account creation: a single Fluent-style card. Theme variables only. */
 .auth-page {
   position: fixed;
   inset: 0;
   z-index: 9000;
   display: flex;
   flex-direction: column;
-  background: var(--obsidian);
+  background: var(--card);
   color: var(--text);
   overflow-y: auto;
   font-family: var(--font-sans);
@@ -17,7 +17,7 @@
   justify-content: space-between;
   height: 48px;
   padding: 0 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-soft);
   flex-shrink: 0;
 }
 
@@ -30,7 +30,7 @@
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
 }
 
 .auth-icon-btn {
@@ -40,8 +40,18 @@
 
 .auth-icon-btn:hover,
 .auth-reveal:hover {
-  background: var(--card-hover);
+  background: var(--hover);
   color: var(--text);
+}
+
+.auth-icon-btn:focus-visible,
+.auth-reveal:focus-visible,
+.auth-link:focus-visible,
+.auth-footer-link:focus-visible,
+.auth-primary:focus-visible,
+.auth-secondary:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
 .auth-card {
@@ -67,26 +77,27 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: var(--accent);
-  color: #fff;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--brand);
+  color: var(--brand-text);
 }
 
 .auth-wordmark {
-  font-size: 17px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 600;
   letter-spacing: -0.01em;
 }
 
 .auth-chip {
   display: table;
   margin: 0 auto 20px;
-  padding: 6px 14px;
+  padding: 6px 12px;
   border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: 15px;
+  border-radius: var(--radius-sm);
+  background: var(--sidebar);
+  font-size: 14px;
   font-weight: 600;
   max-width: 100%;
   overflow: hidden;
@@ -98,8 +109,9 @@
 .auth-help {
   margin: 0 0 20px;
   padding: 12px 14px;
+  border-left: 3px solid var(--brand);
   border-radius: var(--radius-sm);
-  background: var(--accent-soft);
+  background: var(--brand-soft);
   color: var(--text);
   font-size: 14px;
   line-height: 1.45;
@@ -114,14 +126,14 @@
   margin: 0 0 8px;
   font-size: 28px;
   line-height: 34px;
-  font-weight: 700;
+  font-weight: 600;
   text-align: center;
   letter-spacing: -0.01em;
 }
 
 .auth-helper {
   margin: 0 0 24px;
-  font-size: 17px;
+  font-size: 16px;
   line-height: 24px;
   color: var(--muted);
   text-align: center;
@@ -130,10 +142,10 @@
 .auth-notice {
   margin: 0 0 16px;
   padding: 10px 12px;
+  border-left: 3px solid var(--warn);
   border-radius: var(--radius-sm);
   background: var(--warn-soft);
   font-size: 14px;
-  text-align: center;
 }
 
 .auth-field {
@@ -146,14 +158,18 @@
   align-items: center;
   min-height: 52px;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: var(--card);
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
+.auth-field-box:hover {
+  border-color: var(--muted);
+}
+
 .auth-field-box:focus-within {
-  border-color: var(--accent);
-  box-shadow: inset 0 -2px 0 var(--accent);
+  border-color: var(--brand);
+  box-shadow: inset 0 -2px 0 var(--brand);
 }
 
 .auth-field-box input {
@@ -187,7 +203,7 @@
 }
 
 .auth-field-box input:focus + label {
-  color: var(--accent);
+  color: var(--brand);
 }
 
 .auth-suffix {
@@ -225,12 +241,13 @@
   padding: 0;
   border: 0;
   background: none;
-  color: var(--accent);
+  color: var(--brand);
   font: inherit;
   cursor: pointer;
 }
 
 .auth-link:hover {
+  color: var(--brand-hover);
   text-decoration: underline;
 }
 
@@ -266,22 +283,28 @@
   justify-content: center;
   gap: 8px;
   width: 100%;
-  height: 48px;
-  border-radius: 4px;
-  font-size: 16px;
+  height: 44px;
+  border-radius: var(--radius-sm);
+  font-size: 15px;
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
 }
 
 .auth-primary {
-  border: 0;
-  background: var(--accent);
-  color: #fff;
+  border: 1px solid var(--brand);
+  background: var(--brand);
+  color: var(--brand-text);
 }
 
 .auth-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  border-color: var(--brand-hover);
+  background: var(--brand-hover);
+}
+
+.auth-primary:active:not(:disabled) {
+  border-color: var(--brand-pressed);
+  background: var(--brand-pressed);
 }
 
 .auth-primary:disabled {
@@ -296,7 +319,7 @@
 }
 
 .auth-secondary:hover {
-  background: var(--card-hover);
+  background: var(--hover);
 }
 
 .auth-done-mark {
@@ -334,7 +357,7 @@
   border: 0;
   background: none;
   font: inherit;
-  font-size: 14px;
+  font-size: 13px;
   color: var(--muted);
   text-decoration: none;
   cursor: pointer;
@@ -342,12 +365,13 @@
 
 .auth-footer-link:hover {
   color: var(--text);
+  text-decoration: underline;
 }
 
-/* Desktop: card on a tinted page, Microsoft account style. */
+/* Desktop: a raised card on a tinted page. */
 @media (min-width: 768px) {
   .auth-page {
-    background: var(--sidebar);
+    background: var(--pane);
   }
 
   .auth-topbar {
@@ -360,7 +384,7 @@
     padding: 40px 44px 36px;
     border-radius: var(--radius);
     background: var(--card);
-    box-shadow: var(--shadow-sm), 0 0 0 1px var(--border);
+    box-shadow: var(--shadow-lg);
   }
 
   .auth-brand {
@@ -391,7 +415,7 @@
   .auth-actions .auth-primary {
     width: auto;
     min-width: 120px;
-    height: 40px;
+    height: 36px;
     padding: 0 24px;
   }
 
@@ -403,5 +427,10 @@
 @media (prefers-reduced-motion: reduce) {
   .auth-spin {
     animation: none;
+  }
+
+  .auth-field-box,
+  .auth-field-box label {
+    transition: none;
   }
 }

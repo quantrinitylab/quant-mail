@@ -19,7 +19,7 @@ export function renderQuantMailHtml(): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#090A0E" />
-  <title>QuantMail — Sovereign Unified Inbox</title>
+  <title>QuantMail — Unified Inbox</title>
   <style>
     :root {
       --bg-canvas: #090A0E;
@@ -1028,7 +1028,7 @@ export function renderQuantMailHtml(): string {
 <body data-app="quant-mail" data-architecture="4-pane-obsidian" data-layout="4-pane-outlook-benchmark">
   <div class="mail-shell">
     <aside class="app-rail" aria-label="QuantMail App Rail">
-      <a class="rail-brand" href="/" title="QuantMail Sovereign Inbox">Q</a>
+      <a class="rail-brand" href="/" title="QuantMail">Q</a>
       <button class="rail-btn active" id="rail-mail-btn" title="QuantMail Inbox" type="button">M</button>
       <button class="rail-btn" id="rail-compose-btn" title="New Email (c)" type="button">+</button>
       <button class="rail-btn" id="rail-onboarding-btn" title="Account / Sign up" type="button">ACC</button>
@@ -1144,7 +1144,7 @@ export function renderQuantMailHtml(): string {
       <div class="reading-body" id="reading-body">
         <div class="empty-box">
           <h3>Select a Conversation</h3>
-          <p>QuantMail is wired directly to your live Sovereign Mail Engine. Connect an account, compose a message, or ingest an RFC 5322 email to begin.</p>
+          <p>QuantMail is connected to the QuantMail mail engine. Connect an account, compose a message, or ingest an RFC 5322 email to begin.</p>
           <div class="btn-group">
             <button class="btn primary" id="empty-connect-btn" type="button">+ Connect Account</button>
             <button class="btn" id="empty-compose-btn" type="button">Compose Email</button>
@@ -1158,7 +1158,7 @@ export function renderQuantMailHtml(): string {
   <div class="modal-overlay" id="compose-modal" role="dialog" aria-modal="true" aria-label="Compose New Email">
     <div class="modal-card">
       <div style="display:flex;align-items:center;justify-content:space-between;">
-        <h2 style="font-size:15px;" id="compose-title">New Sovereign Email</h2>
+        <h2 style="font-size:15px;" id="compose-title">New Email</h2>
         <button class="btn" data-close="compose-modal" type="button">Close</button>
       </div>
       <div class="form-field">
@@ -1213,7 +1213,7 @@ export function renderQuantMailHtml(): string {
       <div class="form-field">
         <label for="acc-provider">Provider</label>
         <select class="select-input" id="acc-provider">
-          <option value="QUANT_MOX">QuantMail Sovereign (@quantmail.in)</option>
+          <option value="QUANT_MOX">QuantMail (@quantmail.in)</option>
           <option value="GMAIL_OAUTH">Gmail (OAuth 2.0)</option>
           <option value="OUTLOOK_GRAPH">Outlook / Microsoft 365 (Graph OAuth 2.0)</option>
           <option value="CUSTOM_IMAP">Custom IMAP / SMTP</option>
@@ -1228,7 +1228,7 @@ export function renderQuantMailHtml(): string {
         <input class="text-input" id="acc-name" type="text" placeholder="Founder" />
       </div>
       <div class="cred-block">
-        <div class="cred-block-title" id="acc-cred-title">Sovereign credentials</div>
+        <div class="cred-block-title" id="acc-cred-title">QuantMail credentials</div>
         <div id="acc-cred-fields"></div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
@@ -2010,7 +2010,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
                 inReplyTo: latestMsg ? latestMsg.messageId : undefined,
               }),
             });
-            showToast('Reply sent via Sovereign Mail Engine');
+            showToast('Reply sent');
             await openThread(t.threadId);
             await refreshFolderCounts();
           } catch (err) {
@@ -2099,7 +2099,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
       function resetCompose() {
         state.editingDraftId = null;
         state.composeAttachments = [];
-        document.getElementById('compose-title').textContent = 'New Sovereign Email';
+        document.getElementById('compose-title').textContent = 'New Email';
         document.getElementById('cmp-to').value = '';
         document.getElementById('cmp-subject').value = '';
         document.getElementById('cmp-body').value = '';
@@ -2259,7 +2259,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
       function credentialTemplate(provider) {
         if (provider === 'QUANT_MOX') {
           return '<div class="form-field"><label for="cred-mox-key">Mox WebAPI Key</label>' +
-            '<input class="text-input" id="cred-mox-key" type="password" placeholder="mox sovereign API key" autocomplete="off" /></div>' +
+            '<input class="text-input" id="cred-mox-key" type="password" placeholder="QuantMail API key" autocomplete="off" /></div>' +
             '<span class="field-hint">Stored AES-256-GCM with owner and account AAD binding.</span>';
         }
         if (provider === 'GMAIL_OAUTH' || provider === 'OUTLOOK_GRAPH') {
@@ -2294,7 +2294,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
         document.getElementById('acc-cred-fields').innerHTML = credentialTemplate(provider);
         document.getElementById('acc-cred-title').textContent = provider === 'CUSTOM_IMAP'
           ? 'IMAP / SMTP credentials'
-          : provider === 'QUANT_MOX' ? 'Sovereign credentials' : 'OAuth 2.0 tokens';
+          : provider === 'QUANT_MOX' ? 'QuantMail credentials' : 'OAuth 2.0 tokens';
       }
 
       function collectCredentials(provider) {
@@ -2815,9 +2815,9 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
                 ICONS.mail +
               '</div>' +
               '<h1 style="font-size:24px;font-weight:700;letter-spacing:-0.02em;color:#EFF3F4;margin-bottom:8px;">Meet QuantMail</h1>' +
-              '<p style="font-size:14px;color:#71767B;line-height:1.5;max-width:360px;margin-bottom:28px;">Sovereign AI email designed for focus, speed, and privacy.</p>' +
+              '<p style="font-size:14px;color:#71767B;line-height:1.5;max-width:360px;margin-bottom:28px;">AI email designed for focus, speed, and privacy.</p>' +
               '<div style="display:flex;flex-direction:column;gap:8px;width:100%;margin-bottom:24px;background:#000;border:1px solid #2F3336;border-radius:12px;padding:14px 16px;text-align:left;">' +
-                '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.shield + '</span><span>100% sovereign AES-256 local encryption</span></div>' +
+                '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.shield + '</span><span>AES-256 local encryption</span></div>' +
                 '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.sparkles + '</span><span>Learned triage with zero cloud training on your mail</span></div>' +
                 '<div style="display:flex;align-items:center;gap:10px;color:#EFF3F4;font-size:12.5px;font-weight:500;"><span style="color:#1D9BF0;">' + ICONS.globe + '</span><span>Native @quantmail.in handle with custom domain support</span></div>' +
               '</div>' +
@@ -2967,8 +2967,8 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
           container.innerHTML =
             '<div>' +
               '<div style="margin-bottom:20px;">' +
-                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Claim your sovereign handle</h2>' +
-                '<p style="font-size:13.5px;color:#71767B;line-height:1.45;">Pick your unique username on the sovereign QuantMail network.</p>' +
+                '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Claim your handle</h2>' +
+                '<p style="font-size:13.5px;color:#71767B;line-height:1.45;">Pick your unique username on the QuantMail network.</p>' +
               '</div>' +
               '<form id="ob-handle-form">' +
                 '<div style="margin-bottom:20px;">' +
@@ -3095,7 +3095,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
                     '<input type="password" id="ob-confirm-pass-input" class="onboarding-input" placeholder="Re-enter password" required />' +
                   '</div>' +
                 '</div>' +
-                '<button type="submit" class="onboarding-btn-primary" id="ob-cred-submit"><span>Create Sovereign Account</span>' + ICONS.check + '</button>' +
+                '<button type="submit" class="onboarding-btn-primary" id="ob-cred-submit"><span>Create Account</span>' + ICONS.check + '</button>' +
               '</form>' +
             '</div>';
 
@@ -3132,7 +3132,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
 
             const btn = document.getElementById('ob-cred-submit');
             btn.disabled = true;
-            btn.innerHTML = ICONS.spinner + '<span>Creating sovereign vault...</span>';
+            btn.innerHTML = ICONS.spinner + '<span>Creating your account...</span>';
 
             try {
               const res = await reqJson('/v1/auth/signup/complete', {
@@ -3170,7 +3170,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
             '<div>' +
               '<div style="margin-bottom:18px;">' +
                 '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Connect existing accounts</h2>' +
-                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Optional: Sync your existing inboxes into your sovereign QuantMail vault.</p>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Optional: Sync your existing inboxes into your QuantMail account.</p>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:22px;">' +
                 [
@@ -3294,7 +3294,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
             '<div>' +
               '<div style="margin-bottom:18px;">' +
                 '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Quanty AI Superpowers</h2>' +
-                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Autonomous sovereign intelligence running directly on your email streams.</p>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">AI assistance running directly on your email streams.</p>' +
               '</div>' +
               '<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:22px;">' +
                 [
@@ -3341,9 +3341,9 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
                 ICONS.check +
               '</div>' +
               '<h2 style="font-size:22px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">You are all set, ' + esc(onboarding.name || 'User') + '!</h2>' +
-              '<p style="font-size:13.5px;color:#71767B;line-height:1.45;margin-bottom:22px;">Your sovereign email <span style="color:#1D9BF0;font-weight:600;font-family:var(--font-mono);">' + esc(onboarding.handle || 'handle') + '@quantmail.in</span> is ready.</p>' +
+              '<p style="font-size:13.5px;color:#71767B;line-height:1.45;margin-bottom:22px;">Your email <span style="color:#1D9BF0;font-weight:600;font-family:var(--font-mono);">' + esc(onboarding.handle || 'handle') + '@quantmail.in</span> is ready.</p>' +
               '<div style="background:#000;border:1px solid #2F3336;border-radius:12px;padding:16px;text-align:left;display:flex;flex-direction:column;gap:10px;margin-bottom:24px;">' +
-                '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Sovereign Mailbox</span><span style="font-size:12.5px;color:#EFF3F4;font-weight:600;font-family:var(--font-mono);">' + esc(onboarding.handle) + '@quantmail.in</span></div>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Mailbox</span><span style="font-size:12.5px;color:#EFF3F4;font-weight:600;font-family:var(--font-mono);">' + esc(onboarding.handle) + '@quantmail.in</span></div>' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Encryption Standard</span><span style="font-size:12.5px;color:#10B981;font-weight:600;">AES-256-GCM Vault</span></div>' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Quanty Intelligence</span><span style="font-size:12.5px;color:#1D9BF0;font-weight:600;">Active (Shield + Superpowers)</span></div>' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;"><span style="font-size:12.5px;color:#71767B;">Interface Density</span><span style="font-size:12.5px;color:#EFF3F4;font-weight:500;">' + (onboarding.density === 'comfortable' ? 'Comfortable (3-Pane)' : 'Compact') + '</span></div>' +
@@ -3367,7 +3367,7 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
             '<div>' +
               '<div style="margin-bottom:20px;">' +
                 '<h2 style="font-size:20px;font-weight:700;color:#EFF3F4;margin-bottom:6px;">Welcome back</h2>' +
-                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Sign in to your sovereign QuantMail vault.</p>' +
+                '<p style="font-size:13px;color:#71767B;line-height:1.45;">Sign in to your QuantMail account.</p>' +
               '</div>' +
               '<form id="ob-login-form">' +
                 '<div style="margin-bottom:14px;">' +

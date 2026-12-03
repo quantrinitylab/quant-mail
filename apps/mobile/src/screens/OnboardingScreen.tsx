@@ -1,7 +1,7 @@
 /**
  * QuantMail Mobile - Sign in and account creation (DESIGN.md section 3, AUTH-1..8).
- * One question per page, ported from the web AuthFlow. iOS follows Outlook iOS (large left title,
- * filled fields); Android follows Material (outlined fields, pill buttons).
+ * One question per page, ported from the web AuthFlow. iOS uses a large left title and filled
+ * fields; Android uses Material (outlined fields, pill buttons).
  *
  * A session exists only after the server returns a real token. Sign-in stores it right away;
  * account creation stores it when the user taps "Open inbox". Storing the token notifies the
@@ -191,7 +191,7 @@ export function OnboardingScreen(): React.ReactNode {
       const email = recoveryEmail.trim().toLowerCase();
       if (!isValidEmail(email)) throw new FlowError('Enter a valid email address.');
       if (email.endsWith(`@${QUANT_DOMAIN}`)) {
-        throw new FlowError('Use an email you can already read, such as Gmail or Outlook.');
+        throw new FlowError('Use an email you can already read, such as your Gmail or work address.');
       }
       await apiClient.startSignup(email);
       setCode('');
@@ -304,7 +304,7 @@ export function OnboardingScreen(): React.ReactNode {
       >
         <View style={styles.brand}>
           <View style={styles.logo}>
-            <Mail size={16} color="#FFFFFF" />
+            <Mail size={16} color={colors.headerText} />
           </View>
           <Text style={styles.wordmark}>QuantMail</Text>
         </View>
@@ -612,7 +612,7 @@ function Primary({
       activeOpacity={0.8}
       style={[styles.primary, off && styles.primaryOff]}
     >
-      {busy ? <ActivityIndicator size="small" color="#FFFFFF" /> : null}
+      {busy ? <ActivityIndicator size="small" color={colors.headerText} /> : null}
       <Text style={styles.primaryText}>{label}</Text>
     </TouchableOpacity>
   );
@@ -735,7 +735,7 @@ const useStyles = makeStyles((c) => ({
   primaryOff: { opacity: 0.5 },
   primaryText: {
     // White on the accent fill in both themes (dark textInverse is black).
-    color: '#FFFFFF',
+    color: c.headerText,
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.semibold,
   },

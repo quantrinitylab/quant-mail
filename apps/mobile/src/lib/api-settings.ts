@@ -32,6 +32,31 @@ export interface SwipeActionPrefs {
   right: string[];
 }
 
+export type DensityPref = 'comfortable' | 'cozy' | 'compact';
+export type SwipeActionKey = 'archive' | 'delete' | 'flag' | 'read' | 'move' | 'snooze' | 'none';
+export type AutoReplyAudience = 'none' | 'contacts' | 'all';
+export type CalendarViewPref = 'day' | 'workweek' | 'week' | 'month';
+
+export interface AutoReplyPrefs {
+  enabled: boolean;
+  /** ISO date-time; null/absent means "active from now". */
+  start?: string | null;
+  /** ISO date-time; null/absent means "until switched off". */
+  end?: string | null;
+  internalMessage: string;
+  externalMessage: string;
+  externalAudience: AutoReplyAudience;
+}
+
+export interface CalendarPrefs {
+  weekStart: number;
+  workDays: number[];
+  workStart: string;
+  workEnd: string;
+  defaultView: CalendarViewPref;
+  timeZone?: string;
+}
+
 export interface Prefs {
   theme?: ThemePref;
   highContrast?: boolean;
@@ -43,6 +68,16 @@ export interface Prefs {
   undoSendSeconds?: number;
   notifications?: NotificationPrefs;
   shortcuts?: Record<string, unknown>;
+  density?: DensityPref;
+  conversationView?: boolean;
+  focusedInbox?: boolean;
+  signature?: string;
+  signatureEnabled?: boolean;
+  autoReply?: AutoReplyPrefs;
+  swipeLeft?: SwipeActionKey;
+  swipeRight?: SwipeActionKey;
+  dnd?: { enabled: boolean; until?: string };
+  calendar?: CalendarPrefs;
   [key: string]: unknown;
 }
 
@@ -294,6 +329,14 @@ export async function login(identifier: string, password: string): Promise<AuthS
 
 export async function fetchMe(): Promise<UserProfile> {
   return apiClient.getMe();
+}
+
+/** POST /v1/auth/password -> 204. Wrong current password answers 403 INVALID_CREDENTIALS. */
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  await apiClient.call<unknown>('/v1/auth/password', {
+    method: 'POST',
+    body: { currentPassword, newPassword },
+  });
 }
 
 /** POST /v1/auth/logout revokes the token server-side; local session is cleared either way. */

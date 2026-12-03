@@ -1,0 +1,495 @@
+'use client';
+
+/**
+ * Files module (attachments across mail). Owned by the web people/files workstream.
+ * Root class: .qm-files (styles/files.css).
+ */
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Download,
+  File as FileIcon,
+  FileArchive,
+  FileImage,
+  FileSpreadsheet,
+  FileText,
+  Mail,
+  Paperclip,
+  Presentation,
+  RefreshCw,
+  Search,
+  Send,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import type { SuiteAppProps } from '@/lib/app-shell';
+import {
+  FILES_PAGE_SIZE,
+  blobToBase64,
+  downloadFile,
+  fetchFileBlob,
+  filesErrorMessage,
+  formatFileSize,
+  listFiles,
+  previewKind,
+  type FileDirection,
+  type FileItem,
+  type FileKind,
+  type FileOrder,
+  type FileSort,
+} from '@/lib/api-files';
+
+const KIND_CHIPS: { label: string; kind: FileKind | undefined }[] = [
+  { label: 'All', kind: undefined },
+  { label: 'Images', kind: 'image' },
+  { label: 'Documents', kind: 'document' },
+  { label: 'PDFs', kind: 'pdf' },
+  { label: 'Spreadsheets', kind: 'spreadsheet' },
+  { label: 'Presentations', kind: 'presentation' },
+];
+
+const DIRECTIONS: { label: string; value: FileDirection | undefined }[] = [
+  { label: 'All', value: undefined },
+  { label: 'Received', value: 'received' },
+  { label: 'Sent', value: 'sent' },
+];
+
+const SORT_LABELS: Record<FileSort, string> = { date: 'Date', name: 'Name', size: 'Size' };
+
+/** Largest file Share will attach. Larger files fall back to a subject-only draft. */
+const MAX_SHARE_BYTES = 5 * 1024 * 1024;
+
+function kindIcon(kind: FileKind, size = 18): ReactElement {
+  switch (kind) {
+    case 'image':
+      return <FileImage size={size} />;
+    case 'pdf':
+      return <FileText size={size} />;
+    case 'document':
+      return <FileText size={size} />;
+    case 'spreadsheet':
+      return <FileSpreadsheet size={size} />;
+    case 'presentation':
+      return <Presentation size={size} />;
+    case 'archive':
+      return <FileArchive size={size} />;
+    default:
+      return <FileIcon size={size} />;
+  }
+}
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  }
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return date.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function fromLabel(file: FileItem): string {
+  return file.from.name?.trim() || file.from.address;
+}
+
+export default function FilesApp(props: SuiteAppProps) {
+  const { onCompose, onNavigate, onNotify } = props;
+  const [query, setQuery] = useState('');
+  const [debounced, setDebounced] = useState('');
+  const [kind, setKind] = useState<FileKind | undefined>(undefined);
+  const [direction, setDirection] = useState<FileDirection | undefined>(undefined);
+  const [sort, setSort] = useState<FileSort>('date');
+  const [order, setOrder] = useState<FileOrder>('desc');
+  const [files, setFiles] = useState<FileItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<FileItem | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [sharing, setSharing] = useState(false);
+  const [preview, setPreview] = useState<{ id: string; url: string | null; error: string | null; loading: boolean } | null>(null);
+  const requestRef = useRef(0);
+  const notifyRef = useRef(onNotify);
+  notifyRef.current = onNotify;
+
+  const notify = useCallback((message: string, level?: 'info' | 'ok' | 'error') => {
+    notifyRef.current?.(message, level);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(query), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    const id = ++requestRef.current;
+    setLoading(true);
+    setError(null);
+    void listFiles({ q: debounced, kind, direction, sort, order, limit: FILES_PAGE_SIZE, offset: 0 })
+      .then((page) => {
+        if (id !== requestRef.current) return;
+        setFiles(page.files);
+        setTotal(page.total);
+        setLoading(false);
+      })
+      .catch((cause: unknown) => {
+        if (id !== requestRef.current) return;
+        setFiles([]);
+        setTotal(0);
+        setError(filesErrorMessage(cause));
+        setLoading(false);
+      });
+  }, [debounced, kind, direction, sort, order, reloadKey]);
+
+  async function loadMore() {
+    if (loadingMore || files.length >= total) return;
+    const id = requestRef.current;
+    setLoadingMore(true);
+    try {
+      const page = await listFiles({ q: debounced, kind, direction, sort, order, limit: FILES_PAGE_SIZE, offset: files.length });
+      if (id !== requestRef.current) return;
+      setFiles((current) => {
+        const seen = new Set(current.map((entry) => entry.id));
+        return [...current, ...page.files.filter((entry) => !seen.has(entry.id))];
+      });
+      setTotal(page.total);
+    } catch (cause) {
+      notify(filesErrorMessage(cause), 'error');
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  // Preview: fetch bytes with auth, show through a blob object URL, revoke on change.
+  const selectedId = selected?.id;
+  const selectedPreviewable = selected ? previewKind(selected) !== null && selected.hasContent : false;
+  useEffect(() => {
+    if (!selected || !selectedId) {
+      setPreview(null);
+      return;
+    }
+    if (!selectedPreviewable) {
+      setPreview({ id: selectedId, url: null, error: null, loading: false });
+      return;
+    }
+    let cancelled = false;
+    let created: string | null = null;
+    setPreview({ id: selectedId, url: null, error: null, loading: true });
+    void fetchFileBlob(selected)
+      .then((blob) => {
+        if (cancelled) return;
+        created = URL.createObjectURL(blob);
+        setPreview({ id: selectedId, url: created, error: null, loading: false });
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setPreview({ id: selectedId, url: null, error: filesErrorMessage(cause), loading: false });
+      });
+    return () => {
+      cancelled = true;
+      if (created) URL.revokeObjectURL(created);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, selectedPreviewable]);
+
+  async function onDownload(file: FileItem) {
+    try {
+      await downloadFile(file);
+    } catch (cause) {
+      notify(filesErrorMessage(cause), 'error');
+    }
+  }
+
+  async function onShare(file: FileItem) {
+    if (!onCompose) return;
+    setSharing(true);
+    try {
+      if (file.hasContent && file.sizeBytes <= MAX_SHARE_BYTES) {
+        const blob = await fetchFileBlob(file, true);
+        const contentBase64 = await blobToBase64(blob);
+        onCompose({
+          subject: file.filename,
+          attachments: [
+            {
+              filename: file.filename,
+              contentType: file.contentType || 'application/octet-stream',
+              sizeBytes: blob.size,
+              contentBase64,
+            },
+          ],
+        });
+        return;
+      }
+      notify(
+        file.hasContent ? 'This file is too large to attach here. Opening a draft without it.' : 'The file content is not available. Opening a draft without it.',
+        'info',
+      );
+      onCompose({ subject: file.filename || file.subject });
+    } catch (cause) {
+      notify(`${filesErrorMessage(cause)} Opening a draft without the file.`, 'error');
+      onCompose({ subject: file.filename || file.subject });
+    } finally {
+      setSharing(false);
+    }
+  }
+
+  const reload = useCallback(() => setReloadKey((value) => value + 1), []);
+  const filtering = debounced.trim() !== '' || kind !== undefined || direction !== undefined;
+  const hasMore = files.length < total;
+  const activePreview = preview && selected && preview.id === selected.id ? preview : null;
+  const kindLabel = useMemo(() => KIND_CHIPS.find((chip) => chip.kind === kind)?.label ?? 'All', [kind]);
+
+  return (
+    <section className={`qm-files${selected ? ' qf-show-preview' : ''}`} aria-label="Files">
+      <header className="qf-toolbar">
+        <div className="qf-search">
+          <Search size={15} aria-hidden="true" />
+          <input
+            type="search"
+            placeholder="Search files"
+            aria-label="Search files"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          {query ? (
+            <button type="button" className="qf-icon-btn" aria-label="Clear search" onClick={() => setQuery('')}>
+              <X size={14} />
+            </button>
+          ) : null}
+        </div>
+
+        <div className="qf-seg" role="group" aria-label="Direction">
+          {DIRECTIONS.map((entry) => (
+            <button
+              type="button"
+              key={entry.label}
+              className={direction === entry.value ? 'qf-on' : undefined}
+              aria-pressed={direction === entry.value}
+              onClick={() => setDirection(entry.value)}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="qf-sort">
+          <label>
+            Sort
+            <select value={sort} onChange={(event) => setSort(event.target.value as FileSort)}>
+              {(Object.keys(SORT_LABELS) as FileSort[]).map((key) => (
+                <option key={key} value={key}>
+                  {SORT_LABELS[key]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="qf-icon-btn"
+            aria-label={order === 'desc' ? 'Sorted descending. Switch to ascending' : 'Sorted ascending. Switch to descending'}
+            onClick={() => setOrder(order === 'desc' ? 'asc' : 'desc')}
+          >
+            {order === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+          </button>
+        </div>
+      </header>
+
+      <div className="qf-chips" role="group" aria-label="File type">
+        {KIND_CHIPS.map((chip) => (
+          <button
+            type="button"
+            key={chip.label}
+            className={`qf-chip${kind === chip.kind ? ' qf-on' : ''}`}
+            aria-pressed={kind === chip.kind}
+            onClick={() => setKind(chip.kind)}
+          >
+            {chip.label}
+          </button>
+        ))}
+        {!loading && !error ? (
+          <span className="qf-count">
+            {total} file{total === 1 ? '' : 's'}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="qf-body">
+        <div className="qf-list">
+          {loading ? (
+            <ul className="qf-skeleton" aria-busy="true" aria-label="Loading files">
+              {Array.from({ length: 8 }, (_, index) => (
+                <li key={index}>
+                  <span className="qf-sk-box" />
+                  <span className="qf-sk-lines">
+                    <span />
+                    <span />
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : error ? (
+            <div className="qf-state" role="alert">
+              <p className="qf-state-title">Could not load files</p>
+              <p>{error}</p>
+              <button type="button" className="qf-btn" onClick={reload}>
+                <RefreshCw size={14} /> Retry
+              </button>
+            </div>
+          ) : files.length === 0 ? (
+            <div className="qf-state">
+              <Paperclip size={30} aria-hidden="true" />
+              <p className="qf-state-title">{filtering ? 'No files match' : 'No files yet'}</p>
+              <p>
+                {filtering
+                  ? `Nothing found${kind ? ` in ${kindLabel.toLowerCase()}` : ''}. Try a different search or filter.`
+                  : 'Attachments you send and receive in mail will show up here.'}
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="qf-table" role="table" aria-label="Files">
+                <div className="qf-row qf-head" role="row">
+                  <span role="columnheader" className="qf-c-name">Name</span>
+                  <span role="columnheader" className="qf-c-from">From</span>
+                  <span role="columnheader" className="qf-c-subject">Subject</span>
+                  <span role="columnheader" className="qf-c-date">Date</span>
+                  <span role="columnheader" className="qf-c-size">Size</span>
+                </div>
+                {files.map((file) => (
+                  <button
+                    type="button"
+                    role="row"
+                    key={file.id}
+                    className={`qf-row qf-item${selected?.id === file.id ? ' qf-selected' : ''}`}
+                    aria-current={selected?.id === file.id ? 'true' : undefined}
+                    onClick={() => setSelected(file)}
+                  >
+                    <span role="cell" className="qf-c-name">
+                      <span className={`qf-ico qf-k-${file.kind}`}>{kindIcon(file.kind)}</span>
+                      <span className="qf-name-text">
+                        <span className="qf-name" title={file.filename}>{file.filename}</span>
+                        <span className="qf-meta-sm">
+                          {fromLabel(file)} · {formatDate(file.date)} · {formatFileSize(file.sizeBytes)}
+                        </span>
+                      </span>
+                    </span>
+                    <span role="cell" className="qf-c-from" title={file.from.address}>
+                      {file.direction === 'sent' ? <Send size={12} aria-label="Sent" /> : null}
+                      {fromLabel(file)}
+                    </span>
+                    <span role="cell" className="qf-c-subject" title={file.subject}>
+                      {file.subject || '(no subject)'}
+                    </span>
+                    <span role="cell" className="qf-c-date">{formatDate(file.date)}</span>
+                    <span role="cell" className="qf-c-size">{formatFileSize(file.sizeBytes)}</span>
+                  </button>
+                ))}
+              </div>
+              {hasMore ? (
+                <div className="qf-more">
+                  <button type="button" className="qf-btn" disabled={loadingMore} onClick={() => void loadMore()}>
+                    {loadingMore ? 'Loading…' : 'Load more'}
+                  </button>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+
+        {selected ? (
+          <aside className="qf-preview" aria-label="File preview">
+            <div className="qf-preview-nav">
+              <button type="button" className="qf-icon-btn qf-back" onClick={() => setSelected(null)} aria-label="Back to files">
+                <ArrowLeft size={18} />
+              </button>
+              <button type="button" className="qf-icon-btn qf-close" onClick={() => setSelected(null)} aria-label="Close preview">
+                <X size={16} />
+              </button>
+            </div>
+            <div className="qf-preview-head">
+              <span className={`qf-ico qf-k-${selected.kind}`}>{kindIcon(selected.kind, 22)}</span>
+              <div className="qf-preview-title">
+                <h2 title={selected.filename}>{selected.filename}</h2>
+                <p>
+                  {formatFileSize(selected.sizeBytes)} · {selected.direction === 'sent' ? 'Sent' : 'Received'}
+                </p>
+              </div>
+            </div>
+
+            <div className="qf-actions">
+              <button
+                type="button"
+                className="qf-btn qf-primary"
+                disabled={!selected.hasContent}
+                onClick={() => void onDownload(selected)}
+              >
+                <Download size={15} /> Download
+              </button>
+              <button
+                type="button"
+                className="qf-btn"
+                onClick={() => onNavigate?.('mail', { query: selected.subject || selected.filename })}
+              >
+                <Mail size={15} /> Open message
+              </button>
+              <button type="button" className="qf-btn" disabled={sharing || !onCompose} onClick={() => void onShare(selected)}>
+                <Send size={15} /> {sharing ? 'Preparing…' : 'Share'}
+              </button>
+            </div>
+
+            <div className="qf-preview-stage">
+              {!selected.hasContent ? (
+                <div className="qf-state">
+                  <p className="qf-state-title">Content not available</p>
+                  <p>The attachment content was not stored, so it cannot be previewed or downloaded.</p>
+                </div>
+              ) : activePreview?.loading ? (
+                <div className="qf-state" aria-busy="true">
+                  <p>Loading preview…</p>
+                </div>
+              ) : activePreview?.error ? (
+                <div className="qf-state" role="alert">
+                  <p className="qf-state-title">Preview failed</p>
+                  <p>{activePreview.error}</p>
+                </div>
+              ) : activePreview?.url && previewKind(selected) === 'image' ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img className="qf-preview-img" src={activePreview.url} alt={selected.filename} />
+              ) : activePreview?.url && previewKind(selected) === 'pdf' ? (
+                <iframe
+                  className="qf-preview-pdf"
+                  title={`Preview of ${selected.filename}`}
+                  src={activePreview.url}
+                  sandbox="allow-scripts allow-same-origin"
+                />
+              ) : (
+                <div className="qf-state">
+                  <span className={`qf-ico qf-k-${selected.kind} qf-ico-lg`}>{kindIcon(selected.kind, 36)}</span>
+                  <p className="qf-state-title">No preview available</p>
+                  <p>Download the file to open it.</p>
+                </div>
+              )}
+            </div>
+
+            <dl className="qf-details">
+              <dt>Subject</dt>
+              <dd>{selected.subject || '(no subject)'}</dd>
+              <dt>{selected.direction === 'sent' ? 'Sent by' : 'From'}</dt>
+              <dd>
+                {selected.from.name ? `${selected.from.name} ` : ''}
+                &lt;{selected.from.address}&gt;
+              </dd>
+              <dt>Date</dt>
+              <dd>{new Date(selected.date).toLocaleString()}</dd>
+              <dt>Type</dt>
+              <dd>{selected.contentType || 'Unknown'}</dd>
+            </dl>
+          </aside>
+        ) : null}
+      </div>
+    </section>
+  );
+}

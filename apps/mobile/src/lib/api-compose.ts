@@ -10,8 +10,11 @@ import { readCachedPrefs } from './api-settings';
 import type { Account, Draft, EmailTemplateSnippet, TemplateCategory } from '../types';
 
 export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
-export const UNDO_SEND_MAX_SECONDS = 30;
+export const UNDO_SEND_MIN_SECONDS = 1;
+export const UNDO_SEND_MAX_SECONDS = 60;
 export const UNDO_SEND_DEFAULT_SECONDS = 5;
+
+export type MailImportance = 'low' | 'normal' | 'high';
 
 export interface ComposeAttachmentInput {
   filename: string;
@@ -32,7 +35,9 @@ export interface SendMailRequest {
   threadId?: string;
   attachments?: ComposeAttachmentInput[];
   scheduledAt?: string;
+  /** Integer 1..60. Omit (never send 0) for an immediate send, and never combine with `scheduledAt`. */
   undoSendSeconds?: number;
+  importance?: MailImportance;
 }
 
 /** Normalized send result. `jobId` is set when the send can still be cancelled. */
@@ -147,7 +152,10 @@ export function isUndoTooLateError(err: unknown): boolean {
   return isApiError(err) && (err.status === 404 || err.status === 409 || err.code === 'UNDO_WINDOW_CLOSED');
 }
 
-/** Undo-send window in seconds from cached prefs, clamped to 0..30. */
+/**
+ * Undo-send window in seconds from cached prefs, clamped to 0..60. 0 means "off" locally;
+ * use `undoSendParam` to turn it into a value that is safe to put on the wire.
+ */
 export async function readUndoSendSeconds(): Promise<number> {
   try {
     const prefs = (await readCachedPrefs()) as { undoSendSeconds?: unknown };
@@ -159,6 +167,45 @@ export async function readUndoSendSeconds(): Promise<number> {
     // fall through to default
   }
   return UNDO_SEND_DEFAULT_SECONDS;
+}
+
+/**
+ * Wire value for `undoSendSeconds`: an integer in 1..60, or `undefined` when the field must be
+ * omitted (undo is off, the value is not a finite number, or the message is scheduled).
+ */
+export function undoSendParam(seconds: number, scheduledAt?: string | null): number | undefined {
+  if (scheduledAt) return undefined;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return undefined;
+  const whole = Math.round(seconds);
+  if (whole < UNDO_SEND_MIN_SECONDS) return undefined;
+  return Math.min(UNDO_SEND_MAX_SECONDS, whole);
+}
+
+// ---------------------------------------------------------------- availability
+
+export interface AvailabilitySlot {
+  start: string;
+  end: string;
+}
+
+/** GET /v1/calendar/availability -> `{ busy, free }`; only the free slots are returned. */
+export async function fetchFreeSlots(
+  start: Date,
+  end: Date,
+  durationMinutes = 30,
+): Promise<AvailabilitySlot[]> {
+  const res = await apiClient.call<unknown>('/v1/calendar/availability', {
+    method: 'GET',
+    params: { start: start.toISOString(), end: end.toISOString(), durationMinutes: String(durationMinutes) },
+  });
+  const out: AvailabilitySlot[] = [];
+  for (const item of listFrom(res, 'free')) {
+    const obj = asObject(item);
+    const s = str(obj.start);
+    const e = str(obj.end);
+    if (s && e && Number.isFinite(Date.parse(s)) && Number.isFinite(Date.parse(e))) out.push({ start: s, end: e });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- drafts

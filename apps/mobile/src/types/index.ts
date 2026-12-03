@@ -78,6 +78,8 @@ export interface Thread {
   focus: Focus;
   unread: boolean;
   flagged: boolean;
+  /** Pinned to the top of the list (PATCH /v1/mail/threads/:id {pinned}). */
+  pinned?: boolean;
   snoozedUntil?: string | null;
   highestPhishingRisk: number; // 0 (safe) - 100 (high risk)
   phishingVerdict: PhishingVerdict;
@@ -108,6 +110,7 @@ export interface ThreadPatch {
   focus?: Focus;
   unread?: boolean;
   flagged?: boolean;
+  pinned?: boolean;
   snoozedUntil?: string | null;
 }
 
@@ -338,13 +341,30 @@ export interface EmailTemplateSnippet {
 
 export type RootTabParamList = {
   Mail: { folder?: Folder; category?: Category } | undefined;
+  Calendar: { date?: string } | undefined;
   Search: { query?: string } | undefined;
+  People: undefined;
+  Files: undefined;
   Settings: undefined;
 };
 
 export type RootStackParamList = {
   MainTabs: undefined;
   ThreadDetail: { threadId: string; subject: string };
+  EventDetail: { eventId: string; occurrenceStart?: string };
+  EventEditor:
+    | {
+        eventId?: string;
+        /** ISO start for a new event (tap on an empty slot). */
+        start?: string;
+        end?: string;
+        scope?: 'this' | 'all';
+        occurrenceStart?: string;
+      }
+    | undefined;
+  ContactDetail: { contactId: string };
+  ContactEditor: { contactId?: string; email?: string; name?: string } | undefined;
+  FileViewer: { fileId: string; filename: string; contentType: string };
   Compose:
     | {
         threadId?: string;

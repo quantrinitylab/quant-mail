@@ -98,16 +98,16 @@ const BASE_STYLE = `
 export const PREBUILT_TEMPLATES: Record<string, { name: string; subject: string; html: string }> = {
   welcome: {
     name: 'Welcome Onboarding',
-    subject: 'Welcome to {{brandName}} — Sovereign Email Engine',
+    subject: 'Welcome to {{brandName}}',
     html: `<!DOCTYPE html><html><head><meta charset="utf-8"/><style>${BASE_STYLE}</style></head><body>
       <div class="wrapper">
         <div class="card">
           <div class="header"><span class="logo-badge">QUANTMAIL</span></div>
           <h1 class="title">Welcome, {{name}}!</h1>
-          <p class="text">Your sovereign email account on <b>{{brandName}}</b> is now active and protected with end-to-end cryptographic integrity.</p>
-          <p class="text">Explore your new 4-pane luxury Obsidian inbox, manage multi-account sync, and connect your developer API keys seamlessly.</p>
+          <p class="text">Your <b>{{brandName}}</b> account is now active.</p>
+          <p class="text">Your mail, calendar, people and files are together in one place. You can also connect other accounts and create developer API keys from Settings.</p>
           <a href="{{actionUrl}}" class="btn">Open Your Mailbox</a>
-          <div class="footer"><p>Sent securely via QuantMail Sovereign Engine. If you didn't create this account, please ignore this email.</p></div>
+          <div class="footer"><p>Sent by QuantMail. If you didn't create this account, please ignore this email.</p></div>
         </div>
       </div>
     </body></html>`,

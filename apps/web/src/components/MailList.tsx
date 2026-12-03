@@ -2,6 +2,7 @@
 
 import {
   Archive,
+  AtSign,
   Bell,
   Bookmark,
   Check,
@@ -9,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  Flag,
   FolderInput,
   Inbox,
   Mail,
@@ -16,6 +18,7 @@ import {
   MessagesSquare,
   Minus,
   Paperclip,
+  Pin,
   Plus,
   RefreshCw,
   Search,
@@ -64,9 +67,20 @@ export interface ListFilters {
   hasAttachment: boolean;
   from: string;
   label: string;
+  flagged?: boolean;
+  pinned?: boolean;
+  mentions?: boolean;
 }
 
-export const EMPTY_LIST_FILTERS: ListFilters = { unread: false, hasAttachment: false, from: '', label: '' };
+export const EMPTY_LIST_FILTERS: ListFilters = {
+  unread: false,
+  hasAttachment: false,
+  from: '',
+  label: '',
+  flagged: false,
+  pinned: false,
+  mentions: false,
+};
 
 export interface ListPage {
   offset: number;
@@ -961,7 +975,13 @@ export default function MailList({
   }, [rowMenu]);
 
   const filtersActive =
-    filters.unread || filters.hasAttachment || filters.from.trim().length > 0 || filters.label.length > 0;
+    filters.unread ||
+    filters.hasAttachment ||
+    Boolean(filters.flagged) ||
+    Boolean(filters.pinned) ||
+    Boolean(filters.mentions) ||
+    filters.from.trim().length > 0 ||
+    filters.label.length > 0;
 
   const updateFilters = useCallback(
     (patch: Partial<ListFilters>) => {
@@ -1305,7 +1325,34 @@ export default function MailList({
                   onClick={() => updateFilters({ hasAttachment: !filters.hasAttachment })}
                 >
                   <Paperclip size={12} aria-hidden />
-                  Attachments
+                  Has files
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip${filters.flagged ? ' on' : ''}`}
+                  aria-pressed={Boolean(filters.flagged)}
+                  onClick={() => updateFilters({ flagged: !filters.flagged })}
+                >
+                  <Flag size={12} aria-hidden />
+                  Flagged
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip${filters.pinned ? ' on' : ''}`}
+                  aria-pressed={Boolean(filters.pinned)}
+                  onClick={() => updateFilters({ pinned: !filters.pinned })}
+                >
+                  <Pin size={12} aria-hidden />
+                  Pinned
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip${filters.mentions ? ' on' : ''}`}
+                  aria-pressed={Boolean(filters.mentions)}
+                  onClick={() => updateFilters({ mentions: !filters.mentions })}
+                >
+                  <AtSign size={12} aria-hidden />
+                  Mentions
                 </button>
                 <label className={`filter-chip filter-from${filters.from.trim() ? ' on' : ''}`}>
                   <User size={12} aria-hidden />
@@ -1487,7 +1534,19 @@ export default function MailList({
                     </div>
 
                     <div className="thread-subject-row">
-                      <span className="thread-subject">{thread.subject || '(no subject)'}</span>
+                      <span className="thread-subject">
+                        {thread.pinned ? (
+                          <span className="thread-pin" role="img" aria-label="Pinned" title="Pinned">
+                            <Pin size={12} aria-hidden />
+                          </span>
+                        ) : null}
+                        {thread.importance === 'high' ? (
+                          <span className="thread-importance" role="img" aria-label="High importance" title="High importance">
+                            !
+                          </span>
+                        ) : null}
+                        {thread.subject || '(no subject)'}
+                      </span>
                     </div>
 
                     <p className="thread-snippet">{thread.snippet || 'No preview available.'}</p>

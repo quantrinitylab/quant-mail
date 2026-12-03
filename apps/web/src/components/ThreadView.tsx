@@ -12,6 +12,7 @@ import {
   Mail,
   MailOpen,
   Paperclip,
+  Pin,
   Reply,
   Send,
   ShieldAlert,
@@ -43,7 +44,7 @@ interface ThreadViewProps {
   /** Open the previous / next conversation in the list; undefined at the ends. */
   onPrev?: () => void;
   onNext?: () => void;
-  onPatch: (patch: { unread?: boolean; flagged?: boolean }, message: string) => void;
+  onPatch: (patch: { unread?: boolean; flagged?: boolean; pinned?: boolean }, message: string) => void;
   onArchive: () => void;
   onDelete: () => void;
   onSnooze: (minutes: number) => void;
@@ -437,6 +438,8 @@ export default function ThreadView({
                 {thread.messageCount} {thread.messageCount === 1 ? 'message' : 'messages'}
               </span>
               {thread.flagged ? <span className="badge mox">flagged</span> : null}
+              {thread.pinned ? <span className="badge">pinned</span> : null}
+              {thread.importance === 'high' ? <span className="badge danger">high importance</span> : null}
             </div>
           </div>
         </div>
@@ -463,6 +466,16 @@ export default function ThreadView({
           >
             {thread.unread ? <Mail size={15} aria-hidden /> : <MailOpen size={15} aria-hidden />}
             <span className="label">{thread.unread ? 'Unread' : 'Read'}</span>
+          </button>
+          <button
+            type="button"
+            className={`act${thread.pinned ? ' active' : ''}`}
+            onClick={() => onPatch({ pinned: !thread.pinned }, thread.pinned ? 'Unpinned' : 'Pinned to top')}
+            aria-pressed={Boolean(thread.pinned)}
+            title={thread.pinned ? 'Unpin' : 'Pin'}
+          >
+            <Pin size={15} aria-hidden />
+            <span className="label">{thread.pinned ? 'Unpin' : 'Pin'}</span>
           </button>
           <div style={{ position: 'relative' }}>
             <button

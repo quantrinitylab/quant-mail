@@ -32,6 +32,7 @@ import {
 import {
   isValidMailCategory,
   isValidMailFolder,
+  parseMailImportance,
   SmartInboxEngine,
   SmartInboxError,
   type ClassificationResult,
@@ -69,6 +70,10 @@ import {
   type SqliteUserRecord,
 } from './sqlite-store.js';
 import { UserDataError, UserDataStore, type DevicePlatform, type UserPrefs, type ViewFilters } from './user-data-store.js';
+import { RouteError, domainDbPath, type DomainRoutes, type RouteContext } from './route-context.js';
+import { createCalendarRoutes, type CalendarNotifier } from './calendar-routes.js';
+import { createPeopleRoutes } from './people-routes.js';
+import { createFilesRoutes } from './files-routes.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -480,9 +485,11 @@ interface SendEmailHttpBody {
   undoSendSeconds?: number;
   attachments?: MailAttachmentInput[];
   approvalGrantId?: string;
+  importance?: unknown;
 }
 
 interface CreateDraftHttpBody {
+  importance?: unknown;
   ownerId?: string;
   accountId?: string;
   from?: string;
@@ -774,6 +781,77 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     inbox.setAccountSenderResolver((accountId, ownerId) => accountSync.resolveAccountSender(accountId, ownerId));
   }
 
+  // Auto-reply (prefs.autoReply): at most one reply per sender per 4 days; never to
+  // no-reply/mailer-daemon, mailing lists, auto-submitted mail, blocked senders or the owner.
+  const AUTO_REPLY_SKIP_LOCAL = /^(?:no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster|bounces?)$/i;
+  if (typeof inbox.setIngestObserver === 'function') {
+    inbox.setIngestObserver(({ message, headers, blockedBySender }) => {
+      try {
+        if (blockedBySender || message.folder === 'SPAM' || message.folder === 'TRASH') return;
+        const prefs = userDataStore.getPrefs(message.ownerId);
+        const ar = prefs.autoReply;
+        if (!ar?.enabled) return;
+        const nowMs = Date.now();
+        if (ar.start && Date.parse(ar.start) > nowMs) return;
+        if (ar.end && Date.parse(ar.end) <= nowMs) return;
+        if (headers.listId || headers.listUnsubscribe) return;
+        if (headers.autoSubmitted && headers.autoSubmitted.trim().toLowerCase() !== 'no') return;
+        if (headers.precedence && /^(?:bulk|list|junk)$/i.test(headers.precedence.trim())) return;
+        if (/^\s*automatic reply:/i.test(message.subject)) return;
+        const sender = message.from.address.trim().toLowerCase();
+        const [senderLocal, senderDomain] = sender.split('@');
+        if (!senderLocal || !senderDomain || AUTO_REPLY_SKIP_LOCAL.test(senderLocal)) return;
+        const owner = getUserById(message.ownerId);
+        const selfAddresses = new Set<string>(
+          [owner?.email, owner?.handle ? `${owner.handle}@${localMailDomains[0] ?? 'quantmail.in'}` : undefined]
+            .filter((a): a is string => Boolean(a))
+            .map((a) => a.toLowerCase()),
+        );
+        for (const account of accountSync.listAccounts(message.ownerId)) {
+          const addr = (account as { emailAddress?: string; email?: string }).emailAddress ??
+            (account as { email?: string }).email;
+          if (addr) selfAddresses.add(addr.toLowerCase());
+        }
+        if (selfAddresses.has(sender)) return;
+        const ownDomains = new Set([...selfAddresses].map((a) => a.split('@')[1] ?? '').filter(Boolean));
+        const internal = ownDomains.has(senderDomain);
+        let text = internal ? ar.internalMessage : ar.externalMessage;
+        if (!internal) {
+          if (ar.externalAudience === 'none') return;
+          if (ar.externalAudience === 'contacts') {
+            const known = inbox
+              .listContacts(message.ownerId, { q: sender, limit: 5 })
+              .some((c) => c.email === sender && c.count > 1);
+            if (!known) return;
+          }
+        }
+        if (!text?.trim()) text = ar.internalMessage || ar.externalMessage;
+        if (!text?.trim()) return;
+        if (!userDataStore.claimAutoReply(message.ownerId, sender)) return;
+        const identity = resolveOutboundIdentity({ ownerId: message.ownerId, accountId: message.accountId });
+        void inbox
+          .queueOrSendEmail(
+            {
+              ownerId: message.ownerId,
+              accountId: identity.accountId,
+              from: identity.from,
+              to: [sender],
+              subject: `Automatic reply: ${message.subject || '(no subject)'}`,
+              body: text,
+              inReplyTo: message.messageId,
+              references: [...message.references, message.messageId],
+            },
+            moxClient,
+          )
+          .catch((error: unknown) => {
+            console.error(`[quant-mail] auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+      } catch (error) {
+        console.error(`[quant-mail] auto-reply skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // SQLite persistence: engine <-> row mapping, write-through hooks, boot hydration.
   // Persistence failures are logged and never thrown into the request path.
@@ -807,6 +885,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     focus: thread.focus,
     unread: thread.unread,
     flagged: thread.flagged,
+    pinned: thread.pinned === true,
+    importance: thread.importance ?? null,
     snoozedUntil: thread.snoozedUntil ?? null,
     highestPhishingRisk: thread.highestPhishingRiskScore,
     phishingVerdict: thread.phishingVerdict,
@@ -921,6 +1001,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     focus: toFocus(row.focus),
     unread: Boolean(row.unread),
     flagged: Boolean(row.flagged),
+    pinned: Boolean(row.pinned),
+    ...(row.importance === 'high' || row.importance === 'low' || row.importance === 'normal'
+      ? { importance: row.importance }
+      : {}),
     messageCount: row.messageCount,
     lastMessageAt: row.lastMessageAt,
     snoozedUntil: row.snoozedUntil ?? null,
@@ -1458,6 +1542,72 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const USER_DATA_PATH = /^\/v1\/(labels|views|prefs|blocked-senders|feedback|announcements|push\/devices|referrals|support\/messages)(\/|$)/;
   const isUserDataPath = (p: string): boolean => USER_DATA_PATH.test(p);
 
+  // Domain engines (calendar, people, files). Each owns its SQLite file next to the mail DB.
+  const domainDataDir = process.env['QUANTMAIL_DATA_DIR'];
+  /** Loads every sqlite-persisted thread of an owner into the inbox (files listing needs them all). */
+  const ensureOwnerLoaded = (ownerId: string): void => {
+    if (!sqliteStore || !ownerId) return;
+    try {
+      for (const row of sqliteStore.listThreads({ ownerId, limit: 1_000 })) ensureThreadLoaded(ownerId, row.threadId);
+    } catch (error) {
+      logPersistError(`load threads for ${ownerId}`, error);
+    }
+  };
+  /** Mails a calendar invite, update or cancellation (with the .ics attached) through the normal send queue. */
+  const calendarNotifier: CalendarNotifier = (ownerId, kind, event, ics, recipients) => {
+    const title = event.title || '(No title)';
+    const prefix = kind === 'cancel' ? 'Canceled: ' : kind === 'update' ? 'Updated invitation: ' : 'Invitation: ';
+    const when = `${new Date(event.start).toUTCString()} - ${new Date(event.end).toUTCString()}`;
+    const lines = [
+      kind === 'cancel' ? `This event has been canceled: ${title}` : `You are invited to: ${title}`,
+      `When: ${when}${event.timeZone ? ` (${event.timeZone})` : ''}`,
+      event.location ? `Where: ${event.location}` : '',
+      event.onlineMeetingUrl ? `Join QuantMail Meet: ${event.onlineMeetingUrl}` : '',
+      event.description ? `\n${event.description}` : '',
+    ].filter(Boolean);
+    const organizerEmail = event.organizer?.email?.includes('@') ? event.organizer.email : undefined;
+    void (async () => {
+      const identity = resolveOutboundIdentity({ ownerId, from: organizerEmail });
+      await inbox.queueOrSendEmail(
+        {
+          ownerId,
+          accountId: identity.accountId,
+          from: identity.from,
+          to: recipients,
+          subject: `${prefix}${title}`,
+          body: lines.join('\n'),
+          attachments: [
+            {
+              filename: kind === 'cancel' ? 'cancel.ics' : 'invite.ics',
+              contentType: `text/calendar; method=${kind === 'cancel' ? 'CANCEL' : 'REQUEST'}; charset=utf-8`,
+              contentBase64: Buffer.from(ics, 'utf8').toString('base64'),
+            },
+          ],
+        },
+        moxClient,
+      );
+    })().catch((error: unknown) => {
+      console.error(`[quant-mail] calendar ${kind} mail failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
+  const calendarRoutes = createCalendarRoutes({
+    dbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
+    notifier: calendarNotifier,
+  });
+  const peopleRoutes = createPeopleRoutes({
+    dbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
+    frequentContacts: (ownerId, q, limit) => {
+      ensureOwnerLoaded(ownerId);
+      const selfAddresses = accountSync.listAccounts(ownerId).map((account) => account.email);
+      return inbox
+        .listContacts(ownerId, { q, limit, selfAddresses })
+        .map((c) => ({ name: c.name ?? '', email: c.email, count: c.count, lastContactedAt: c.lastContactedAt }));
+    },
+  });
+  const filesRoutes = createFilesRoutes({ inbox, ensureOwnerLoaded });
+  const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes];
+  const DOMAIN_PATH = /^\/v1\/(calendar|people|files)(\/|$)/;
+
   const readJsonObject = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
     const body = parseJsonBuffer<unknown>(await readRawBody(req));
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -1491,7 +1641,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       }
       if (method === 'POST') {
         const body = await readJsonObject(req);
-        const label = userDataStore.createLabel(ownerId, body as { name: string; color?: string | null });
+        const label = userDataStore.createLabel(
+          ownerId,
+          body as { name: string; color?: string | null; parentId?: string | null; favorite?: boolean },
+        );
         sendJson(res, 201, { label });
         return true;
       }
@@ -1502,7 +1655,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const id = decodeSegment(labelMatch[1]);
       if (method === 'PATCH') {
         const body = await readJsonObject(req);
-        const label = userDataStore.updateLabel(ownerId, id, body as { name?: string; color?: string | null });
+        const label = userDataStore.updateLabel(
+          ownerId,
+          id,
+          body as { name?: string; color?: string | null; parentId?: string | null; favorite?: boolean },
+        );
         sendJson(res, 200, { label });
         return true;
       }
@@ -1693,7 +1850,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const pathname = rawPath.startsWith('/api/v1/') ? rawPath.replace('/api/v1/', '/v1/') : rawPath;
 
     try {
-      // GET / or /index.html — Flagship 4-Pane Outlook-Benchmark Luxury Obsidian Webmail UI
+      // GET / or /index.html — QuantMail web client
       if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '' || pathname === '/index.html')) {
         if (method === 'HEAD') {
           res.writeHead(200, {
@@ -2083,7 +2240,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             accountId: account.accountId,
             from: 'founder@quantmail.in',
             to: [sovereignEmail],
-            subject: welcomeRender.subject || 'Welcome to QuantMail — Sovereign Email Engine',
+            subject: welcomeRender.subject || 'Welcome to QuantMail',
             body: welcomeRender.text,
             htmlBody: welcomeRender.html,
             folder: 'INBOX',
@@ -2195,6 +2352,45 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           user: sanitizeUser(user),
           accounts,
         });
+        return;
+      }
+
+      // POST /v1/auth/password {currentPassword, newPassword}: change the signed-in user's password -> 204.
+      if (method === 'POST' && pathname === '/v1/auth/password') {
+        if (!authenticatedOwnerId || authenticatedApiKey) {
+          sendJson(res, 401, {
+            error: { code: 'UNAUTHORIZED', message: 'A valid session bearer token is required' },
+          });
+          return;
+        }
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<{ currentPassword?: unknown; newPassword?: unknown }>(rawBuf);
+        const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+        const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+        if (!currentPassword || !newPassword) {
+          throw new QuantMailServerError('INVALID_REQUEST', 'currentPassword and newPassword are required', 400);
+        }
+        if (newPassword.length < 8) {
+          throw new QuantMailServerError('WEAK_PASSWORD', 'newPassword must be at least 8 characters', 400);
+        }
+        if (newPassword.length > 1024) {
+          throw new QuantMailServerError('INVALID_REQUEST', 'newPassword is too long', 400);
+        }
+        const user = getUserById(authenticatedOwnerId);
+        if (!user || !verifyPassword(currentPassword, user.passwordHash)) {
+          sendJson(res, 403, {
+            error: { code: 'INVALID_CREDENTIALS', message: 'Current password is incorrect' },
+          });
+          return;
+        }
+        const newHash = hashPassword(newPassword);
+        if (sqliteStore) {
+          sqliteStore.updateUserPassword(user.id, newHash);
+        }
+        const cached = inMemoryUsers.get(user.id);
+        if (cached) cached.passwordHash = newHash;
+        res.writeHead(204);
+        res.end();
         return;
       }
 
@@ -2704,6 +2900,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const q = parsedUrl.searchParams.get('q') ?? undefined;
         const flaggedOnly = parsedUrl.searchParams.get('flaggedOnly') === 'true' ? true : undefined;
         const label = parsedUrl.searchParams.get('label')?.trim() || undefined;
+        const boolParam = (name: string): true | undefined =>
+          parsedUrl.searchParams.get(name) === 'true' ? true : undefined;
+        const unreadFilter = boolParam('unread');
+        const hasAttachmentsFilter = boolParam('hasAttachments');
+        const pinnedFilter = boolParam('pinned');
+        const mentionsFilter = boolParam('mentions');
         const parsePaging = (name: string, max: number): number | undefined => {
           const raw = parsedUrl.searchParams.get(name);
           if (raw === null || raw.trim() === '') return undefined;
@@ -2726,6 +2928,17 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_FOCUS', `Invalid focus filter '${focusParam}'`, 400);
         }
 
+        // mentions=true: threads whose bodies mention the owner's handle or address (e.g. "@alice").
+        let mentionNeedles: string[] | undefined;
+        if (mentionsFilter && ownerId) {
+          const me = getUserById(ownerId);
+          const needles = new Set<string>();
+          if (me?.handle) needles.add(`@${me.handle.toLowerCase()}`);
+          if (me?.email) needles.add(me.email.toLowerCase());
+          mentionNeedles = needles.size > 0 ? [...needles] : ['@\u0000'];
+        } else if (mentionsFilter) {
+          mentionNeedles = ['@\u0000'];
+        }
         const threadFilters = {
           ownerId,
           accountId,
@@ -2735,6 +2948,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           q,
           flaggedOnly,
           label,
+          ...(unreadFilter ? { unread: true } : {}),
+          ...(hasAttachmentsFilter ? { hasAttachments: true } : {}),
+          ...(pinnedFilter ? { pinned: true } : {}),
+          ...(mentionNeedles ? { mentions: mentionNeedles } : {}),
         };
         let threads = inbox.listThreads({ ...threadFilters, limit, offset });
         let total =
@@ -2751,7 +2968,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
               focus: focusParam as any,
               flaggedOnly,
               q,
-            });
+              ...(unreadFilter ? { unreadOnly: true } : {}),
+              ...(hasAttachmentsFilter ? { hasAttachments: true } : {}),
+              ...(label ? { label } : {}),
+              ...(pinnedFilter ? { pinned: true } : {}),
+              ...(mentionNeedles ? { mentions: mentionNeedles } : {}),
+            } as any);
             if (sqlThreads.length > 0) {
               threads = sqlThreads.map((st) => ({
                 threadId: st.threadId,
@@ -2806,6 +3028,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           ownerId?: string;
           unread?: boolean;
           flagged?: boolean;
+          pinned?: unknown;
           folder?: MailFolder;
         }>(rawBuf);
 
@@ -2813,13 +3036,55 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!ownerId) {
           throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
         }
+        if (body.pinned !== undefined && typeof body.pinned !== 'boolean') {
+          throw new QuantMailServerError('INVALID_PINNED', 'pinned must be a boolean', 400);
+        }
         ensureThreadLoaded(resolveOwnerId(ownerId) ?? ownerId, threadId);
         const thread = inbox.updateThreadState(ownerId, threadId, {
           unread: body.unread,
           flagged: body.flagged,
+          pinned: body.pinned,
           folder: body.folder,
         });
         sendJson(res, 200, { thread });
+        return;
+      }
+
+      // DELETE /v1/mail/threads/:threadId (permanent; only from TRASH or SPAM, else 409 NOT_IN_TRASH)
+      if (method === 'DELETE' && singleThreadMatch) {
+        const threadId = decodeURIComponent(singleThreadMatch[1] ?? '');
+        const ownerId = resolveOwnerId(parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId);
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        ensureThreadLoaded(ownerId, threadId);
+        inbox.deleteThreadPermanently(ownerId, threadId);
+        sendJson(res, 200, { ok: true, threadId });
+        return;
+      }
+
+      // POST /v1/mail/folders/:folder/empty (TRASH | SPAM) -> { deleted }
+      const emptyFolderMatch = /^\/v1\/mail\/folders\/([^/]+)\/empty$/.exec(pathname);
+      if (method === 'POST' && emptyFolderMatch) {
+        const folderName = decodeURIComponent(emptyFolderMatch[1] ?? '').toUpperCase();
+        if (folderName !== 'TRASH' && folderName !== 'SPAM') {
+          throw new QuantMailServerError('INVALID_FOLDER', 'Only TRASH and SPAM can be emptied', 400);
+        }
+        const ownerId = resolveOwnerId(parsedUrl.searchParams.get('ownerId') ?? authenticatedOwnerId);
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        if (sqliteStore) {
+          try {
+            for (const row of sqliteStore.listThreads({ ownerId, folder: folderName as any } as any)) {
+              ensureThreadLoaded(ownerId, row.threadId);
+            }
+          } catch {
+            // Fall back to in-memory state only.
+          }
+        }
+        const deleted = inbox.emptyFolder(ownerId, folderName as MailFolder);
+        sendJson(res, 200, { deleted });
         return;
       }
 
@@ -2913,11 +3178,32 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const limitRaw = Number(parsedUrl.searchParams.get('limit') ?? '20');
         const selfAddresses = accountSync.listAccounts(ownerId).map((account) => account.email);
-        const contacts = inbox.listContacts(ownerId, {
-          q: parsedUrl.searchParams.get('q') ?? undefined,
-          limit: Number.isFinite(limitRaw) ? limitRaw : 20,
+        const contactLimit = Math.min(100, Math.max(1, Math.floor(Number.isFinite(limitRaw) ? limitRaw : 20)));
+        const contactQuery = parsedUrl.searchParams.get('q') ?? undefined;
+        const mailContacts = inbox.listContacts(ownerId, {
+          q: contactQuery,
+          limit: contactLimit,
           selfAddresses,
         });
+        // Saved People contacts rank first; mail-derived stats fill the rest (deduped by address).
+        const nowIso = new Date().toISOString();
+        const byEmail = new Map(mailContacts.map((c) => [c.email.toLowerCase(), c]));
+        const saved = peopleRoutes.searchSaved(ownerId, contactQuery, contactLimit).map((s) => {
+          const stats = byEmail.get(s.email.toLowerCase());
+          return {
+            email: s.email,
+            name: s.name || stats?.name,
+            count: stats?.count ?? 0,
+            lastContactedAt: stats?.lastContactedAt ?? nowIso,
+            score: (stats?.score ?? 0) + 1_000,
+            saved: true,
+          };
+        });
+        const savedEmails = new Set(saved.map((s) => s.email.toLowerCase()));
+        const contacts = [...saved, ...mailContacts.filter((c) => !savedEmails.has(c.email.toLowerCase()))].slice(
+          0,
+          contactLimit,
+        );
         sendJson(res, 200, { contacts, total: contacts.length });
         return;
       }
@@ -2969,6 +3255,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           inReplyTo: body.inReplyTo,
           references: body.references,
           threadId: body.threadId,
+          importance: parseMailImportance(body.importance),
         };
 
         const draft = inbox.createDraft(draftInput);
@@ -3113,6 +3400,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           draftId: body.draftId,
           attachments: Array.isArray(body.attachments) && body.attachments.length > 0 ? body.attachments : undefined,
           approvalGrantId: body.approvalGrantId,
+          importance: parseMailImportance(body.importance),
         };
 
         // Undo send: hold the message for N seconds; the client cancels with
@@ -3551,6 +3839,37 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // User data REST API (labels, views, prefs, blocked senders, feedback,
       // announcements, push devices, referrals, support). Session/API-key auth only.
       // =========================================================================
+      if (DOMAIN_PATH.test(pathname)) {
+        const ownerId = authenticatedOwnerId;
+        if (!ownerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        const ctx: RouteContext = {
+          method,
+          pathname,
+          query: parsedUrl.searchParams,
+          ownerId,
+          req,
+          res,
+          readJson: async (maxBytes?: number) => {
+            const body = parseJsonBuffer<unknown>(await readRawBody(req, maxBytes ?? MAX_BODY_BYTES));
+            if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+              throw new QuantMailServerError('INVALID_BODY', 'Request body must be a JSON object', 400);
+            }
+            return body as Record<string, unknown>;
+          },
+          sendJson: (status, payload, extraHeaders) => sendJson(res, status, payload, extraHeaders),
+          sendRaw: (status, body, headers) => {
+            res.writeHead(status, { ...SECURITY_HEADERS, ...headers });
+            res.end(body);
+          },
+        };
+        for (const routes of domainRoutes) {
+          if (await routes.handle(ctx)) return;
+        }
+      }
+
       if (isUserDataPath(pathname)) {
         const ownerId = authenticatedOwnerId;
         if (!ownerId) {
@@ -3569,7 +3888,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         },
       });
     } catch (error) {
-      if (error instanceof UserDataError) {
+      if (error instanceof UserDataError || error instanceof RouteError) {
         sendJson(res, error.status, { error: { code: error.code, message: error.message } });
         return;
       }
@@ -3646,6 +3965,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     if (ownsUserData) {
       userDataStore.close();
     }
+    for (const routes of domainRoutes) {
+      try {
+        routes.close();
+      } catch {
+        // already closed
+      }
+    }
     await new Promise<void>((resolve, reject) => {
       server.close((err) => {
         if (err) reject(err);
@@ -3682,7 +4008,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   instance
     .listen(port, host)
     .then(({ url }) => {
-      console.log(`[quant-mail] Sovereign Mail Engine listening on ${url}`);
+      console.log(`[quant-mail] QuantMail server listening on ${url}`);
     })
     .catch((err) => {
       console.error('[quant-mail] Failed to start server:', err);

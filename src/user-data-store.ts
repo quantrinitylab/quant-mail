@@ -38,9 +38,17 @@ export interface Label {
   ownerId: string;
   name: string;
   color: string | null;
+  /** Parent label id for nested folders; null for a top-level label. */
+  parentId: string | null;
+  favorite: boolean;
   createdAt: string;
   updatedAt: string;
 }
+
+/** Folder nesting limit: a top-level label is depth 1. */
+export const MAX_LABEL_DEPTH = 3;
+/** One auto-reply per sender per this many days. */
+export const AUTO_REPLY_INTERVAL_MS = 4 * 24 * 60 * 60 * 1000;
 
 export interface ViewFilters {
   q?: string;
@@ -77,6 +85,42 @@ export interface UserPrefs {
   notifications: Record<string, unknown>;
   /** `true`/`false` toggles keyboard shortcuts; an object maps action -> key binding. */
   shortcuts: boolean | Record<string, string>;
+  density: 'comfortable' | 'cozy' | 'compact';
+  readingPane: 'right' | 'bottom' | 'off';
+  conversationView: boolean;
+  focusedInbox: boolean;
+  signature: string;
+  signatureEnabled: boolean;
+  autoReply: AutoReplyPrefs;
+  swipeLeft: SwipeAction;
+  swipeRight: SwipeAction;
+  dnd: { enabled: boolean; until?: string | null };
+  calendar: CalendarPrefs;
+  /** How People shows names: "First Last" or "Last, First". */
+  peopleNameOrder: 'first' | 'last';
+}
+
+export type SwipeAction = 'archive' | 'delete' | 'flag' | 'read' | 'move' | 'snooze' | 'none';
+
+export interface AutoReplyPrefs {
+  enabled: boolean;
+  /** ISO date-time; null/absent means "active from now". */
+  start?: string | null;
+  /** ISO date-time; null/absent means "until switched off". */
+  end?: string | null;
+  internalMessage: string;
+  externalMessage: string;
+  externalAudience: 'none' | 'contacts' | 'all';
+}
+
+export interface CalendarPrefs {
+  /** 0 = Sunday .. 6 = Saturday. */
+  weekStart: number;
+  workDays: number[];
+  workStart: string;
+  workEnd: string;
+  defaultView: 'day' | 'workweek' | 'week' | 'month';
+  timeZone?: string | null;
 }
 
 const ACTION_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,49}$/;
@@ -89,7 +133,7 @@ function isSwipeSide(v: unknown): boolean {
   return (typeof v === 'string' && v.length <= 50) || isActionList(v, 2);
 }
 
-export const DEFAULT_PREFS: Readonly<UserPrefs> = Object.freeze({
+export const DEFAULT_PREFS: Readonly<UserPrefs> = Object.freeze<UserPrefs>({
   theme: 'system',
   highContrast: false,
   language: 'en',
@@ -98,8 +142,34 @@ export const DEFAULT_PREFS: Readonly<UserPrefs> = Object.freeze({
   hoverActions: true,
   swipeActions: { left: 'archive', right: 'markRead' },
   undoSendSeconds: 5,
-  notifications: { push: true, desktop: true, sound: false },
+  notifications: { push: true, desktop: true, sound: false, enabled: true, focusedOnly: false },
   shortcuts: true,
+  density: 'comfortable',
+  readingPane: 'right',
+  conversationView: true,
+  focusedInbox: true,
+  signature: '',
+  signatureEnabled: false,
+  autoReply: {
+    enabled: false,
+    start: null,
+    end: null,
+    internalMessage: '',
+    externalMessage: '',
+    externalAudience: 'none',
+  },
+  swipeLeft: 'archive',
+  swipeRight: 'read',
+  dnd: { enabled: false, until: null },
+  calendar: {
+    weekStart: 0,
+    workDays: [1, 2, 3, 4, 5],
+    workStart: '09:00',
+    workEnd: '17:00',
+    defaultView: 'workweek',
+    timeZone: null,
+  },
+  peopleNameOrder: 'first',
 });
 
 export interface BlockedSender {
@@ -162,9 +232,17 @@ CREATE TABLE IF NOT EXISTS ud_labels (
   name TEXT NOT NULL,
   name_key TEXT NOT NULL,
   color TEXT,
+  parent_id TEXT,
+  favorite INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (owner_id, name_key)
+);
+CREATE TABLE IF NOT EXISTS ud_autoreply_log (
+  owner_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  replied_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, sender)
 );
 CREATE TABLE IF NOT EXISTS ud_views (
   id TEXT PRIMARY KEY,
@@ -310,6 +388,33 @@ function validateFilters(value: unknown): ViewFilters {
   return out as ViewFilters;
 }
 
+const AUTO_REPLY_KEYS = new Set(['enabled', 'start', 'end', 'internalMessage', 'externalMessage', 'externalAudience']);
+const CALENDAR_KEYS = new Set(['weekStart', 'workDays', 'workStart', 'workEnd', 'defaultView', 'timeZone']);
+const SWIPE_ACTIONS = new Set(['archive', 'delete', 'flag', 'read', 'move', 'snooze', 'none']);
+
+function isSwipeAction(v: unknown): boolean {
+  return typeof v === 'string' && SWIPE_ACTIONS.has(v);
+}
+
+function isOptionalIso(v: unknown): boolean {
+  if (v === undefined || v === null) return true;
+  return typeof v === 'string' && v.length <= 64 && !Number.isNaN(new Date(v).getTime());
+}
+
+function isClockTime(v: unknown): boolean {
+  return typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+}
+
+function isTimeZone(v: unknown): boolean {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: v });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const PREF_VALIDATORS: Record<keyof UserPrefs, (value: unknown) => boolean> = {
   theme: (v) => v === 'system' || v === 'light' || v === 'dark',
   highContrast: (v) => typeof v === 'boolean',
@@ -322,13 +427,55 @@ const PREF_VALIDATORS: Record<keyof UserPrefs, (value: unknown) => boolean> = {
     Object.keys(v).every((k) => k === 'left' || k === 'right') &&
     isSwipeSide(v.left) &&
     isSwipeSide(v.right),
-  undoSendSeconds: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 30,
-  notifications: (v) => isPlainObject(v),
+  /** 0 = off; otherwise 1..60 seconds (matches POST /v1/mail/send undoSendSeconds). */
+  undoSendSeconds: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 60,
+  notifications: (v) =>
+    isPlainObject(v) &&
+    (['enabled', 'sound', 'focusedOnly'] as const).every((k) => v[k] === undefined || typeof v[k] === 'boolean'),
   shortcuts: (v) =>
     typeof v === 'boolean' ||
     (isPlainObject(v) &&
       Object.keys(v).length <= 100 &&
       Object.entries(v).every(([k, b]) => k.length <= 50 && typeof b === 'string' && b.length <= 30)),
+  density: (v) => v === 'comfortable' || v === 'cozy' || v === 'compact',
+  readingPane: (v) => v === 'right' || v === 'bottom' || v === 'off',
+  conversationView: (v) => typeof v === 'boolean',
+  focusedInbox: (v) => typeof v === 'boolean',
+  signature: (v) => typeof v === 'string' && v.length <= 10_000,
+  signatureEnabled: (v) => typeof v === 'boolean',
+  autoReply: (v) =>
+    isPlainObject(v) &&
+    Object.keys(v).every((k) => AUTO_REPLY_KEYS.has(k)) &&
+    typeof v.enabled === 'boolean' &&
+    isOptionalIso(v.start) &&
+    isOptionalIso(v.end) &&
+    typeof v.internalMessage === 'string' &&
+    v.internalMessage.length <= 10_000 &&
+    typeof v.externalMessage === 'string' &&
+    v.externalMessage.length <= 10_000 &&
+    (v.externalAudience === 'none' || v.externalAudience === 'contacts' || v.externalAudience === 'all'),
+  swipeLeft: (v) => isSwipeAction(v),
+  swipeRight: (v) => isSwipeAction(v),
+  dnd: (v) =>
+    isPlainObject(v) &&
+    Object.keys(v).every((k) => k === 'enabled' || k === 'until') &&
+    typeof v.enabled === 'boolean' &&
+    isOptionalIso(v.until),
+  calendar: (v) =>
+    isPlainObject(v) &&
+    Object.keys(v).every((k) => CALENDAR_KEYS.has(k)) &&
+    typeof v.weekStart === 'number' &&
+    Number.isInteger(v.weekStart) &&
+    v.weekStart >= 0 &&
+    v.weekStart <= 6 &&
+    Array.isArray(v.workDays) &&
+    v.workDays.length <= 7 &&
+    v.workDays.every((d) => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6) &&
+    isClockTime(v.workStart) &&
+    isClockTime(v.workEnd) &&
+    (v.defaultView === 'day' || v.defaultView === 'workweek' || v.defaultView === 'week' || v.defaultView === 'month') &&
+    (v.timeZone === undefined || v.timeZone === null || isTimeZone(v.timeZone)),
+  peopleNameOrder: (v) => v === 'first' || v === 'last',
 };
 
 function cloneDefaults(): UserPrefs {
@@ -381,6 +528,14 @@ export class UserDataStore {
     this.clock = options.now ?? (() => new Date());
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA_SQL);
+    this.migrateLabelColumns();
+  }
+
+  /** Adds the nested-folder columns to databases created before they existed. Never drops data. */
+  private migrateLabelColumns(): void {
+    const cols = (this.db.prepare('PRAGMA table_info(ud_labels)').all() as Row[]).map((c) => String(c['name']));
+    if (!cols.includes('parent_id')) this.db.exec('ALTER TABLE ud_labels ADD COLUMN parent_id TEXT');
+    if (!cols.includes('favorite')) this.db.exec('ALTER TABLE ud_labels ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0');
   }
 
   close(): void {
@@ -401,29 +556,41 @@ export class UserDataStore {
     return rows.map(toLabel);
   }
 
-  createLabel(ownerId: string, input: { name: string; color?: string | null }): Label {
+  createLabel(
+    ownerId: string,
+    input: { name: string; color?: string | null; parentId?: string | null; favorite?: boolean },
+  ): Label {
     requireOwner(ownerId);
     if (!isPlainObject(input)) throw invalid('label input must be an object');
     const name = requireText(input.name, 'name', 100);
     const color = optionalText(input.color, 'color', 64);
+    const parentId = this.parseParentId(input.parentId);
+    const favorite = this.parseFavorite(input.favorite) ?? false;
     const key = name.toLowerCase();
     this.assertLabelNameFree(ownerId, key, null);
+    // A brand-new label has no children, so only the depth of the chosen parent chain matters.
+    this.assertParentValid(ownerId, null, parentId);
     const id = randomUUID();
     const now = this.nowIso();
     try {
       this.db
         .prepare(
-          'INSERT INTO ud_labels (id, owner_id, name, name_key, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          `INSERT INTO ud_labels (id, owner_id, name, name_key, color, parent_id, favorite, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, ownerId, name, key, color, now, now);
+        .run(id, ownerId, name, key, color, parentId, favorite ? 1 : 0, now, now);
     } catch (error) {
       if (isUniqueViolation(error)) throw labelExists(name);
       throw error;
     }
-    return { id, ownerId, name, color, createdAt: now, updatedAt: now };
+    return { id, ownerId, name, color, parentId, favorite, createdAt: now, updatedAt: now };
   }
 
-  updateLabel(ownerId: string, id: string, patch: { name?: string; color?: string | null }): Label {
+  updateLabel(
+    ownerId: string,
+    id: string,
+    patch: { name?: string; color?: string | null; parentId?: string | null; favorite?: boolean },
+  ): Label {
     requireOwner(ownerId);
     if (!isPlainObject(patch)) throw invalid('label patch must be an object');
     const row = this.db.prepare('SELECT * FROM ud_labels WHERE id = ? AND owner_id = ?').get(id, ownerId) as
@@ -433,24 +600,147 @@ export class UserDataStore {
     const current = toLabel(row);
     const name = patch.name === undefined ? current.name : requireText(patch.name, 'name', 100);
     const color = patch.color === undefined ? current.color : optionalText(patch.color, 'color', 64);
+    const parentId = patch.parentId === undefined ? current.parentId : this.parseParentId(patch.parentId);
+    const favorite = this.parseFavorite(patch.favorite) ?? current.favorite;
     const key = name.toLowerCase();
     this.assertLabelNameFree(ownerId, key, id);
+    if (parentId !== current.parentId) this.assertParentValid(ownerId, id, parentId);
     const now = this.nowIso();
     try {
       this.db
-        .prepare('UPDATE ud_labels SET name = ?, name_key = ?, color = ?, updated_at = ? WHERE id = ? AND owner_id = ?')
-        .run(name, key, color, now, id, ownerId);
+        .prepare(
+          `UPDATE ud_labels SET name = ?, name_key = ?, color = ?, parent_id = ?, favorite = ?, updated_at = ?
+           WHERE id = ? AND owner_id = ?`,
+        )
+        .run(name, key, color, parentId, favorite ? 1 : 0, now, id, ownerId);
     } catch (error) {
       if (isUniqueViolation(error)) throw labelExists(name);
       throw error;
     }
-    return { ...current, name, color, updatedAt: now };
+    return { ...current, name, color, parentId, favorite, updatedAt: now };
   }
 
+  /** Deletes the label and every descendant. Returns false when the label does not exist. */
   deleteLabel(ownerId: string, id: string): boolean {
+    return this.deleteLabelCascade(ownerId, id) !== null;
+  }
+
+  /** Like `deleteLabel` but returns the ids removed (the label plus descendants), or null if not found. */
+  deleteLabelCascade(ownerId: string, id: string): string[] | null {
     requireOwner(ownerId);
-    const result = this.db.prepare('DELETE FROM ud_labels WHERE id = ? AND owner_id = ?').run(id, ownerId);
-    return Number(result.changes) > 0;
+    const exists = this.db.prepare('SELECT 1 AS hit FROM ud_labels WHERE id = ? AND owner_id = ?').get(id, ownerId);
+    if (!exists) return null;
+    const rows = this.db.prepare('SELECT id, parent_id FROM ud_labels WHERE owner_id = ?').all(ownerId) as Row[];
+    const children = new Map<string, string[]>();
+    for (const r of rows) {
+      const parent = strOrNull(r, 'parent_id');
+      if (parent === null) continue;
+      const list = children.get(parent) ?? [];
+      list.push(str(r, 'id'));
+      children.set(parent, list);
+    }
+    const doomed: string[] = [];
+    const stack = [id];
+    const seen = new Set<string>();
+    while (stack.length > 0) {
+      const next = stack.pop() as string;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      doomed.push(next);
+      for (const child of children.get(next) ?? []) stack.push(child);
+    }
+    const del = this.db.prepare('DELETE FROM ud_labels WHERE id = ? AND owner_id = ?');
+    this.db.exec('BEGIN');
+    try {
+      for (const labelId of doomed) del.run(labelId, ownerId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    return doomed;
+  }
+
+  private parseParentId(value: unknown): string | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string' || value.trim().length === 0) throw invalid('parentId must be a label id or null');
+    return value;
+  }
+
+  private parseFavorite(value: unknown): boolean | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'boolean') throw invalid('favorite must be a boolean');
+    return value;
+  }
+
+  /**
+   * Checks that `labelId` (null for a label being created) may sit under `parentId`: the parent must exist,
+   * must not be the label or one of its descendants (cycle), and the resulting tree must stay within
+   * MAX_LABEL_DEPTH levels, counting the label's own subtree.
+   */
+  private assertParentValid(ownerId: string, labelId: string | null, parentId: string | null): void {
+    if (parentId === null) return;
+    const rows = this.db.prepare('SELECT id, parent_id FROM ud_labels WHERE owner_id = ?').all(ownerId) as Row[];
+    const parentOf = new Map<string, string | null>();
+    const childrenOf = new Map<string, string[]>();
+    for (const r of rows) {
+      const lid = str(r, 'id');
+      const pid = strOrNull(r, 'parent_id');
+      parentOf.set(lid, pid);
+      if (pid !== null) childrenOf.set(pid, [...(childrenOf.get(pid) ?? []), lid]);
+    }
+    if (!parentOf.has(parentId)) throw invalid('parentId does not refer to an existing label');
+    if (labelId !== null && parentId === labelId) throw invalid('a label cannot be its own parent');
+    // Depth of the parent chain (the parent itself is level 1); a cycle shows up as revisiting a node.
+    let parentDepth = 0;
+    const visited = new Set<string>();
+    let cursor: string | null = parentId;
+    while (cursor !== null) {
+      if (cursor === labelId) throw invalid('parentId would create a cycle');
+      if (visited.has(cursor)) throw invalid('parentId would create a cycle');
+      visited.add(cursor);
+      parentDepth += 1;
+      cursor = parentOf.get(cursor) ?? null;
+    }
+    // Height of the subtree being moved (the label itself counts as 1).
+    const height = (node: string, guard: Set<string>): number => {
+      if (guard.has(node)) return 0;
+      guard.add(node);
+      let best = 0;
+      for (const child of childrenOf.get(node) ?? []) best = Math.max(best, height(child, guard));
+      return best + 1;
+    };
+    const subtree = labelId === null ? 1 : height(labelId, new Set());
+    if (parentDepth + subtree > MAX_LABEL_DEPTH) {
+      throw invalid(`labels can be nested at most ${MAX_LABEL_DEPTH} levels deep`);
+    }
+  }
+
+  // ---- Auto-reply rate limit ---------------------------------------------
+
+  /**
+   * Atomically claims the right to auto-reply to `sender` for this owner. Returns true (and records the
+   * send) when no auto-reply went to that sender in the last 4 days, false otherwise.
+   */
+  claimAutoReply(ownerId: string, sender: string): boolean {
+    requireOwner(ownerId);
+    const key = String(sender).trim().toLowerCase();
+    if (!key) return false;
+    const now = this.clock();
+    const row = this.db
+      .prepare('SELECT replied_at FROM ud_autoreply_log WHERE owner_id = ? AND sender = ?')
+      .get(ownerId, key) as Row | undefined;
+    if (row) {
+      const last = new Date(str(row, 'replied_at')).getTime();
+      if (!Number.isNaN(last) && now.getTime() - last < AUTO_REPLY_INTERVAL_MS) return false;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO ud_autoreply_log (owner_id, sender, replied_at) VALUES (?, ?, ?)
+         ON CONFLICT (owner_id, sender) DO UPDATE SET replied_at = excluded.replied_at`,
+      )
+      .run(ownerId, key, now.toISOString());
+    return true;
   }
 
   private assertLabelNameFree(ownerId: string, key: string, exceptId: string | null): void {
@@ -829,6 +1119,8 @@ function toLabel(r: Row): Label {
     ownerId: str(r, 'owner_id'),
     name: str(r, 'name'),
     color: strOrNull(r, 'color'),
+    parentId: strOrNull(r, 'parent_id'),
+    favorite: Number(r['favorite'] ?? 0) === 1,
     createdAt: str(r, 'created_at'),
     updatedAt: str(r, 'updated_at'),
   };

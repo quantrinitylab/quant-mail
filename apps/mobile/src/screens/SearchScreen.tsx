@@ -257,7 +257,7 @@ export const SearchScreen: React.FC = () => {
         {person.name ? (
           <Text style={styles.avatarText}>{initialsFor(person.name)}</Text>
         ) : (
-          <User size={16} color="#FFFFFF" />
+          <User size={16} color={colors.headerText} />
         )}
       </View>
       <View style={styles.rowBody}>
@@ -294,6 +294,9 @@ export const SearchScreen: React.FC = () => {
       accessibilityRole="button"
     >
       <View style={styles.unreadDotSlot}>{thread.unread ? <View style={styles.unreadDot} /> : null}</View>
+      <View style={[styles.threadAvatar, { backgroundColor: avatarColor(threadSenderName(thread) || thread.threadId) }]}>
+        <Text style={styles.avatarText}>{initialsFor(threadSenderName(thread) || '?')}</Text>
+      </View>
       <View style={styles.rowBody}>
         <View style={styles.threadHeaderRow}>
           <Text style={[styles.senderText, thread.unread ? styles.unreadText : null]} numberOfLines={1}>
@@ -365,7 +368,7 @@ export const SearchScreen: React.FC = () => {
     if (awaitingDebounce || status === 'loading') {
       return (
         <View style={styles.centerBox}>
-          <ActivityIndicator size="small" color={colors.accent} />
+          <ActivityIndicator size="small" color={colors.brand} />
           <Text style={styles.metaText}>Searching…</Text>
         </View>
       );
@@ -428,15 +431,16 @@ export const SearchScreen: React.FC = () => {
   const showCancel = focused || query.length > 0;
 
   return (
-    <View style={[styles.container, { paddingTop: insets.top }]}>
+    <View style={styles.container}>
+      <View style={[styles.header, { paddingTop: insets.top }]}>
       <View style={styles.headerRow}>
         <View style={styles.inputWrapper}>
-          <Search size={18} color={colors.muted} />
+          <Search size={18} color={colors.headerTextSecondary} />
           <TextInput
             ref={inputRef}
             style={styles.input}
-            placeholder="Search emails"
-            placeholderTextColor={colors.muted}
+            placeholder="Search mail"
+            placeholderTextColor={colors.headerTextSecondary}
             value={query}
             onChangeText={setQuery}
             onFocus={() => setFocused(true)}
@@ -449,7 +453,7 @@ export const SearchScreen: React.FC = () => {
           />
           {query.length > 0 ? (
             <TouchableOpacity onPress={clearQuery} hitSlop={8} accessibilityLabel="Clear search">
-              <XCircle size={18} color={colors.muted} />
+              <XCircle size={18} color={colors.headerTextSecondary} />
             </TouchableOpacity>
           ) : null}
         </View>
@@ -458,6 +462,7 @@ export const SearchScreen: React.FC = () => {
             <Text style={styles.cancelText}>Cancel</Text>
           </TouchableOpacity>
         ) : null}
+      </View>
       </View>
 
       <View style={styles.chips}>
@@ -475,7 +480,7 @@ export const SearchScreen: React.FC = () => {
           accessibilityRole="button"
           accessibilityState={{ selected: filters.hasAttachment }}
         >
-          <Paperclip size={12} color={filters.hasAttachment ? colors.accent : colors.textSecondary} />
+          <Paperclip size={12} color={filters.hasAttachment ? colors.brand : colors.textSecondary} />
           <Text style={[styles.chipText, filters.hasAttachment ? styles.chipTextActive : null]}>Attachments</Text>
         </TouchableOpacity>
       </View>
@@ -490,6 +495,9 @@ const useStyles = makeStyles((c) => ({
     flex: 1,
     backgroundColor: c.background,
   },
+  header: {
+    backgroundColor: c.headerBackground,
+  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -502,26 +510,29 @@ const useStyles = makeStyles((c) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: c.surface,
-    borderRadius: radii.lg,
+    backgroundColor: c.headerChip,
+    borderRadius: radii.full,
     paddingHorizontal: spacing.md,
     height: 40,
   },
   input: {
     flex: 1,
-    color: c.text,
+    color: c.headerText,
     fontSize: typography.fontSizes.base,
     paddingVertical: 0,
   },
   cancelText: {
-    color: c.accent,
+    color: c.headerText,
     fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.medium,
   },
   chips: {
     flexDirection: 'row',
     gap: spacing.sm,
     paddingHorizontal: spacing.base,
-    paddingBottom: spacing.sm,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: c.borderSubtle,
   },
   chip: {
     flexDirection: 'row',
@@ -581,9 +592,16 @@ const useStyles = makeStyles((c) => ({
     justifyContent: 'center',
   },
   avatarText: {
-    color: '#FFFFFF',
+    color: c.headerText,
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.semibold,
+  },
+  threadAvatar: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   personName: {
     color: c.text,

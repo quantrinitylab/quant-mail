@@ -27,7 +27,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import {
   MAIL_CATEGORIES,
   ApiError,
@@ -69,16 +69,19 @@ import {
   searchThreadsPage,
   shortcutsEnabled,
   snoozeThreadUntil,
+  updateLabel,
   type Label,
   type LabelColor,
+  type MailDensity,
   type MailPrefs,
   type MailThread,
   type MailView,
   type MoveFolder,
+  type ReadingPanePosition,
   type ThreadFilters,
   type ViewSort,
 } from '@/lib/api-mail';
-import { composeErrorMessage, undoPendingSend } from '@/lib/api-compose';
+import { composeErrorMessage, isUndoWindowClosed, undoPendingSend } from '@/lib/api-compose';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
 import CommandPalette from './CommandPalette';
 import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
@@ -87,11 +90,30 @@ const PAGE_SIZE = 50;
 
 type MailDialog = { kind: 'label' } | { kind: 'view' } | null;
 import AuthFlow from './AuthFlow';
+import AccountSwitcher from './AccountSwitcher';
 import { logout } from '@/lib/api-settings';
 import SettingsModal from './SettingsModal';
 import ThreadView, { type NotifyKind } from './ThreadView';
+import AppRail from './shell/AppRail';
+import MobileTabBar from './shell/MobileTabBar';
+import TopBar from './shell/TopBar';
+import MailRibbon from './shell/MailRibbon';
+import { ComposeIcon } from './shell/icons';
+import CalendarApp from './calendar/CalendarApp';
+import PeopleApp from './people/PeopleApp';
+import FilesApp from './files/FilesApp';
+import { SUITE_MODULES, type SuiteAppProps, type SuiteModule } from '@/lib/app-shell';
 
-type View = 'mail';
+type View = SuiteModule;
+
+const VIEW_STORAGE_KEY = 'quantmail.view';
+const DENSITY_ORDER: readonly MailDensity[] = ['comfortable', 'cozy', 'compact'];
+
+function moduleFromHash(): SuiteModule {
+  if (typeof window === 'undefined') return 'mail';
+  const raw = window.location.hash.replace(/^#\/?/, '').split(/[/?]/)[0].toLowerCase();
+  return (SUITE_MODULES as readonly string[]).includes(raw) ? (raw as SuiteModule) : 'mail';
+}
 
 const FOLDERS = [
   { key: 'INBOX', label: 'Inbox', short: 'inbox', icon: Inbox },
@@ -105,6 +127,8 @@ const FOLDERS = [
 ] as const;
 
 type FolderKey = (typeof FOLDERS)[number]['key'];
+
+const FAVORITE_FOLDERS: readonly FolderKey[] = ['INBOX', 'DRAFTS', 'SENT'];
 
 const CATEGORY_META: Array<{ value: MailCategory; label: string; icon: typeof Mail }> = [
   { value: 'PRIMARY', label: 'Primary', icon: Mail },
@@ -190,7 +214,23 @@ export default function MailApp() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [owner, setOwner] = useState('');
   const [userName, setUserName] = useState('');
-  const [view, setView] = useState<View>('mail');
+  const [view, setViewState] = useState<View>('mail');
+  const [topSearch, setTopSearch] = useState('');
+
+  // The active suite module mirrors location.hash (#mail, #calendar, #people, #files).
+  const setView = useCallback((next: View) => {
+    setViewState(next);
+    if (typeof window !== 'undefined' && moduleFromHash() !== next) {
+      window.history.replaceState(null, '', `#${next}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    setViewState(moduleFromHash());
+    const onHash = () => setViewState(moduleFromHash());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const [folderKey, setFolderKey] = useState<FolderKey>('INBOX');
   const [category, setCategory] = useState<MailCategory | ''>('');
@@ -207,6 +247,10 @@ export default function MailApp() {
   const [views, setViews] = useState<MailView[]>([]);
   const [prefs, setPrefs] = useState<MailPrefs | null>(null);
   const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [density, setDensityState] = useState<MailDensity>('comfortable');
+  const [readingPane, setReadingPaneState] = useState<ReadingPanePosition>('right');
+  const [collapsedLabels, setCollapsedLabels] = useState<Set<string>>(() => new Set());
+  const [labelMenu, setLabelMenu] = useState<{ labelId: string; x: number; y: number } | null>(null);
   const [labelsOpen, setLabelsOpen] = useState(true);
   const [viewsOpen, setViewsOpen] = useState(true);
   const [dialog, setDialog] = useState<MailDialog>(null);
@@ -384,9 +428,61 @@ export default function MailApp() {
       .then((loaded) => {
         setPrefs(loaded);
         setSidebarHidden(Boolean(loaded.sidebarHidden));
+        if (loaded.density) setDensityState(loaded.density);
+        if (loaded.readingPane) setReadingPaneState(loaded.readingPane);
       })
       .catch(() => setPrefs(null));
   }, [identityReady, owner, refreshLabels, refreshViews]);
+
+  // Local view cache so density / reading pane apply before prefs load.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { density?: string; readingPane?: string };
+      if (parsed.density && (DENSITY_ORDER as readonly string[]).includes(parsed.density)) {
+        setDensityState(parsed.density as MailDensity);
+      }
+      if (parsed.readingPane === 'right' || parsed.readingPane === 'bottom' || parsed.readingPane === 'off') {
+        setReadingPaneState(parsed.readingPane);
+      }
+    } catch {
+      /* ignore malformed cache */
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({ density, readingPane }));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [density, readingPane]);
+
+  const saveViewPref = useCallback(
+    (patch: Partial<Pick<MailPrefs, 'density' | 'readingPane'>>) => {
+      putPrefs(patch)
+        .then((saved) => setPrefs(saved))
+        .catch((cause: unknown) => notify(apiErrorMessage(cause, 'Save view preference'), 'error'));
+    },
+    [notify],
+  );
+
+  const changeDensity = useCallback(
+    (next: MailDensity) => {
+      setDensityState(next);
+      saveViewPref({ density: next });
+    },
+    [saveViewPref],
+  );
+
+  const changeReadingPane = useCallback(
+    (next: ReadingPanePosition) => {
+      setReadingPaneState(next);
+      saveViewPref({ readingPane: next });
+    },
+    [saveViewPref],
+  );
 
   const toggleSidebar = useCallback(() => {
     const next = !sidebarHidden;
@@ -443,11 +539,13 @@ export default function MailApp() {
       focus: (focus || viewFilters.focus) || undefined,
       category: (category || viewFilters.category) || undefined,
       q: query || viewFilters.q,
-      flaggedOnly: scoped ? viewFilters.flaggedOnly : flaggedOnly,
+      flaggedOnly: Boolean(listFilters.flagged) || (scoped ? viewFilters.flaggedOnly : flaggedOnly),
       label: labelFilter,
       from: listFilters.from || viewFilters.from,
       unread: listFilters.unread || viewFilters.unread,
       hasAttachment: listFilters.hasAttachment || viewFilters.hasAttachment,
+      pinned: Boolean(listFilters.pinned) || viewFilters.pinned,
+      mentions: Boolean(listFilters.mentions) || viewFilters.mentions,
       accountId: activeAccountId,
       limit: PAGE_SIZE,
       offset: pageOffset,
@@ -615,7 +713,7 @@ export default function MailApp() {
   }, [selectedId]);
 
   const mutateThread = useCallback(
-    async (patch: { unread?: boolean; flagged?: boolean; folder?: MailFolder }, message: string) => {
+    async (patch: { unread?: boolean; flagged?: boolean; pinned?: boolean; folder?: MailFolder }, message: string) => {
       if (!thread) return;
       try {
         const { folder: nextFolder, ...state } = patch;
@@ -624,7 +722,7 @@ export default function MailApp() {
             nextFolder === 'ARCHIVE' || nextFolder === 'TRASH' || nextFolder === 'SPAM' ? nextFolder : 'INBOX';
           await moveThread(thread.threadId, target);
         }
-        if (state.unread !== undefined || state.flagged !== undefined) {
+        if (state.unread !== undefined || state.flagged !== undefined || state.pinned !== undefined) {
           await patchThreadState(thread.threadId, state);
         }
         notify(message, 'ok');
@@ -755,8 +853,51 @@ export default function MailApp() {
 
   const focusSearch = useCallback(() => {
     setView('mail');
-    window.setTimeout(() => document.getElementById('mail-search')?.focus(), 0);
+    window.setTimeout(() => {
+      const top = document.getElementById('qm-top-search');
+      const list = document.getElementById('mail-search');
+      const visible = [top, list].find((node) => node && node.offsetParent !== null);
+      (visible ?? top ?? list)?.focus();
+    }, 0);
+  }, [setView]);
+
+  // Shell search is mail-scoped: SuiteAppProps has no query input for the other modules yet.
+  const submitTopSearch = useCallback(
+    (value: string) => {
+      setQuery(value);
+      if (view !== 'mail') setView('mail');
+    },
+    [setView, view],
+  );
+
+  const handleMailQueryChange = useCallback((value: string) => {
+    setQuery(value);
+    setTopSearch(value);
   }, []);
+
+  const navigateModule = useCallback(
+    (next: SuiteModule, options?: { query?: string }) => {
+      setView(next);
+      setNavDrawerOpen(false);
+      if (options?.query !== undefined && next === 'mail') {
+        setQuery(options.query);
+        setTopSearch(options.query);
+      }
+    },
+    [setView],
+  );
+
+  const toggleNavFromTopBar = useCallback(() => {
+    if (view !== 'mail') {
+      setView('mail');
+      return;
+    }
+    if (window.matchMedia('(min-width: 1024px)').matches) {
+      toggleSidebar();
+    } else {
+      setNavDrawerOpen((open) => !open);
+    }
+  }, [setView, toggleSidebar, view]);
 
   const openComposeReply = useCallback(() => {
     if (!thread) return;
@@ -779,12 +920,10 @@ export default function MailApp() {
   }, []);
 
   const handlePaletteToggleDensity = useCallback(() => {
-    const densities: Array<'compact' | 'cozy' | 'roomy'> = ['compact', 'cozy', 'roomy'];
-    const current = document.documentElement.getAttribute('data-density') || 'cozy';
-    const next = densities[(densities.indexOf(current as 'compact' | 'cozy' | 'roomy') + 1) % densities.length];
-    document.documentElement.setAttribute('data-density', next);
+    const next = DENSITY_ORDER[(DENSITY_ORDER.indexOf(density) + 1) % DENSITY_ORDER.length];
+    changeDensity(next);
     notify(`Density: ${next}`, 'info');
-  }, [notify]);
+  }, [changeDensity, density, notify]);
 
   const handlePaletteMarkAllRead = useCallback(async () => {
     try {
@@ -1093,6 +1232,105 @@ export default function MailApp() {
   );
 
   const avatarLabel = (activeAccount?.displayName || owner).slice(0, 2).toUpperCase();
+
+  // Labels nest by parentId. Orphans (unknown parent) render at the root.
+  const labelChildren = useMemo(() => {
+    const known = new Set(labels.map((entry) => entry.id));
+    const map = new Map<string | null, Label[]>();
+    for (const entry of labels) {
+      const parent = entry.parentId && known.has(entry.parentId) && entry.parentId !== entry.id ? entry.parentId : null;
+      const bucket = map.get(parent) ?? [];
+      bucket.push(entry);
+      map.set(parent, bucket);
+    }
+    return map;
+  }, [labels]);
+
+  const favoriteLabels = useMemo(() => labels.filter((entry) => entry.favorite), [labels]);
+
+  const openLabelMenu = (event: ReactMouseEvent<HTMLElement>, labelId: string) => {
+    event.preventDefault();
+    setLabelMenu({ labelId, x: event.clientX, y: event.clientY });
+  };
+
+  const toggleLabelFavorite = async (entry: Label) => {
+    setLabelMenu(null);
+    const favorite = !entry.favorite;
+    setLabels((current) => current.map((item) => (item.id === entry.id ? { ...item, favorite } : item)));
+    try {
+      await updateLabel(entry.id, { favorite });
+      notify(favorite ? `Added ${entry.name} to Favorites` : `Removed ${entry.name} from Favorites`, 'ok');
+    } catch (cause) {
+      setLabels((current) => current.map((item) => (item.id === entry.id ? { ...item, favorite: !favorite } : item)));
+      notify(apiErrorMessage(cause, 'Favorites update'), 'error');
+    } finally {
+      void refreshLabels();
+    }
+  };
+
+  useEffect(() => {
+    if (!labelMenu) return;
+    const close = () => setLabelMenu(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [labelMenu]);
+
+  const labelMenuEntry = labelMenu ? labels.find((entry) => entry.id === labelMenu.labelId) ?? null : null;
+
+  const toggleLabelCollapsed = (labelId: string) =>
+    setCollapsedLabels((current) => {
+      const next = new Set(current);
+      if (next.has(labelId)) next.delete(labelId);
+      else next.add(labelId);
+      return next;
+    });
+
+  const renderLabelBranch = (parentId: string | null, depth: number, seen: Set<string> = new Set()): ReactNode =>
+    (labelChildren.get(parentId) ?? []).map((entry) => {
+      if (seen.has(entry.id)) return null;
+      const trail = new Set(seen).add(entry.id);
+      const children = labelChildren.get(entry.id) ?? [];
+      const collapsed = collapsedLabels.has(entry.id);
+      return (
+        <div key={entry.id} className="nav-tree-node" role="none">
+          <div className="nav-tree-row" style={{ paddingInlineStart: `${depth * 14}px` }}>
+            {children.length > 0 ? (
+              <button
+                type="button"
+                className="nav-tree-toggle"
+                aria-expanded={!collapsed}
+                aria-label={`${collapsed ? 'Expand' : 'Collapse'} ${entry.name}`}
+                onClick={() => toggleLabelCollapsed(entry.id)}
+              >
+                <ChevronDown size={11} aria-hidden />
+              </button>
+            ) : (
+              <span className="nav-tree-spacer" aria-hidden />
+            )}
+            <button
+              type="button"
+              className="nav-item"
+              aria-current={activeLabelId === entry.id}
+              onClick={() => selectLabel(entry.id)}
+              onContextMenu={(event) => openLabelMenu(event, entry.id)}
+            >
+              <span className="label-dot" style={{ background: labelColorVar(entry.color) }} aria-hidden />
+              <span>{entry.name}</span>
+            </button>
+          </div>
+          {children.length > 0 && !collapsed ? renderLabelBranch(entry.id, depth + 1, trail) : null}
+        </div>
+      );
+    });
   const listTitle = activeLabel
     ? activeLabel.name
     : activeView
@@ -1168,10 +1406,71 @@ export default function MailApp() {
     return <AuthFlow onAuthenticated={handleAuthenticated} notice={authNotice} />;
   }
 
+  const suiteProps: SuiteAppProps = {
+    ownerEmail: activeAccount?.email || defaultFrom,
+    userName: userName || activeAccount?.displayName || undefined,
+    onCompose: (prefill) => openCompose(prefill),
+    onNotify: (message, kind) => notify(message, kind ?? 'info'),
+    onNavigate: navigateModule,
+  };
+  const paneClass = view === 'mail' ? ` rp-${readingPane}` : '';
+
   return (
+    <div className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`} data-module={view}>
+      <TopBar
+        module={view}
+        userName={userName || activeAccount?.displayName || ''}
+        email={activeAccount?.email || defaultFrom}
+        avatarLabel={avatarLabel}
+        searchValue={topSearch}
+        onSearchChange={setTopSearch}
+        onSearchSubmit={submitTopSearch}
+        onToggleNav={toggleNavFromTopBar}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenNotifications={() =>
+          notify(
+            counts.inboxUnread > 0
+              ? `${counts.inboxUnread} unread message${counts.inboxUnread === 1 ? '' : 's'} in Inbox`
+              : 'You are all caught up.',
+            'info',
+          )
+        }
+        onSignOut={() => void signOut()}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onSelectModule={(next) => navigateModule(next)}
+        accountSlot={
+          <AccountSwitcher
+            compact
+            onAccountChange={(accountId) => {
+              setActiveAccount(accountId);
+              setSelectedId(null);
+              setThread(null);
+              setReaderOpen(false);
+              const account = accounts.find((entry) => entry.accountId === accountId);
+              notify(account ? `Switched to ${account.email}` : 'Showing all mail', 'info');
+            }}
+            onAddAccount={() => setConnectOpen(true)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onSignOut={() => {
+              // AccountSwitcher already called logout(); only reset local state here.
+              resetMailboxState();
+              setAuthNotice(null);
+              setAuthState('anon');
+            }}
+          />
+        }
+      />
+      <div className="qm-suite-body">
+        <AppRail active={view} onSelect={(next) => navigateModule(next)} badges={{ mail: counts.inboxUnread }} />
+        <main className="qm-suite-main">
+          {view === 'calendar' ? <CalendarApp {...suiteProps} /> : null}
+          {view === 'people' ? <PeopleApp {...suiteProps} /> : null}
+          {view === 'files' ? <FilesApp {...suiteProps} /> : null}
     <div
-      className={`app${readerOpen ? ' reader-open' : ''}${sidebarHidden ? ' nav-hidden' : ''}${navDrawerOpen ? ' nav-drawer-open' : ''}`}
+      className={`app${paneClass}${readerOpen ? ' reader-open' : ''}${sidebarHidden ? ' nav-hidden' : ''}${navDrawerOpen ? ' nav-drawer-open' : ''}`}
       data-view={view}
+      data-density={density}
+      hidden={view !== 'mail'}
     >
       {navDrawerOpen ? (
         <div className="nav-scrim" onClick={() => setNavDrawerOpen(false)} aria-hidden />
@@ -1277,8 +1576,44 @@ export default function MailApp() {
             if ((event.target as HTMLElement).closest('.nav-item')) setNavDrawerOpen(false);
           }}
         >
+          <div className="nav-section nav-favorites">
+            <div className="nav-label">Favorites</div>
+            {FAVORITE_FOLDERS.map((key) => {
+              const item = FOLDERS.find((entry) => entry.key === key);
+              if (!item) return null;
+              const Icon = item.icon;
+              const count = key === 'INBOX' ? counts.inboxUnread : 0;
+              return (
+                <button
+                  key={`fav-${key}`}
+                  type="button"
+                  className="nav-item"
+                  aria-current={folderKey === key && !activeLabelId && !activeViewId && !category}
+                  onClick={() => selectFolder(key)}
+                >
+                  <Icon size={15} aria-hidden />
+                  <span>{item.label}</span>
+                  {count > 0 ? <span className="nav-count strong">{count}</span> : null}
+                </button>
+              );
+            })}
+            {favoriteLabels.map((entry) => (
+              <button
+                key={`fav-label-${entry.id}`}
+                type="button"
+                className="nav-item"
+                aria-current={activeLabelId === entry.id}
+                onClick={() => selectLabel(entry.id)}
+                onContextMenu={(event) => openLabelMenu(event, entry.id)}
+              >
+                <span className="label-dot" style={{ background: labelColorVar(entry.color) }} aria-hidden />
+                <span>{entry.name}</span>
+              </button>
+            ))}
+          </div>
+
           <div className="nav-section">
-            <div className="nav-label">Mailbox</div>
+            <div className="nav-label">Folders</div>
             {FOLDERS.map((item) => {
               const Icon = item.icon;
               const active = folderKey === item.key;
@@ -1348,18 +1683,7 @@ export default function MailApp() {
               labels.length === 0 ? (
                 <div className="nav-empty">No labels yet</div>
               ) : (
-                labels.map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    className="nav-item"
-                    aria-current={activeLabelId === entry.id}
-                    onClick={() => selectLabel(entry.id)}
-                  >
-                    <span className="label-dot" style={{ background: labelColorVar(entry.color) }} aria-hidden />
-                    <span>{entry.name}</span>
-                  </button>
-                ))
+                renderLabelBranch(null, 0)
               )
             ) : null}
           </div>
@@ -1444,19 +1768,38 @@ export default function MailApp() {
       ) : null}
 
       {view === 'mail' ? (
-        <button
-          type="button"
-          className="m-fab"
-          onClick={() => openCompose(null)}
-          aria-label="Compose"
-        >
-          <Plus size={20} aria-hidden />
-          <span>New mail</span>
-        </button>
-      ) : null}
-
-      {view === 'mail' ? (
         <>
+          <MailRibbon
+            hasThread={Boolean(thread)}
+            unread={Boolean(thread?.unread)}
+            flagged={Boolean(thread?.flagged)}
+            pinned={Boolean(thread?.pinned)}
+            onNewMail={() => openCompose(null)}
+            onNewEvent={() => navigateModule('calendar')}
+            onNewContact={() => navigateModule('people')}
+            onDelete={deleteCurrent}
+            onArchive={archiveCurrent}
+            onReport={() => void mutateThread({ folder: 'SPAM' }, 'Reported as junk')}
+            onMove={(folder) => void mutateThread({ folder }, `Moved to ${folder.toLowerCase()}`)}
+            onToggleFlag={() =>
+              void mutateThread({ flagged: !thread?.flagged }, thread?.flagged ? 'Flag removed' : 'Flagged')
+            }
+            onToggleRead={() =>
+              void mutateThread({ unread: !thread?.unread }, thread?.unread ? 'Marked as read' : 'Marked as unread')
+            }
+            onTogglePin={() => void mutateThread({ pinned: !thread?.pinned }, thread?.pinned ? 'Unpinned' : 'Pinned')}
+            onSnooze={(minutes) => void snoozeCurrent(minutes)}
+            categories={CATEGORY_META}
+            onCategorize={(next) => void changeCategory(next)}
+            filters={listFilters}
+            onFiltersChange={setListFilters}
+            density={density}
+            onDensityChange={changeDensity}
+            readingPane={readingPane}
+            onReadingPaneChange={changeReadingPane}
+            navHidden={sidebarHidden}
+            onToggleNav={toggleSidebar}
+          />
           <MailList
             title={listTitle}
             subtitle={listSubtitle}
@@ -1466,7 +1809,7 @@ export default function MailApp() {
             query={query}
             focus={focus}
             selectedId={selectedId}
-            onQueryChange={setQuery}
+            onQueryChange={handleMailQueryChange}
             onFocusChange={setFocus}
             onSelect={(item) => void openThread(item)}
             onRefresh={reloadAll}
@@ -1516,6 +1859,42 @@ export default function MailApp() {
           />
         </>
       ) : null}
+    </div>
+        </main>
+      </div>
+
+      {labelMenu && labelMenuEntry ? (
+        <div
+          className="qm-ctx-menu"
+          role="menu"
+          aria-label={`${labelMenuEntry.name} options`}
+          style={{ left: Math.min(labelMenu.x, window.innerWidth - 220), top: Math.min(labelMenu.y, window.innerHeight - 120) }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <button type="button" role="menuitem" className="qm-ctx-item" onClick={() => void toggleLabelFavorite(labelMenuEntry)}>
+            {labelMenuEntry.favorite ? 'Remove from Favorites' : 'Add to Favorites'}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="qm-ctx-item"
+            onClick={() => {
+              setLabelMenu(null);
+              selectLabel(labelMenuEntry.id);
+            }}
+          >
+            Open
+          </button>
+        </div>
+      ) : null}
+
+      {view === 'mail' && !readerOpen ? (
+        <button type="button" className="qm-fab" onClick={() => openCompose(null)} aria-label="New mail" title="New mail">
+          <ComposeIcon size={22} />
+        </button>
+      ) : null}
+
+      <MobileTabBar active={view} onSelect={(next) => navigateModule(next)} badges={{ mail: counts.inboxUnread }} />
 
       <ComposeModal
         open={composeOpen}
@@ -1536,7 +1915,11 @@ export default function MailApp() {
                     openCompose(undo.restore);
                     notify('Send cancelled. Your message is back in the editor.', 'ok');
                   } catch (cause) {
-                    notify(composeErrorMessage(cause, 'Too late to undo. The message was sent.'), 'error');
+                    if (isUndoWindowClosed(cause)) {
+                      notify('Too late to undo', 'error');
+                    } else {
+                      notify(composeErrorMessage(cause, 'Undo failed. The message may have been sent.'), 'error');
+                    }
                   } finally {
                     reloadAll();
                   }
@@ -1599,6 +1982,9 @@ export default function MailApp() {
             from: listFilters.from || undefined,
             unread: listFilters.unread || undefined,
             hasAttachment: listFilters.hasAttachment || undefined,
+            flaggedOnly: listFilters.flagged || undefined,
+            pinned: listFilters.pinned || undefined,
+            mentions: listFilters.mentions || undefined,
             category: category || undefined,
             focus: focus || undefined,
           }}

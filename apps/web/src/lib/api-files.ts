@@ -1,0 +1,166 @@
+/**
+ * Files (attachments across mail) API helpers. Owned by the web people/files workstream.
+ * Listing uses `request`; file bytes need the bearer token, so they are fetched as blobs.
+ */
+import { ApiError, apiBase, getSessionToken, request } from './api';
+
+export type FileKind =
+  | 'image'
+  | 'pdf'
+  | 'document'
+  | 'spreadsheet'
+  | 'presentation'
+  | 'archive'
+  | 'other';
+
+export type FileDirection = 'received' | 'sent';
+export type FileSort = 'date' | 'name' | 'size';
+export type FileOrder = 'asc' | 'desc';
+
+export interface FileItem {
+  id: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  kind: FileKind;
+  threadId: string;
+  messageId: string;
+  subject: string;
+  from: { name?: string; address: string };
+  date: string;
+  direction: FileDirection;
+  hasContent: boolean;
+}
+
+export interface ListFilesParams {
+  q?: string;
+  kind?: FileKind;
+  direction?: FileDirection;
+  sort?: FileSort;
+  order?: FileOrder;
+  limit?: number;
+  offset?: number;
+}
+
+export interface FilesPage {
+  files: FileItem[];
+  total: number;
+}
+
+export const FILES_PAGE_SIZE = 50;
+
+/** Content types the preview pane may render. Everything else is download-only. */
+const PREVIEW_TYPES: Record<string, 'image' | 'pdf'> = {
+  'image/png': 'image',
+  'image/jpeg': 'image',
+  'image/gif': 'image',
+  'image/webp': 'image',
+  'application/pdf': 'pdf',
+};
+
+export function previewKind(file: Pick<FileItem, 'contentType'>): 'image' | 'pdf' | null {
+  const type = file.contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return PREVIEW_TYPES[type] ?? null;
+}
+
+export function filesErrorMessage(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    if (cause.status === 404 && cause.code === 'CONTENT_UNAVAILABLE') {
+      return 'The content of this file is not available.';
+    }
+    if (cause.status === 404 || cause.status === 501) {
+      return 'This service is not available yet. Try again in a moment.';
+    }
+    if (cause.status === 0) return 'Cannot reach QuantMail. Check your connection.';
+    return cause.message;
+  }
+  return cause instanceof Error ? cause.message : 'Something went wrong.';
+}
+
+export async function listFiles(params: ListFilesParams = {}): Promise<FilesPage> {
+  const query = new URLSearchParams();
+  if (params.q && params.q.trim()) query.set('q', params.q.trim());
+  if (params.kind) query.set('kind', params.kind);
+  if (params.direction) query.set('direction', params.direction);
+  query.set('sort', params.sort ?? 'date');
+  query.set('order', params.order ?? 'desc');
+  query.set('limit', String(params.limit ?? FILES_PAGE_SIZE));
+  query.set('offset', String(params.offset ?? 0));
+  const data = await request<Partial<FilesPage>>(`/v1/files?${query.toString()}`);
+  const files = data?.files ?? [];
+  return { files, total: data?.total ?? files.length };
+}
+
+/**
+ * Fetches file bytes with auth. The blob type is forced to a known-safe preview type
+ * or application/octet-stream, so a hostile content type can never render as HTML.
+ */
+export async function fetchFileBlob(file: FileItem, download = false): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const token = getSessionToken();
+  if (token) headers['authorization'] = `Bearer ${token}`;
+  const suffix = download ? '?download=1' : '';
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase()}/v1/files/${encodeURIComponent(file.id)}/content${suffix}`, {
+      headers,
+      cache: 'no-store',
+    });
+  } catch (cause) {
+    throw new ApiError(cause instanceof Error ? cause.message : 'Network unreachable', 0, 'NETWORK_ERROR');
+  }
+  if (!response.ok) {
+    let message = `Request failed with status ${response.status}`;
+    let code = 'REQUEST_FAILED';
+    try {
+      const envelope = (await response.json()) as { error?: { code?: string; message?: string } };
+      message = envelope.error?.message ?? message;
+      code = envelope.error?.code ?? code;
+    } catch {
+      /* body was not JSON */
+    }
+    throw new ApiError(message, response.status, code);
+  }
+  const bytes = await response.arrayBuffer();
+  const declared = file.contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  const type = PREVIEW_TYPES[declared] ? declared : 'application/octet-stream';
+  return new Blob([bytes], { type });
+}
+
+export async function downloadFile(file: FileItem): Promise<void> {
+  const blob = await fetchFileBlob(file, true);
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = file.filename || 'download';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** Base64 (no data: prefix) of a blob, for compose attachments. */
+export function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result !== 'string') {
+        reject(new Error('Could not read the file.'));
+        return;
+      }
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Could not read the file.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}

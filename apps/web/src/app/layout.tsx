@@ -2,9 +2,13 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import '../styles/mail.css';
 import '../styles/thread.css';
+import '../styles/shell.css';
 import '../styles/compose.css';
 import '../styles/settings.css';
 import '../styles/auth.css';
+import '../styles/calendar.css';
+import '../styles/people.css';
+import '../styles/files.css';
 
 export const metadata: Metadata = {
   title: 'QuantMail',

@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * Outlook-style sign-in and account creation (DESIGN.md section 3).
+ * QuantMail sign-in and account creation (DESIGN.md section 3).
  * One question per page. A session exists only after the server returns a
  * real token from /v1/auth/login or /v1/auth/signup/complete; this screen
  * cannot be dismissed without one.
@@ -166,9 +166,16 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       const email = recoveryEmail.trim().toLowerCase();
       if (!isValidEmail(email)) throw new FlowError('Enter a valid email address.');
       if (email.endsWith(`@${QUANT_DOMAIN}`)) {
-        throw new FlowError('Use an email you can already read, such as Gmail or Outlook.');
+        throw new FlowError('Use an email you can already read, such as your Gmail address.');
       }
-      await startSignup(email);
+      try {
+        await startSignup(email);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'USER_EXISTS') {
+          throw new FlowError('An account already uses that recovery email. Sign in instead, or use a different email.');
+        }
+        throw err;
+      }
       setCode('');
       setResendIn(RESEND_SECONDS);
       if (step !== 'su-code') go('su-code');

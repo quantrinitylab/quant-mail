@@ -92,6 +92,8 @@ export interface MailThreadSummary {
   focus: InboxFocus;
   unread: boolean;
   flagged: boolean;
+  pinned?: boolean;
+  importance?: 'low' | 'normal' | 'high';
   messageCount: number;
   lastMessageAt: string;
   snoozedUntil?: string | null;
@@ -589,6 +591,7 @@ export async function getThread(threadId: string): Promise<MailThreadSummary | n
 export interface ThreadPatch {
   unread?: boolean;
   flagged?: boolean;
+  pinned?: boolean;
   folder?: MailFolder;
 }
 

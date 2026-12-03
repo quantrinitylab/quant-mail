@@ -487,7 +487,8 @@
     font-weight: 700;
   }
 
-  .thread-row {
+  /* Single-line rows only when the reading pane is off (list spans the full width). */
+  .app.rp-off .thread-row {
     grid-template-columns: 18px 200px fit-content(55%) minmax(0, 1fr) auto auto 22px;
     grid-template-rows: 38px;
     align-items: center;
@@ -495,44 +496,44 @@
     row-gap: 0;
     padding: 0 14px 0 16px;
   }
-  .thread-row > *,
-  .thread-row .thread-top > *,
-  .thread-row .thread-subject-row > *,
-  .thread-row .thread-body > * {
+  .app.rp-off .thread-row > *,
+  .app.rp-off .thread-row .thread-top > *,
+  .app.rp-off .thread-row .thread-subject-row > *,
+  .app.rp-off .thread-row .thread-body > * {
     grid-row: 1;
   }
-  .thread-row .thread-body,
-  .thread-row .thread-top,
-  .thread-row .thread-subject-row {
+  .app.rp-off .thread-row .thread-body,
+  .app.rp-off .thread-row .thread-top,
+  .app.rp-off .thread-row .thread-subject-row {
     display: contents;
   }
-  .thread-row .thread-avatar,
-  .thread-row .participant-pill,
-  .thread-row .security-icon,
-  .thread-row .thread-bottom .cat-chip {
+  .app.rp-off .thread-row .thread-avatar,
+  .app.rp-off .thread-row .participant-pill,
+  .app.rp-off .thread-row .security-icon,
+  .app.rp-off .thread-row .thread-bottom .cat-chip {
     display: none;
   }
-  .thread-row .select-check {
+  .app.rp-off .thread-row .select-check {
     grid-column: 1;
     margin-top: 0;
     justify-self: center;
   }
-  .thread-row .unread-dot {
+  .app.rp-off .thread-row .unread-dot {
     grid-column: 1;
     justify-self: center;
   }
-  .thread-row:hover .unread-dot,
-  .thread-row.is-selected .unread-dot {
+  .app.rp-off .thread-row:hover .unread-dot,
+  .app.rp-off .thread-row.is-selected .unread-dot {
     visibility: hidden;
   }
-  .thread-row .thread-sender {
+  .app.rp-off .thread-row .thread-sender {
     grid-column: 2;
     font-size: 13px;
   }
-  .thread-row .thread-subject {
+  .app.rp-off .thread-row .thread-subject {
     grid-column: 3;
   }
-  .thread-row .thread-snippet {
+  .app.rp-off .thread-row .thread-snippet {
     grid-column: 4;
     display: block;
     min-width: 0;
@@ -542,30 +543,30 @@
     font-size: 13px;
     color: var(--dim);
   }
-  .thread-row .thread-bottom {
+  .app.rp-off .thread-row .thread-bottom {
     grid-column: 5;
     margin-top: 0;
     flex-wrap: nowrap;
     max-width: 260px;
     overflow: hidden;
   }
-  .thread-row .thread-time {
+  .app.rp-off .thread-row .thread-time {
     grid-column: 6;
     font-size: 12px;
     text-align: right;
   }
-  .thread-row .thread-star {
+  .app.rp-off .thread-row .thread-star {
     grid-column: 7;
     margin-top: 0;
   }
-  .thread-row .row-actions {
+  .app.rp-off .thread-row .row-actions {
     top: 50%;
     right: 40px;
     transform: translateY(-50%);
   }
-  .thread-row:hover .row-actions,
-  .thread-row:focus-within .row-actions,
-  .thread-row .row-actions.pinned {
+  .app.rp-off .thread-row:hover .row-actions,
+  .app.rp-off .thread-row:focus-within .row-actions,
+  .app.rp-off .thread-row .row-actions.pinned {
     transform: translateY(-50%);
   }
 }

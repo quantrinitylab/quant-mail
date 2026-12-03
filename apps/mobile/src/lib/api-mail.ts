@@ -153,7 +153,7 @@ export async function moveThread(threadId: string, folder: MoveFolder): Promise<
 
 export async function patchThread(
   threadId: string,
-  patch: { unread?: boolean; flagged?: boolean },
+  patch: { unread?: boolean; flagged?: boolean; pinned?: boolean },
 ): Promise<LabeledThread> {
   const res = await apiClient.call<{ thread: LabeledThread }>(`/v1/mail/threads/${path(threadId)}`, {
     method: 'PATCH',

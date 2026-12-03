@@ -447,7 +447,29 @@ export interface StoredMailMessage {
   classification: ClassificationResult;
   phishing: PhishingScanReport;
   unread: boolean;
+  /** Sender-declared importance; absent means normal. */
+  importance?: MailImportance;
   createdAt: string;
+}
+
+export type MailImportance = 'low' | 'normal' | 'high';
+
+const MAIL_IMPORTANCE_VALUES: readonly MailImportance[] = ['low', 'normal', 'high'];
+
+/** Validates an optional importance value; throws INVALID_IMPORTANCE (400) on anything else. */
+export function parseMailImportance(value: unknown): MailImportance | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string' && (MAIL_IMPORTANCE_VALUES as readonly string[]).includes(value)) {
+    return value as MailImportance;
+  }
+  throw new SmartInboxError('INVALID_IMPORTANCE', "importance must be 'low', 'normal' or 'high'", 400);
+}
+
+/** Outbound headers for a non-normal importance. */
+export function importanceHeaders(importance: MailImportance | undefined): Record<string, string> {
+  if (importance === 'high') return { 'X-Priority': '1', Importance: 'high' };
+  if (importance === 'low') return { 'X-Priority': '5', Importance: 'low' };
+  return {};
 }
 
 export interface MailThreadSummary {
@@ -464,6 +486,10 @@ export interface MailThreadSummary {
   focus: InboxFocus;
   unread: boolean;
   flagged: boolean;
+  /** Pinned threads sort first in listings. */
+  pinned?: boolean;
+  /** Highest importance seen on any message in the thread (absent = normal). */
+  importance?: MailImportance;
   messageCount: number;
   lastMessageAt: string;
   snoozedUntil?: string | null;
@@ -496,6 +522,8 @@ export interface IngestEmailInput {
   listId?: string;
   precedence?: string;
   autoSubmitted?: string;
+  /** Sender-declared importance. When omitted and rawEmail is given, derived from X-Priority/Importance headers. */
+  importance?: MailImportance;
   attachments?: MailAttachmentInput[];
   /** Override the phishing auto-spam threshold (default 60) */
   phishingSpamThreshold?: number;
@@ -526,6 +554,9 @@ export interface ThreadQueryFilters {
   unread?: boolean;
   flagged?: boolean;
   hasAttachments?: boolean;
+  pinned?: boolean;
+  /** Lowercased addresses/handles; matches threads whose message bodies mention any of them (e.g. "@alice"). */
+  mentions?: string[];
   /** Case-insensitive substring of any message sender address or name. */
   from?: string;
   /** ISO date; thread lastMessageAt >= since. */
@@ -535,6 +566,14 @@ export interface ThreadQueryFilters {
   limit?: number;
   offset?: number;
 }
+
+/** Observer fired after an inbound (non-SENT/DRAFTS) message is ingested; carries header facts not stored on the message. */
+export type IngestObserver = (event: {
+  message: StoredMailMessage;
+  thread: MailThreadSummary;
+  headers: { listId?: string; listUnsubscribe?: string; precedence?: string; autoSubmitted?: string };
+  blockedBySender: boolean;
+}) => void;
 
 /** Decides whether an inbound sender is blocked. UserDataStore satisfies this shape. */
 export interface IngestPolicy {
@@ -607,11 +646,13 @@ export interface MailDraft {
   inReplyTo?: string;
   references?: string[];
   threadId?: string;
+  importance?: MailImportance;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface UpdateDraftInput {
+  importance?: MailImportance | null;
   from?: string;
   to?: string[];
   cc?: string[];
@@ -626,6 +667,7 @@ export interface UpdateDraftInput {
 }
 
 export interface CreateDraftInput {
+  importance?: MailImportance;
   ownerId: string;
   accountId: string;
   from: string;
@@ -657,6 +699,7 @@ export interface ScheduledSendJob {
   references?: string[];
   draftId?: string;
   approvalGrantId?: string;
+  importance?: MailImportance;
   scheduledAt: string;
   status: 'SCHEDULED' | 'SENT' | 'CANCELLED' | 'FAILED';
   createdAt: string;
@@ -681,6 +724,7 @@ export interface SendMailInput {
   draftId?: string;
   scheduledAt?: string;
   approvalGrantId?: string;
+  importance?: MailImportance;
 }
 
 /** Backwards-compatible alias requested by external callers. */
@@ -744,6 +788,28 @@ const MAX_LABEL_LENGTH = 64;
 const MAX_LABELS_PER_THREAD = 50;
 const MAX_REPORT_NOTE_LENGTH = 1000;
 const THREAD_REPORT_REASONS: readonly ThreadReportReason[] = ['SPAM', 'PHISHING', 'ABUSE', 'OTHER'];
+
+/** Reads Importance / X-Priority / Priority from a raw RFC 5322 header block. */
+function importanceFromRawHeaders(rawEmail: string): MailImportance | undefined {
+  const split = rawEmail.search(/\r?\n\r?\n/);
+  const head = split === -1 ? rawEmail : rawEmail.slice(0, split);
+  const read = (name: string): string | undefined => {
+    const m = new RegExp(`^${name}[ \\t]*:[ \\t]*([^\\r\\n]*)`, 'im').exec(head);
+    return m?.[1]?.trim().toLowerCase();
+  };
+  const importance = read('importance');
+  if (importance === 'high' || importance === 'low' || importance === 'normal') return importance;
+  const xPriority = read('x-priority');
+  if (xPriority) {
+    const n = Number.parseInt(xPriority, 10);
+    if (n === 1 || n === 2) return 'high';
+    if (n === 4 || n === 5) return 'low';
+  }
+  const priority = read('priority');
+  if (priority === 'urgent') return 'high';
+  if (priority === 'non-urgent') return 'low';
+  return undefined;
+}
 
 /** Returns epoch ms, null when absent; throws INVALID_DATE_FILTER on an unparseable value. */
 function parseFilterDate(value: string | undefined, field: string): number | null {
@@ -830,6 +896,7 @@ export class SmartInboxEngine {
   private readonly threadReports: ThreadReport[] = [];
   private ingestPolicy: IngestPolicy | null = null;
   private accountSenderResolver: AccountSenderResolver | null = null;
+  private ingestObserver: IngestObserver | null = null;
   private onThreadChanged?: (thread: MailThreadSummary, messages?: StoredMailMessage[]) => void;
   private onThreadDeleted?: (threadId: string, ownerId: string) => void;
   private onDraftChanged?: (draft: MailDraft) => void;
@@ -1134,6 +1201,8 @@ export class SmartInboxEngine {
     const explicitFolder: MailFolder | undefined =
       input.folder && isValidMailFolder(input.folder) ? input.folder : undefined;
     const attachments = normalizeAttachments(input.attachments);
+    const importance: MailImportance | undefined =
+      parseMailImportance(input.importance) ?? (input.rawEmail ? importanceFromRawHeaders(input.rawEmail) : undefined);
 
     const classification = this.classifyEmail({
       ownerId,
@@ -1212,6 +1281,7 @@ export class SmartInboxEngine {
       classification,
       phishing,
       unread: input.unread ?? folder !== 'SENT',
+      ...(importance ? { importance } : {}),
       createdAt: nowIso,
     };
 
@@ -1236,6 +1306,8 @@ export class SmartInboxEngine {
         focus: storedMessage.focus,
         unread: storedMessage.unread,
         flagged: false,
+        pinned: false,
+        ...(importance ? { importance } : {}),
         messageCount: 1,
         lastMessageAt: date,
         snoozedUntil: null,
@@ -1280,6 +1352,9 @@ export class SmartInboxEngine {
       if (storedMessage.unread) {
         existingThread.unread = true;
       }
+      if (importance && importance !== 'normal') {
+        existingThread.importance = importance;
+      }
       if (phishing.riskScore >= existingThread.highestPhishingRiskScore) {
         existingThread.highestPhishingRiskScore = phishing.riskScore;
         existingThread.phishingVerdict = phishing.verdict;
@@ -1288,6 +1363,21 @@ export class SmartInboxEngine {
 
     const thread = this.threads.get(threadId)!;
     this.emitThreadChanged(thread, [storedMessage]);
+    if (this.ingestObserver && explicitFolder !== 'SENT' && explicitFolder !== 'DRAFTS') {
+      try {
+        this.ingestObserver({
+          message: { ...storedMessage },
+          thread: this.cloneThread(thread),
+          headers: { listId, listUnsubscribe, precedence, autoSubmitted },
+          blockedBySender,
+        });
+      } catch (err) {
+        console.error('[smart-inbox] ingestObserver failed', {
+          threadId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return {
       message: { ...storedMessage },
       thread: this.cloneThread(thread),
@@ -1329,6 +1419,7 @@ export class SmartInboxEngine {
     const from = filters.from?.trim().toLowerCase() ?? '';
     const since = parseFilterDate(filters.since, 'since');
     const before = parseFilterDate(filters.before, 'before');
+    const mentions = (filters.mentions ?? []).map((m) => m.trim().toLowerCase()).filter((m) => m.length > 0);
     const results: MailThreadSummary[] = [];
 
     for (const thread of this.threads.values()) {
@@ -1345,6 +1436,14 @@ export class SmartInboxEngine {
       if (typeof filters.hasAttachments === 'boolean') {
         const has = thread.messages.some((m) => (m.attachments?.length ?? 0) > 0);
         if (has !== filters.hasAttachments) continue;
+      }
+      if (typeof filters.pinned === 'boolean' && (thread.pinned === true) !== filters.pinned) continue;
+      if (mentions.length > 0) {
+        const mentioned = thread.messages.some((m) => {
+          const text = m.body.toLowerCase();
+          return mentions.some((needle) => text.includes(needle));
+        });
+        if (!mentioned) continue;
       }
       if (from) {
         const matchesFrom = thread.messages.some(
@@ -1376,7 +1475,11 @@ export class SmartInboxEngine {
       results.push(thread);
     }
 
-    results.sort((x, y) => Date.parse(y.lastMessageAt) - Date.parse(x.lastMessageAt));
+    results.sort((x, y) => {
+      const pin = (y.pinned === true ? 1 : 0) - (x.pinned === true ? 1 : 0);
+      if (pin !== 0) return pin;
+      return Date.parse(y.lastMessageAt) - Date.parse(x.lastMessageAt);
+    });
     return results;
   }
 
@@ -1459,7 +1562,7 @@ export class SmartInboxEngine {
   updateThreadState(
     ownerId: string,
     threadId: string,
-    patch: { unread?: boolean; flagged?: boolean; folder?: MailFolder },
+    patch: { unread?: boolean; flagged?: boolean; pinned?: boolean; folder?: MailFolder },
   ): MailThreadSummary {
     const thread = this.threads.get(threadId);
     if (!thread) {
@@ -1492,6 +1595,9 @@ export class SmartInboxEngine {
 
     if (typeof patch.flagged === 'boolean') {
       thread.flagged = patch.flagged;
+    }
+    if (typeof patch.pinned === 'boolean') {
+      thread.pinned = patch.pinned;
     }
 
     const messagesChanged = patch.folder !== undefined || typeof patch.unread === 'boolean';
@@ -1550,6 +1656,7 @@ export class SmartInboxEngine {
       inReplyTo: input.inReplyTo,
       references: input.references ? [...input.references] : undefined,
       threadId: input.threadId,
+      importance: parseMailImportance(input.importance),
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -1619,6 +1726,9 @@ export class SmartInboxEngine {
     if (patch.inReplyTo !== undefined) draft.inReplyTo = patch.inReplyTo;
     if (patch.references !== undefined) draft.references = [...patch.references];
     if (patch.threadId !== undefined) draft.threadId = patch.threadId;
+    if (patch.importance !== undefined) {
+      draft.importance = parseMailImportance(patch.importance);
+    }
 
     draft.updatedAt = this.now().toISOString();
     this.emitDraftChanged(draft);
@@ -1672,6 +1782,7 @@ export class SmartInboxEngine {
           references: input.references ? [...input.references] : undefined,
           draftId: input.draftId,
           approvalGrantId: input.approvalGrantId,
+          importance: parseMailImportance(input.importance ?? draft?.importance),
           scheduledAt: new Date(scheduledMs).toISOString(),
           status: 'SCHEDULED',
           createdAt: nowDate.toISOString(),
@@ -1745,6 +1856,7 @@ export class SmartInboxEngine {
             inReplyTo: job.inReplyTo,
             references: job.references,
             approvalGrantId: job.approvalGrantId,
+            importance: job.importance,
           },
           sender,
         );
@@ -2030,6 +2142,11 @@ export class SmartInboxEngine {
       const resolved = this.accountSenderResolver(accountId, input.ownerId.trim());
       if (resolved) sender = resolved;
     }
+    const importance = parseMailImportance(input.importance);
+    const sendHeaders: Record<string, string> = {
+      ...importanceHeaders(importance),
+      ...(input.approvalGrantId ? { 'X-Quant-Approval-Grant': input.approvalGrantId } : {}),
+    };
     let delivery: MoxSendResult | undefined;
     if (sender) {
       delivery = await sender.sendMessage({
@@ -2042,7 +2159,7 @@ export class SmartInboxEngine {
         html: input.htmlBody,
         inReplyTo: input.inReplyTo,
         references: input.references,
-        headers: input.approvalGrantId ? { 'X-Quant-Approval-Grant': input.approvalGrantId } : undefined,
+        headers: Object.keys(sendHeaders).length > 0 ? sendHeaders : undefined,
       });
     }
 
@@ -2065,6 +2182,7 @@ export class SmartInboxEngine {
       references: input.references,
       folder: 'SENT',
       unread: false,
+      importance,
       date: this.now().toISOString(),
     });
 
@@ -2231,6 +2349,37 @@ export class SmartInboxEngine {
     this.onDraftChanged = hooks.onDraftChanged;
     this.onDraftDeleted = hooks.onDraftDeleted;
     this.onScheduledSendChanged = hooks.onScheduledSendChanged;
+  }
+
+  /**
+   * Permanently deletes an owned thread, but only from TRASH or SPAM.
+   * Throws 409 NOT_IN_TRASH otherwise; 404 THREAD_NOT_FOUND when missing or not owned.
+   */
+  deleteThreadPermanently(ownerId: string, threadId: string): boolean {
+    const thread = this.requireOwnedThread(ownerId, threadId);
+    if (thread.folder !== 'TRASH' && thread.folder !== 'SPAM') {
+      throw new SmartInboxError('NOT_IN_TRASH', 'Only threads in TRASH or SPAM can be permanently deleted', 409);
+    }
+    return this.deleteThread(ownerId, threadId);
+  }
+
+  /** Permanently deletes every owned thread in TRASH or SPAM. Returns the number removed. */
+  emptyFolder(ownerId: string, folder: MailFolder): number {
+    if (!ownerId?.trim()) throw new SmartInboxError('INVALID_OWNER_ID', 'ownerId is required', 400);
+    if (folder !== 'TRASH' && folder !== 'SPAM') {
+      throw new SmartInboxError('INVALID_FOLDER', 'Only TRASH and SPAM can be emptied', 400);
+    }
+    const ids: string[] = [];
+    for (const thread of this.threads.values()) {
+      if (thread.ownerId === ownerId.trim() && thread.folder === folder) ids.push(thread.threadId);
+    }
+    for (const id of ids) this.deleteThread(ownerId.trim(), id);
+    return ids.length;
+  }
+
+  /** Installs (or clears) an observer fired after each non-SENT ingest. Errors are swallowed. */
+  setIngestObserver(observer: IngestObserver | null): void {
+    this.ingestObserver = observer;
   }
 
   /** Permanently removes an owned thread and its Message-ID index entries. */

@@ -35,13 +35,18 @@ export {
 } from './api-mail';
 export type {
   Announcement,
+  AutoReplyPrefs,
+  CalendarPrefs,
   HoverActionKey,
   Label,
   LabelColor,
   LabelRule,
   LabelRuleField,
   LabelRuleOp,
+  MailDensity,
   MailPrefs,
+  ReadingPanePosition,
+  SwipeAction,
 } from './api-mail';
 
 /* ------------------------------------------------------------------ */
@@ -218,6 +223,28 @@ export async function login(identifier: string, password: string): Promise<AuthS
   return session;
 }
 
+/**
+ * Changes the signed-in user's password. 403 means the current password is wrong.
+ * Passwords are never logged or kept after the call.
+ */
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  if (!currentPassword) throw new ApiError('Enter your current password', 400, 'INVALID_CREDENTIALS');
+  if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    throw new ApiError(`New password must be at least ${MIN_PASSWORD_LENGTH} characters`, 400, 'INVALID_PASSWORD');
+  }
+  if (newPassword === currentPassword) {
+    throw new ApiError('Choose a password you have not used here', 400, 'INVALID_PASSWORD');
+  }
+  try {
+    await request('/v1/auth/password', { method: 'POST', body: { currentPassword, newPassword } });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403) {
+      throw new ApiError('Your current password is incorrect', 403, 'INVALID_CREDENTIALS');
+    }
+    throw err;
+  }
+}
+
 /** Revokes the token server-side (best effort), then always clears the local session. */
 export async function logout(): Promise<void> {
   try {
@@ -234,6 +261,19 @@ export async function logout(): Promise<void> {
 /* ------------------------------------------------------------------ */
 
 const PREFS_MAX_BYTES = 32 * 1024;
+/** Longest undo-send hold the send endpoint accepts. */
+export const UNDO_SEND_MAX = 60;
+
+/**
+ * Contract prefs (density, readingPane, autoReply, calendar, ...) are declared on
+ * `MailPrefs` in api-mail.ts. This alias is the settings-side name for them.
+ */
+export type SettingsPrefs = MailPrefs;
+
+/** Server answer for a pref key it does not know yet (older backend): 400 INVALID_PREFS. */
+export function isUnknownPrefError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 400 && /unknown preference/i.test(err.message);
+}
 
 export async function fetchPrefs(): Promise<MailPrefs> {
   const data = await request<{ prefs?: MailPrefs }>('/v1/prefs');
@@ -245,7 +285,7 @@ export async function savePrefs(input: Partial<MailPrefs>): Promise<MailPrefs> {
   const patch: Partial<MailPrefs> = { ...input };
   if (patch.undoSendSeconds !== undefined) {
     const n = Math.round(Number(patch.undoSendSeconds));
-    patch.undoSendSeconds = Number.isFinite(n) ? Math.min(30, Math.max(0, n)) : 5;
+    patch.undoSendSeconds = Number.isFinite(n) ? Math.min(UNDO_SEND_MAX, Math.max(0, n)) : 5;
   }
   const size = new Blob([JSON.stringify(patch)]).size;
   if (size > PREFS_MAX_BYTES) throw new ApiError('Preferences are too large to save', 413, 'PAYLOAD_TOO_LARGE');

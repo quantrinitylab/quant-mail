@@ -40,7 +40,7 @@ export interface ProviderMetadata {
 export const MAIL_PROVIDER_CATALOG: Readonly<Record<MailProviderType, ProviderMetadata>> = {
   QUANT_MOX: {
     provider: 'QUANT_MOX',
-    displayName: 'QuantMail Sovereign (Mox)',
+    displayName: 'QuantMail',
     badgeColor: '#FF7A00',
     protocol: 'mox-webapi',
     cursorField: 'uidValidity',

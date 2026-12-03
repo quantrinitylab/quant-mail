@@ -1,64 +1,155 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Ban,
+  Bell,
+  Calendar,
   Check,
-  Database,
   Download,
+  Eye,
+  Globe,
+  LayoutGrid,
   Loader2,
+  Lock,
   LogOut,
   Mail,
   Monitor,
   Moon,
   Palette,
   Pencil,
+  PenLine,
   Plus,
+  Reply,
+  Search,
+  Shield,
   Sun,
   Tag,
   Trash2,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import { getStoredUser, type AuthUser } from '@/lib/api';
 import { resolveHoverActions, shortcutsEnabled } from '@/lib/api-mail';
 import {
+  applyLanguage,
   applyThemePrefs,
   blockSender,
+  changePassword,
   createLabel,
   deleteLabel,
   downloadExport,
   errorMessage,
   fetchPrefs,
   isNotAvailable,
+  isUnknownPrefError,
   LABEL_COLORS,
   listBlockedSenders,
   listLabels,
+  MIN_PASSWORD_LENGTH,
   QUANT_DOMAIN,
   readThemePrefs,
   savePrefs,
+  UNDO_SEND_MAX,
   unblockSender,
   updateLabel,
+  type AutoReplyPrefs,
   type BlockedSender,
+  type CalendarPrefs,
   type HoverActionKey,
   type Label,
   type LabelColor,
+  type MailDensity,
   type MailPrefs,
+  type ReadingPanePosition,
+  type SwipeAction,
   type ThemeMode,
   type ThemePrefs,
 } from '@/lib/api-settings';
 
-type Section = 'account' | 'appearance' | 'mail' | 'labels' | 'blocked' | 'data';
+/* ------------------------------------------------------------------ */
+/* Navigation model                                                    */
+/* ------------------------------------------------------------------ */
 
-const SECTIONS: Array<{ key: Section; label: string; icon: typeof User }> = [
-  { key: 'account', label: 'Account', icon: User },
-  { key: 'appearance', label: 'Appearance', icon: Palette },
-  { key: 'mail', label: 'Mail', icon: Mail },
-  { key: 'labels', label: 'Labels', icon: Tag },
-  { key: 'blocked', label: 'Blocked senders', icon: Ban },
-  { key: 'data', label: 'Data', icon: Database },
+type GroupKey = 'account' | 'general' | 'mail' | 'calendar' | 'people';
+
+export type SettingsPage =
+  | 'account-profile'
+  | 'account-security'
+  | 'account-accounts'
+  | 'general-language'
+  | 'general-appearance'
+  | 'general-notifications'
+  | 'general-accessibility'
+  | 'general-privacy'
+  | 'mail-layout'
+  | 'mail-compose'
+  | 'mail-autoreply'
+  | 'mail-swipe'
+  | 'mail-junk'
+  | 'mail-labels'
+  | 'calendar-view'
+  | 'people-display';
+
+type IconType = typeof User;
+
+const GROUPS: Array<{ key: GroupKey; label: string }> = [
+  { key: 'account', label: 'Account' },
+  { key: 'general', label: 'General' },
+  { key: 'mail', label: 'Mail' },
+  { key: 'calendar', label: 'Calendar' },
+  { key: 'people', label: 'People' },
 ];
+
+interface PageDef {
+  key: SettingsPage;
+  group: GroupKey;
+  label: string;
+  icon: IconType;
+  /** Extra words the settings search matches besides the label. */
+  keywords: string;
+}
+
+const PAGES: PageDef[] = [
+  { key: 'account-profile', group: 'account', label: 'Your account', icon: User, keywords: 'profile name address email recovery sign out' },
+  { key: 'account-security', group: 'account', label: 'Password', icon: Lock, keywords: 'security change password sign in' },
+  { key: 'account-accounts', group: 'account', label: 'Mail accounts', icon: Mail, keywords: 'connected accounts add account mailbox' },
+  { key: 'general-language', group: 'general', label: 'Language and time', icon: Globe, keywords: 'language time zone region locale' },
+  { key: 'general-appearance', group: 'general', label: 'Appearance', icon: Palette, keywords: 'theme light dark system density compact cozy comfortable' },
+  { key: 'general-notifications', group: 'general', label: 'Notifications', icon: Bell, keywords: 'sound desktop do not disturb dnd alerts' },
+  { key: 'general-accessibility', group: 'general', label: 'Accessibility', icon: Eye, keywords: 'high contrast keyboard shortcuts' },
+  { key: 'general-privacy', group: 'general', label: 'Privacy and data', icon: Shield, keywords: 'export download data privacy' },
+  { key: 'mail-layout', group: 'mail', label: 'Layout', icon: LayoutGrid, keywords: 'focused inbox conversation reading pane hover actions' },
+  { key: 'mail-compose', group: 'mail', label: 'Compose and reply', icon: PenLine, keywords: 'signature undo send' },
+  { key: 'mail-autoreply', group: 'mail', label: 'Automatic replies', icon: Reply, keywords: 'out of office vacation auto reply' },
+  { key: 'mail-swipe', group: 'mail', label: 'Swipe actions', icon: ArrowLeftRight, keywords: 'swipe left right archive delete' },
+  { key: 'mail-junk', group: 'mail', label: 'Junk email', icon: Ban, keywords: 'blocked senders spam block address domain' },
+  { key: 'mail-labels', group: 'mail', label: 'Labels', icon: Tag, keywords: 'labels colour color categories' },
+  { key: 'calendar-view', group: 'calendar', label: 'View', icon: Calendar, keywords: 'week start work hours work days default view time zone' },
+  { key: 'people-display', group: 'people', label: 'Display', icon: Users, keywords: 'name order first last contacts' },
+];
+
+const PAGE_KEYS = new Set<string>(PAGES.map((p) => p.key));
+
+function isPageKey(value: string | undefined): value is SettingsPage {
+  return typeof value === 'string' && PAGE_KEYS.has(value);
+}
+
+/* ------------------------------------------------------------------ */
+/* Option lists                                                        */
+/* ------------------------------------------------------------------ */
 
 const THEMES: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
   { value: 'light', label: 'Light', icon: Sun },
@@ -66,7 +157,27 @@ const THEMES: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
   { value: 'system', label: 'System', icon: Monitor },
 ];
 
-const UNDO_OPTIONS = [0, 5, 10, 20, 30];
+const DENSITIES: Array<{ value: MailDensity; label: string; desc: string }> = [
+  { value: 'comfortable', label: 'Comfortable', desc: 'Most space' },
+  { value: 'cozy', label: 'Cozy', desc: 'Balanced' },
+  { value: 'compact', label: 'Compact', desc: 'Most messages' },
+];
+
+const READING_PANES: Array<{ value: ReadingPanePosition; label: string }> = [
+  { value: 'right', label: 'Right' },
+  { value: 'bottom', label: 'Bottom' },
+  { value: 'off', label: 'Off' },
+];
+
+const SWIPE_OPTIONS: Array<{ value: SwipeAction; label: string }> = [
+  { value: 'archive', label: 'Archive' },
+  { value: 'delete', label: 'Delete' },
+  { value: 'flag', label: 'Flag' },
+  { value: 'read', label: 'Mark read / unread' },
+  { value: 'move', label: 'Move' },
+  { value: 'snooze', label: 'Snooze' },
+  { value: 'none', label: 'None' },
+];
 
 const HOVER_OPTIONS: Array<{ key: HoverActionKey; label: string }> = [
   { key: 'archive', label: 'Archive' },
@@ -76,6 +187,47 @@ const HOVER_OPTIONS: Array<{ key: HoverActionKey; label: string }> = [
   { key: 'label', label: 'Label' },
   { key: 'flag', label: 'Flag' },
 ];
+
+const LANGUAGES: Array<{ value: string; label: string }> = [
+  { value: 'en', label: 'English' },
+  { value: 'en-GB', label: 'English (United Kingdom)' },
+  { value: 'hi', label: 'हिन्दी (Hindi)' },
+  { value: 'es', label: 'Español' },
+  { value: 'fr', label: 'Français' },
+  { value: 'de', label: 'Deutsch' },
+  { value: 'pt-BR', label: 'Português (Brasil)' },
+  { value: 'ja', label: '日本語' },
+];
+
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const CALENDAR_VIEWS: Array<{ value: CalendarPrefs['defaultView']; label: string }> = [
+  { value: 'day', label: 'Day' },
+  { value: 'workweek', label: 'Work week' },
+  { value: 'week', label: 'Week' },
+  { value: 'month', label: 'Month' },
+];
+
+const DEFAULT_CALENDAR: CalendarPrefs = {
+  weekStart: 0,
+  workDays: [1, 2, 3, 4, 5],
+  workStart: '09:00',
+  workEnd: '17:00',
+  defaultView: 'week',
+};
+
+const DEFAULT_AUTO_REPLY: AutoReplyPrefs = {
+  enabled: false,
+  internalMessage: '',
+  externalMessage: '',
+  externalAudience: 'contacts',
+};
+
+const UNDO_BASE = [0, 5, 10, 20, 30, 45, UNDO_SEND_MAX];
+
+/* ------------------------------------------------------------------ */
+/* Props                                                               */
+/* ------------------------------------------------------------------ */
 
 export interface SettingsAccount {
   accountId: string;
@@ -96,12 +248,18 @@ export interface SettingsModalProps {
   onPrefsChange?: (prefs: MailPrefs) => void;
   /** Called after a label is created, renamed, recoloured or deleted. */
   onLabelsChange?: () => void;
+  /** Page to show when the dialog opens, for example `mail-compose`. Defaults to the account page. */
+  initialPage?: SettingsPage;
 }
 
 interface Toast {
   text: string;
   kind: 'ok' | 'error';
 }
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
 
 function initialsOf(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -121,14 +279,46 @@ function providerName(provider: string | undefined): string {
       return 'QuantMail';
     case 'GMAIL_OAUTH':
       return 'Gmail';
-    case 'OUTLOOK_GRAPH':
-      return 'Outlook';
     case 'CUSTOM_IMAP':
       return 'IMAP';
     default:
-      return 'Mailbox';
+      return 'Connected mailbox';
   }
 }
+
+function timeZoneList(current: string | undefined): string[] {
+  const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
+  let list: string[] = [];
+  try {
+    list = intl.supportedValuesOf?.('timeZone') ?? [];
+  } catch {
+    list = [];
+  }
+  const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const set = new Set<string>(list.length > 0 ? list : ['UTC']);
+  if (detected) set.add(detected);
+  if (current) set.add(current);
+  return Array.from(set).sort();
+}
+
+/** ISO string -> value for <input type="datetime-local">. */
+function toLocalInput(iso: string | undefined): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalInput(value: string): string | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/* ------------------------------------------------------------------ */
+/* Small building blocks                                               */
+/* ------------------------------------------------------------------ */
 
 function Row({ title, desc, children }: { title: ReactNode; desc?: ReactNode; children?: ReactNode }) {
   return (
@@ -166,6 +356,36 @@ function Switch({
   );
 }
 
+function Segment<T extends string>({
+  value,
+  options,
+  onChange,
+  label,
+  disabled,
+}: {
+  value: T;
+  options: Array<{ value: T; label: string }>;
+  onChange: (next: T) => void;
+  label: string;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="qs-segment" role="group" aria-label={label}>
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          aria-pressed={value === option.value}
+          disabled={disabled}
+          onClick={() => onChange(option.value)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function LoadError({ text, onRetry }: { text: string; onRetry: () => void }) {
   return (
     <div className="qs-banner error" role="alert">
@@ -187,6 +407,10 @@ function Loading({ text }: { text: string }) {
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Component                                                           */
+/* ------------------------------------------------------------------ */
+
 export default function SettingsModal({
   isOpen,
   onClose,
@@ -196,14 +420,22 @@ export default function SettingsModal({
   onAddAccount,
   onPrefsChange,
   onLabelsChange,
+  initialPage,
 }: SettingsModalProps) {
-  const [section, setSection] = useState<Section>('account');
+  const [page, setPage] = useState<SettingsPage>(isPageKey(initialPage) ? initialPage : 'account-profile');
+  const [query, setQuery] = useState('');
   const [user, setUser] = useState<AuthUser | null>(null);
   const [theme, setTheme] = useState<ThemePrefs>({ theme: 'system', highContrast: false });
 
   const [prefs, setPrefs] = useState<MailPrefs | null>(null);
   const [prefsError, setPrefsError] = useState<string | null>(null);
   const [savingPref, setSavingPref] = useState(false);
+  const prefsRef = useRef<MailPrefs | null>(null);
+
+  const [signature, setSignature] = useState('');
+  const [signatureDirty, setSignatureDirty] = useState(false);
+  const [auto, setAuto] = useState<AutoReplyPrefs>(DEFAULT_AUTO_REPLY);
+  const [autoDirty, setAutoDirty] = useState(false);
 
   const [labels, setLabels] = useState<Label[] | null>(null);
   const [labelsError, setLabelsError] = useState<string | null>(null);
@@ -218,15 +450,21 @@ export default function SettingsModal({
   const [blockedError, setBlockedError] = useState<string | null>(null);
   const [newBlocked, setNewBlocked] = useState('');
 
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+
   const [busy, setBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
   const toastTimer = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, kind: Toast['kind'] = 'ok') => {
     setToast({ text, kind });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3000);
   }, []);
 
   useEffect(
@@ -235,6 +473,10 @@ export default function SettingsModal({
     },
     [],
   );
+
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
 
   const loadPrefs = useCallback(async () => {
     setPrefsError(null);
@@ -276,31 +518,52 @@ export default function SettingsModal({
     setTheme(readThemePrefs());
     setEditingId(null);
     setConfirmDeleteId(null);
+    setQuery('');
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPasswordError(null);
+    setSignatureDirty(false);
+    setAutoDirty(false);
+    if (isPageKey(initialPage)) setPage(initialPage);
     void loadPrefs();
     void loadLabels();
     void loadBlocked();
     window.setTimeout(() => dialogRef.current?.focus(), 0);
-  }, [isOpen, loadBlocked, loadLabels, loadPrefs]);
+  }, [initialPage, isOpen, loadBlocked, loadLabels, loadPrefs]);
+
+  // Keep the editable drafts in step with the server copy until the user edits them.
+  useEffect(() => {
+    if (!prefs) return;
+    if (!signatureDirty) setSignature(typeof prefs.signature === 'string' ? prefs.signature : '');
+    if (!autoDirty) setAuto({ ...DEFAULT_AUTO_REPLY, ...(prefs.autoReply ?? {}) });
+  }, [autoDirty, prefs, signatureDirty]);
 
   const savePref = useCallback(
-    async (patch: Partial<MailPrefs>) => {
-      const previous = prefs;
+    async (patch: Partial<MailPrefs>): Promise<boolean> => {
+      const previous = prefsRef.current;
       setPrefs((current) => ({ ...(current ?? {}), ...patch }));
       setSavingPref(true);
       try {
         const saved = await savePrefs(patch);
-        const merged = { ...(previous ?? {}), ...saved };
+        const merged: MailPrefs = { ...(previous ?? {}), ...patch, ...saved };
         setPrefs(merged);
         onPrefsChange?.(merged);
         showToast('Saved');
+        return true;
       } catch (err) {
         setPrefs(previous);
-        showToast(errorMessage(err, 'Couldn’t save that setting.'), 'error');
+        if (isUnknownPrefError(err)) {
+          showToast('This server doesn’t support that setting yet.', 'error');
+        } else {
+          showToast(errorMessage(err, 'Couldn’t save that setting.'), 'error');
+        }
+        return false;
       } finally {
         setSavingPref(false);
       }
     },
-    [onPrefsChange, prefs, showToast],
+    [onPrefsChange, showToast],
   );
 
   const chooseTheme = useCallback(
@@ -313,7 +576,7 @@ export default function SettingsModal({
 
   const toggleHoverAction = useCallback(
     (key: HoverActionKey) => {
-      const current = resolveHoverActions(prefs);
+      const current = resolveHoverActions(prefsRef.current);
       const next = current.includes(key) ? current.filter((k) => k !== key) : [...current, key];
       if (next.length === 0) {
         showToast('Keep at least one hover action.', 'error');
@@ -322,8 +585,55 @@ export default function SettingsModal({
       const ordered = HOVER_OPTIONS.map((o) => o.key).filter((k) => next.includes(k));
       void savePref({ hoverActions: ordered });
     },
-    [prefs, savePref, showToast],
+    [savePref, showToast],
   );
+
+  const saveCalendar = useCallback(
+    (patch: Partial<CalendarPrefs>) => {
+      const base: CalendarPrefs = { ...DEFAULT_CALENDAR, ...(prefsRef.current?.calendar ?? {}) };
+      void savePref({ calendar: { ...base, ...patch } });
+    },
+    [savePref],
+  );
+
+  const saveSignature = useCallback(async () => {
+    const ok = await savePref({ signature });
+    if (ok) setSignatureDirty(false);
+  }, [savePref, signature]);
+
+  const saveAutoReply = useCallback(async () => {
+    if (auto.enabled && auto.start && auto.end && new Date(auto.end).getTime() <= new Date(auto.start).getTime()) {
+      showToast('The end time must be after the start time.', 'error');
+      return;
+    }
+    const ok = await savePref({ autoReply: auto });
+    if (ok) setAutoDirty(false);
+  }, [auto, savePref, showToast]);
+
+  const editAuto = useCallback((patch: Partial<AutoReplyPrefs>) => {
+    setAuto((current) => ({ ...current, ...patch }));
+    setAutoDirty(true);
+  }, []);
+
+  const submitPassword = useCallback(async () => {
+    setPasswordError(null);
+    if (newPassword !== confirmPassword) {
+      setPasswordError('The new passwords don’t match.');
+      return;
+    }
+    setBusy('password');
+    try {
+      await changePassword(currentPassword, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      showToast('Password changed');
+    } catch (err) {
+      setPasswordError(errorMessage(err, 'Couldn’t change your password.'));
+    } finally {
+      setBusy(null);
+    }
+  }, [confirmPassword, currentPassword, newPassword, showToast]);
 
   const addLabel = useCallback(async () => {
     const name = newLabel.trim();
@@ -437,12 +747,26 @@ export default function SettingsModal({
     (event: KeyboardEvent<HTMLDivElement>) => {
       if (event.key !== 'Escape') return;
       event.stopPropagation();
-      if (editingId) setEditingId(null);
+      if (query) setQuery('');
+      else if (editingId) setEditingId(null);
       else if (confirmDeleteId) setConfirmDeleteId(null);
       else onClose();
     },
-    [confirmDeleteId, editingId, onClose],
+    [confirmDeleteId, editingId, onClose, query],
   );
+
+  const calendarTimeZone = prefs?.calendar?.timeZone;
+  const zones = useMemo(() => timeZoneList(calendarTimeZone), [calendarTimeZone]);
+
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return PAGES;
+    const words = needle.split(/\s+/);
+    return PAGES.filter((p) => {
+      const hay = `${p.label} ${p.keywords} ${GROUPS.find((g) => g.key === p.group)?.label ?? ''}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }, [query]);
 
   if (!isOpen) return null;
 
@@ -450,12 +774,21 @@ export default function SettingsModal({
   const displayName = user?.name || handle || 'Your account';
   const address = activeAccountEmail || (handle ? `${handle}@${QUANT_DOMAIN}` : '');
   const recovery = user?.email && user.email.toLowerCase() !== address.toLowerCase() ? user.email : '';
-  const active = SECTIONS.find((s) => s.key === section) ?? SECTIONS[0];
+  const active = PAGES.find((p) => p.key === page) ?? PAGES[0]!;
+  const activeGroup = GROUPS.find((g) => g.key === active.group)?.label ?? '';
   const hoverActions = resolveHoverActions(prefs);
-  const undoSeconds = typeof prefs?.undoSendSeconds === 'number' ? prefs.undoSendSeconds : 5;
   const prefsPending = !prefs && !prefsError;
+  const calendar: CalendarPrefs = { ...DEFAULT_CALENDAR, ...(prefs?.calendar ?? {}) };
 
-  const renderAccount = () => (
+  const withPrefs = (render: (loaded: MailPrefs) => ReactNode): ReactNode => {
+    if (prefsError) return <LoadError text={prefsError} onRetry={() => void loadPrefs()} />;
+    if (!prefs || prefsPending) return <Loading text="Loading preferences…" />;
+    return render(prefs);
+  };
+
+  /* ---------------- Account ---------------- */
+
+  const renderProfile = () => (
     <>
       <div className="qs-account-row">
         <span className="qs-avatar lg" aria-hidden>
@@ -474,8 +807,79 @@ export default function SettingsModal({
           <span className="qs-row-desc">{recovery}</span>
         </Row>
       ) : null}
+      {onSignOut ? (
+        <Row title="Sign out" desc="Sign out of QuantMail on this device.">
+          <button type="button" className="qs-btn danger" onClick={onSignOut}>
+            <LogOut aria-hidden />
+            Sign out
+          </button>
+        </Row>
+      ) : null}
+    </>
+  );
 
-      <h3 className="qs-subtitle">Mail accounts</h3>
+  const renderSecurity = () => (
+    <form
+      className="qs-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submitPassword();
+      }}
+    >
+      <p className="qs-row-desc">
+        Use at least {MIN_PASSWORD_LENGTH} characters. You stay signed in on this device after changing it.
+      </p>
+      <label className="qs-field">
+        <span>Current password</span>
+        <input
+          className="qs-input"
+          type="password"
+          autoComplete="current-password"
+          value={currentPassword}
+          onChange={(event) => setCurrentPassword(event.target.value)}
+        />
+      </label>
+      <label className="qs-field">
+        <span>New password</span>
+        <input
+          className="qs-input"
+          type="password"
+          autoComplete="new-password"
+          value={newPassword}
+          onChange={(event) => setNewPassword(event.target.value)}
+        />
+      </label>
+      <label className="qs-field">
+        <span>Confirm new password</span>
+        <input
+          className="qs-input"
+          type="password"
+          autoComplete="new-password"
+          aria-invalid={Boolean(passwordError) && newPassword !== confirmPassword}
+          value={confirmPassword}
+          onChange={(event) => setConfirmPassword(event.target.value)}
+        />
+      </label>
+      {passwordError ? (
+        <div className="qs-field-error" role="alert">
+          {passwordError}
+        </div>
+      ) : null}
+      <div>
+        <button
+          type="submit"
+          className="qs-btn primary"
+          disabled={busy === 'password' || !currentPassword || !newPassword || !confirmPassword}
+        >
+          {busy === 'password' ? <Loader2 className="qs-spin" aria-hidden /> : null}
+          Change password
+        </button>
+      </div>
+    </form>
+  );
+
+  const renderAccounts = () => (
+    <>
       {accounts.length === 0 ? (
         <div className="qs-empty">No mail accounts connected.</div>
       ) : (
@@ -505,73 +909,216 @@ export default function SettingsModal({
     </>
   );
 
-  const renderAppearance = () => (
-    <>
-      <div className="qs-row stack">
-        <div className="qs-row-text">
-          <div className="qs-row-title">Theme</div>
-          <div className="qs-row-desc">System follows your device’s light or dark setting.</div>
-        </div>
-        <div className="qs-theme-tiles" role="group" aria-label="Theme">
-          {THEMES.map((option) => {
-            const Icon = option.icon;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                className="qs-theme-tile"
-                aria-pressed={theme.theme === option.value}
-                onClick={() => chooseTheme({ theme: option.value })}
-              >
-                <span className={`qs-theme-preview ${option.value}`} aria-hidden>
-                  <i />
-                  <b />
-                </span>
-                <span className="qs-inline">
-                  <Icon size={14} aria-hidden />
-                  {option.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-      <Row title="High contrast" desc="Stronger text and borders.">
-        <Switch
-          label="High contrast"
-          checked={theme.highContrast}
-          onChange={(next) => chooseTheme({ highContrast: next })}
-        />
-      </Row>
-    </>
-  );
+  /* ---------------- General ---------------- */
 
-  const renderMail = () => {
-    if (prefsError) return <LoadError text={prefsError} onRetry={() => void loadPrefs()} />;
-    if (prefsPending) return <Loading text="Loading preferences…" />;
-    return (
+  const renderLanguage = () =>
+    withPrefs((loaded) => (
       <>
-        <Row title="Undo send" desc="How long you have to cancel a message after pressing Send.">
+        <Row title="Language" desc="The language used for QuantMail menus and dates.">
           <select
             className="qs-select"
-            aria-label="Undo send window"
-            value={undoSeconds}
+            aria-label="Language"
+            value={loaded.language ?? 'en'}
             disabled={savingPref}
-            onChange={(event) => void savePref({ undoSendSeconds: Number(event.target.value) })}
+            onChange={(event) => {
+              applyLanguage(event.target.value);
+              void savePref({ language: event.target.value });
+            }}
           >
-            {UNDO_OPTIONS.map((seconds) => (
-              <option key={seconds} value={seconds}>
-                {seconds === 0 ? 'Off' : `${seconds} seconds`}
+            {LANGUAGES.some((l) => l.value === (loaded.language ?? 'en')) ? null : (
+              <option value={loaded.language}>{loaded.language}</option>
+            )}
+            {LANGUAGES.map((language) => (
+              <option key={language.value} value={language.value}>
+                {language.label}
               </option>
             ))}
           </select>
         </Row>
-        <Row title="Keyboard shortcuts" desc="Press ? in the inbox to see them.">
+        <Row title="Time zone" desc="Used for times in mail and the calendar.">
+          <select
+            className="qs-select"
+            aria-label="Time zone"
+            value={calendar.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone}
+            disabled={savingPref}
+            onChange={(event) => saveCalendar({ timeZone: event.target.value })}
+          >
+            {zones.map((zone) => (
+              <option key={zone} value={zone}>
+                {zone.replace(/_/g, ' ')}
+              </option>
+            ))}
+          </select>
+        </Row>
+      </>
+    ));
+
+  const renderAppearance = () =>
+    withPrefs((loaded) => (
+      <>
+        <div className="qs-row stack">
+          <div className="qs-row-text">
+            <div className="qs-row-title">Theme</div>
+            <div className="qs-row-desc">System follows your device’s light or dark setting.</div>
+          </div>
+          <div className="qs-theme-tiles" role="group" aria-label="Theme">
+            {THEMES.map((option) => {
+              const Icon = option.icon;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  className="qs-theme-tile"
+                  aria-pressed={theme.theme === option.value}
+                  onClick={() => chooseTheme({ theme: option.value })}
+                >
+                  <span className={`qs-theme-preview ${option.value}`} aria-hidden>
+                    <i />
+                    <b />
+                  </span>
+                  <span className="qs-inline">
+                    <Icon size={14} aria-hidden />
+                    {option.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="qs-row stack">
+          <div className="qs-row-text">
+            <div className="qs-row-title">Message list density</div>
+            <div className="qs-row-desc">How much space each message takes in the list.</div>
+          </div>
+          <div className="qs-theme-tiles" role="group" aria-label="Message list density">
+            {DENSITIES.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className="qs-theme-tile"
+                disabled={savingPref}
+                aria-pressed={(loaded.density ?? 'comfortable') === option.value}
+                onClick={() => void savePref({ density: option.value })}
+              >
+                <span className={`qs-density-preview ${option.value}`} aria-hidden>
+                  <i />
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <span>
+                  <strong className="qs-tile-title">{option.label}</strong>
+                  <span className="qs-tile-desc">{option.desc}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </>
+    ));
+
+  const renderNotifications = () =>
+    withPrefs((loaded) => {
+      const notif = loaded.notifications ?? { enabled: false };
+      const dnd = loaded.dnd ?? { enabled: false };
+      const setNotif = (patch: Partial<NonNullable<MailPrefs['notifications']>>) =>
+        void savePref({ notifications: { ...notif, ...patch } });
+      return (
+        <>
+          <Row title="Desktop notifications" desc="Show an alert when new mail arrives.">
+            <Switch
+              label="Desktop notifications"
+              checked={notif.enabled}
+              disabled={savingPref}
+              onChange={(next) => setNotif({ enabled: next })}
+            />
+          </Row>
+          <Row title="Only for Focused mail" desc="Skip alerts for messages in Other.">
+            <Switch
+              label="Only for Focused mail"
+              checked={notif.focusedOnly === true}
+              disabled={savingPref || !notif.enabled}
+              onChange={(next) => setNotif({ focusedOnly: next })}
+            />
+          </Row>
+          <Row title="Play a sound" desc="A short sound with each alert.">
+            <Switch
+              label="Play a sound"
+              checked={notif.sound === true}
+              disabled={savingPref || !notif.enabled}
+              onChange={(next) => setNotif({ sound: next })}
+            />
+          </Row>
+          <Row title="Do not disturb" desc="Pause all alerts until you turn this off.">
+            <Switch
+              label="Do not disturb"
+              checked={dnd.enabled}
+              disabled={savingPref}
+              onChange={(next) => void savePref({ dnd: { ...dnd, enabled: next } })}
+            />
+          </Row>
+        </>
+      );
+    });
+
+  const renderAccessibility = () =>
+    withPrefs((loaded) => (
+      <>
+        <Row title="High contrast" desc="Stronger text and borders.">
+          <Switch
+            label="High contrast"
+            checked={theme.highContrast}
+            onChange={(next) => chooseTheme({ highContrast: next })}
+          />
+        </Row>
+        <Row title="Keyboard shortcuts" desc="Single-key shortcuts in the inbox. Press ? to see them.">
           <Switch
             label="Keyboard shortcuts"
-            checked={shortcutsEnabled(prefs)}
+            checked={shortcutsEnabled(loaded)}
             disabled={savingPref}
             onChange={(next) => void savePref({ shortcuts: next })}
+          />
+        </Row>
+      </>
+    ));
+
+  const renderPrivacy = () => (
+    <Row title="Export your data" desc="Download your messages, labels and settings as a JSON file.">
+      <button type="button" className="qs-btn" disabled={busy === 'export'} onClick={() => void exportData()}>
+        {busy === 'export' ? <Loader2 className="qs-spin" aria-hidden /> : <Download aria-hidden />}
+        Export
+      </button>
+    </Row>
+  );
+
+  /* ---------------- Mail ---------------- */
+
+  const renderLayout = () =>
+    withPrefs((loaded) => (
+      <>
+        <Row title="Focused inbox" desc="Sort important mail into Focused and the rest into Other.">
+          <Switch
+            label="Focused inbox"
+            checked={loaded.focusedInbox !== false}
+            disabled={savingPref}
+            onChange={(next) => void savePref({ focusedInbox: next })}
+          />
+        </Row>
+        <Row title="Show mail as conversations" desc="Group replies into one entry in the message list.">
+          <Switch
+            label="Show mail as conversations"
+            checked={loaded.conversationView !== false}
+            disabled={savingPref}
+            onChange={(next) => void savePref({ conversationView: next })}
+          />
+        </Row>
+        <Row title="Reading pane" desc="Where a message opens while you browse the list.">
+          <Segment
+            label="Reading pane"
+            value={loaded.readingPane ?? 'right'}
+            options={READING_PANES}
+            disabled={savingPref}
+            onChange={(next) => void savePref({ readingPane: next })}
           />
         </Row>
         <div className="qs-row stack">
@@ -599,8 +1146,195 @@ export default function SettingsModal({
           </div>
         </div>
       </>
-    );
-  };
+    ));
+
+  const renderCompose = () =>
+    withPrefs((loaded) => {
+      const undoSeconds = typeof loaded.undoSendSeconds === 'number' ? loaded.undoSendSeconds : 5;
+      const undoOptions = UNDO_BASE.includes(undoSeconds) ? UNDO_BASE : [...UNDO_BASE, undoSeconds].sort((a, b) => a - b);
+      return (
+        <>
+          <Row title="Undo send" desc={`How long you have to cancel a message after pressing Send (up to ${UNDO_SEND_MAX} seconds).`}>
+            <select
+              className="qs-select"
+              aria-label="Undo send window"
+              value={undoSeconds}
+              disabled={savingPref}
+              onChange={(event) => void savePref({ undoSendSeconds: Number(event.target.value) })}
+            >
+              {undoOptions.map((seconds) => (
+                <option key={seconds} value={seconds}>
+                  {seconds === 0 ? 'Off' : `${seconds} seconds`}
+                </option>
+              ))}
+            </select>
+          </Row>
+          <Row title="Add my signature to new messages" desc="Inserted at the end of every message you write.">
+            <Switch
+              label="Add my signature to new messages"
+              checked={loaded.signatureEnabled === true}
+              disabled={savingPref}
+              onChange={(next) => void savePref({ signatureEnabled: next })}
+            />
+          </Row>
+          <div className="qs-row stack">
+            <div className="qs-row-text">
+              <div className="qs-row-title">Signature</div>
+            </div>
+            <textarea
+              className="qs-textarea"
+              aria-label="Signature"
+              rows={5}
+              maxLength={2000}
+              value={signature}
+              onChange={(event) => {
+                setSignature(event.target.value);
+                setSignatureDirty(true);
+              }}
+            />
+            <div className="qs-actions">
+              <button
+                type="button"
+                className="qs-btn primary"
+                disabled={!signatureDirty || savingPref}
+                onClick={() => void saveSignature()}
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                className="qs-btn ghost"
+                disabled={!signatureDirty}
+                onClick={() => {
+                  setSignature(typeof loaded.signature === 'string' ? loaded.signature : '');
+                  setSignatureDirty(false);
+                }}
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        </>
+      );
+    });
+
+  const renderAutoReply = () =>
+    withPrefs(() => (
+      <>
+        <Row title="Send automatic replies" desc="Answer people who write to you while you’re away.">
+          <Switch
+            label="Send automatic replies"
+            checked={auto.enabled}
+            disabled={savingPref}
+            onChange={(next) => editAuto({ enabled: next })}
+          />
+        </Row>
+        <div className="qs-grid" style={{ marginTop: 12 }}>
+          <label className="qs-field">
+            <span>Start</span>
+            <input
+              className="qs-input"
+              type="datetime-local"
+              value={toLocalInput(auto.start)}
+              onChange={(event) => editAuto({ start: fromLocalInput(event.target.value) })}
+            />
+          </label>
+          <label className="qs-field">
+            <span>End</span>
+            <input
+              className="qs-input"
+              type="datetime-local"
+              value={toLocalInput(auto.end)}
+              onChange={(event) => editAuto({ end: fromLocalInput(event.target.value) })}
+            />
+          </label>
+          <label className="qs-field full">
+            <span>Reply to people in your organization</span>
+            <textarea
+              className="qs-textarea"
+              rows={4}
+              maxLength={2000}
+              value={auto.internalMessage}
+              onChange={(event) => editAuto({ internalMessage: event.target.value })}
+            />
+          </label>
+          <label className="qs-field full">
+            <span>Reply to people outside your organization</span>
+            <textarea
+              className="qs-textarea"
+              rows={4}
+              maxLength={2000}
+              value={auto.externalMessage}
+              onChange={(event) => editAuto({ externalMessage: event.target.value })}
+            />
+          </label>
+          <label className="qs-field full">
+            <span>Send replies outside your organization to</span>
+            <select
+              className="qs-select"
+              value={auto.externalAudience}
+              onChange={(event) => editAuto({ externalAudience: event.target.value as AutoReplyPrefs['externalAudience'] })}
+            >
+              <option value="none">No one</option>
+              <option value="contacts">My contacts only</option>
+              <option value="all">Everyone</option>
+            </select>
+          </label>
+        </div>
+        <div className="qs-actions">
+          <button type="button" className="qs-btn primary" disabled={!autoDirty || savingPref} onClick={() => void saveAutoReply()}>
+            Save
+          </button>
+          <button
+            type="button"
+            className="qs-btn ghost"
+            disabled={!autoDirty}
+            onClick={() => {
+              setAutoDirty(false);
+            }}
+          >
+            Discard
+          </button>
+        </div>
+      </>
+    ));
+
+  const renderSwipe = () =>
+    withPrefs((loaded) => (
+      <>
+        <p className="qs-row-desc">Swipe actions apply on touch screens and in the mobile app.</p>
+        <Row title="Swipe left" desc="The action when you swipe a message to the left.">
+          <select
+            className="qs-select"
+            aria-label="Swipe left action"
+            value={loaded.swipeLeft ?? 'delete'}
+            disabled={savingPref}
+            onChange={(event) => void savePref({ swipeLeft: event.target.value as SwipeAction })}
+          >
+            {SWIPE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </Row>
+        <Row title="Swipe right" desc="The action when you swipe a message to the right.">
+          <select
+            className="qs-select"
+            aria-label="Swipe right action"
+            value={loaded.swipeRight ?? 'archive'}
+            disabled={savingPref}
+            onChange={(event) => void savePref({ swipeRight: event.target.value as SwipeAction })}
+          >
+            {SWIPE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </Row>
+      </>
+    ));
 
   const renderSwatches = (value: LabelColor, onPick: (c: LabelColor) => void, group: string) => (
     <div className="qs-swatches" role="group" aria-label={group}>
@@ -616,6 +1350,70 @@ export default function SettingsModal({
         />
       ))}
     </div>
+  );
+
+  const renderJunk = () => (
+    <>
+      <div className="qs-row-desc">Mail from these addresses or domains goes straight to Spam.</div>
+      <form
+        className="qs-inline"
+        style={{ marginTop: 12 }}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void addBlocked();
+        }}
+      >
+        <input
+          className="qs-input"
+          placeholder="name@example.com or example.com"
+          aria-label="Address or domain to block"
+          value={newBlocked}
+          onChange={(event) => setNewBlocked(event.target.value)}
+        />
+        <button type="submit" className="qs-btn" disabled={!newBlocked.trim() || busy === 'blocked:new'}>
+          {busy === 'blocked:new' ? <Loader2 className="qs-spin" aria-hidden /> : <Ban aria-hidden />}
+          Block
+        </button>
+      </form>
+      {blockedError ? <LoadError text={blockedError} onRetry={() => void loadBlocked()} /> : null}
+      {!blocked && !blockedError ? <Loading text="Loading blocked senders…" /> : null}
+      {blocked && blocked.length === 0 ? (
+        <div className="qs-empty">
+          <Ban aria-hidden />
+          <strong>No blocked senders</strong>
+          You can also block someone from a message’s menu.
+        </div>
+      ) : null}
+      {blocked && blocked.length > 0 ? (
+        <table className="qs-table">
+          <thead>
+            <tr>
+              <th>Address or domain</th>
+              <th className="actions">
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {blocked.map((entry) => (
+              <tr key={entry.address}>
+                <td>{entry.address}</td>
+                <td className="actions">
+                  <button
+                    type="button"
+                    className="qs-btn sm"
+                    disabled={busy === `blocked:${entry.address}`}
+                    onClick={() => void removeBlocked(entry.address)}
+                  >
+                    Unblock
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+    </>
   );
 
   const renderLabels = () => (
@@ -759,98 +1557,154 @@ export default function SettingsModal({
     </>
   );
 
-  const renderBlocked = () => (
-    <>
-      <div className="qs-row-desc" style={{ marginTop: 12 }}>
-        Mail from these addresses or domains goes straight to Spam.
-      </div>
-      <form
-        className="qs-inline"
-        style={{ marginTop: 12 }}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void addBlocked();
-        }}
-      >
-        <input
-          className="qs-input"
-          placeholder="name@example.com or example.com"
-          aria-label="Address or domain to block"
-          value={newBlocked}
-          onChange={(event) => setNewBlocked(event.target.value)}
-        />
-        <button type="submit" className="qs-btn" disabled={!newBlocked.trim() || busy === 'blocked:new'}>
-          {busy === 'blocked:new' ? <Loader2 className="qs-spin" aria-hidden /> : <Ban aria-hidden />}
-          Block
-        </button>
-      </form>
-      {blockedError ? <LoadError text={blockedError} onRetry={() => void loadBlocked()} /> : null}
-      {!blocked && !blockedError ? <Loading text="Loading blocked senders…" /> : null}
-      {blocked && blocked.length === 0 ? (
-        <div className="qs-empty">
-          <Ban aria-hidden />
-          <strong>No blocked senders</strong>
-          You can also block someone from a message’s menu.
-        </div>
-      ) : null}
-      {blocked && blocked.length > 0 ? (
-        <table className="qs-table">
-          <thead>
-            <tr>
-              <th>Address or domain</th>
-              <th className="actions">
-                <span className="sr-only">Actions</span>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {blocked.map((entry) => (
-              <tr key={entry.address}>
-                <td>{entry.address}</td>
-                <td className="actions">
-                  <button
-                    type="button"
-                    className="qs-btn sm"
-                    disabled={busy === `blocked:${entry.address}`}
-                    onClick={() => void removeBlocked(entry.address)}
-                  >
-                    Unblock
-                  </button>
-                </td>
-              </tr>
+  /* ---------------- Calendar ---------------- */
+
+  const renderCalendarView = () =>
+    withPrefs(() => (
+      <>
+        <Row title="Week starts on" desc="The first day shown in week and month views.">
+          <select
+            className="qs-select"
+            aria-label="Week starts on"
+            value={calendar.weekStart}
+            disabled={savingPref}
+            onChange={(event) => saveCalendar({ weekStart: Number(event.target.value) })}
+          >
+            {WEEKDAYS.map((day, index) => (
+              <option key={day} value={index}>
+                {day}
+              </option>
             ))}
-          </tbody>
-        </table>
-      ) : null}
-    </>
-  );
-
-  const renderData = () => (
-    <>
-      <Row title="Export your data" desc="Download your messages, labels and settings as a JSON file.">
-        <button type="button" className="qs-btn" disabled={busy === 'export'} onClick={() => void exportData()}>
-          {busy === 'export' ? <Loader2 className="qs-spin" aria-hidden /> : <Download aria-hidden />}
-          Export
-        </button>
-      </Row>
-      {onSignOut ? (
-        <Row title="Sign out" desc="Sign out of QuantMail on this device.">
-          <button type="button" className="qs-btn danger" onClick={onSignOut}>
-            <LogOut aria-hidden />
-            Sign out
-          </button>
+          </select>
         </Row>
-      ) : null}
-    </>
-  );
+        <Row title="Default view" desc="What opens when you go to Calendar.">
+          <Segment
+            label="Default calendar view"
+            value={calendar.defaultView}
+            options={CALENDAR_VIEWS}
+            disabled={savingPref}
+            onChange={(next) => saveCalendar({ defaultView: next })}
+          />
+        </Row>
+        <div className="qs-row stack">
+          <div className="qs-row-text">
+            <div className="qs-row-title">Work days</div>
+            <div className="qs-row-desc">Days highlighted in the work week view.</div>
+          </div>
+          <div className="qs-chips" role="group" aria-label="Work days">
+            {WEEKDAYS_SHORT.map((day, index) => {
+              const on = calendar.workDays.includes(index);
+              return (
+                <button
+                  key={day}
+                  type="button"
+                  className="qs-chip"
+                  aria-pressed={on}
+                  disabled={savingPref}
+                  onClick={() => {
+                    const next = on ? calendar.workDays.filter((d) => d !== index) : [...calendar.workDays, index].sort();
+                    if (next.length === 0) {
+                      showToast('Keep at least one work day.', 'error');
+                      return;
+                    }
+                    saveCalendar({ workDays: next });
+                  }}
+                >
+                  {on ? <Check aria-hidden /> : null}
+                  {day}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <Row title="Work hours" desc="Shown as the working part of the day.">
+          <span className="qs-inline">
+            <input
+              key={`start-${calendar.workStart}`}
+              className="qs-input qs-time"
+              type="time"
+              aria-label="Work day starts"
+              defaultValue={calendar.workStart}
+              onBlur={(event) => {
+                const value = event.target.value;
+                if (value && value !== calendar.workStart) {
+                  if (value >= calendar.workEnd) showToast('Work hours must start before they end.', 'error');
+                  else saveCalendar({ workStart: value });
+                }
+              }}
+            />
+            <span aria-hidden>to</span>
+            <input
+              key={`end-${calendar.workEnd}`}
+              className="qs-input qs-time"
+              type="time"
+              aria-label="Work day ends"
+              defaultValue={calendar.workEnd}
+              onBlur={(event) => {
+                const value = event.target.value;
+                if (value && value !== calendar.workEnd) {
+                  if (value <= calendar.workStart) showToast('Work hours must start before they end.', 'error');
+                  else saveCalendar({ workEnd: value });
+                }
+              }}
+            />
+          </span>
+        </Row>
+      </>
+    ));
 
-  const body: Record<Section, () => ReactNode> = {
-    account: renderAccount,
-    appearance: renderAppearance,
-    mail: renderMail,
-    labels: renderLabels,
-    blocked: renderBlocked,
-    data: renderData,
+  /* ---------------- People ---------------- */
+
+  const renderPeople = () =>
+    withPrefs((loaded) => (
+      <Row title="Show names as" desc="The order used for names in People and in recipient suggestions.">
+        <Segment
+          label="Name order"
+          value={loaded['peopleNameOrder'] === 'last' ? 'last' : 'first'}
+          options={[
+            { value: 'first', label: 'First, Last' },
+            { value: 'last', label: 'Last, First' },
+          ]}
+          disabled={savingPref}
+          onChange={(next) => void savePref({ peopleNameOrder: next })}
+        />
+      </Row>
+    ));
+
+  const body: Record<SettingsPage, () => ReactNode> = {
+    'account-profile': renderProfile,
+    'account-security': renderSecurity,
+    'account-accounts': renderAccounts,
+    'general-language': renderLanguage,
+    'general-appearance': renderAppearance,
+    'general-notifications': renderNotifications,
+    'general-accessibility': renderAccessibility,
+    'general-privacy': renderPrivacy,
+    'mail-layout': renderLayout,
+    'mail-compose': renderCompose,
+    'mail-autoreply': renderAutoReply,
+    'mail-swipe': renderSwipe,
+    'mail-junk': renderJunk,
+    'mail-labels': renderLabels,
+    'calendar-view': renderCalendarView,
+    'people-display': renderPeople,
+  };
+
+  const navButton = (item: PageDef, showGroup: boolean) => {
+    const Icon = item.icon;
+    return (
+      <button
+        key={item.key}
+        type="button"
+        className="qs-nav-item"
+        aria-current={page === item.key ? 'page' : undefined}
+        onClick={() => setPage(item.key)}
+      >
+        <Icon aria-hidden />
+        <span className="qs-nav-label">{item.label}</span>
+        {showGroup ? <span className="qs-nav-group-tag">{GROUPS.find((g) => g.key === item.group)?.label}</span> : null}
+      </button>
+    );
   };
 
   return (
@@ -864,27 +1718,43 @@ export default function SettingsModal({
         tabIndex={-1}
       >
         <nav className="qs-nav" aria-label="Settings sections">
-          <div className="qs-nav-group">Settings</div>
-          {SECTIONS.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                className="qs-nav-item"
-                aria-current={section === item.key ? 'page' : undefined}
-                onClick={() => setSection(item.key)}
-              >
-                <Icon aria-hidden />
-                {item.label}
-              </button>
-            );
-          })}
+          <div className="qs-nav-head">Settings</div>
+          <label className="qs-search">
+            <Search aria-hidden />
+            <input
+              ref={searchRef}
+              type="search"
+              placeholder="Search settings"
+              aria-label="Search settings"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && matches[0]) {
+                  event.preventDefault();
+                  setPage(matches[0].key);
+                }
+              }}
+            />
+          </label>
+          {query.trim() ? (
+            matches.length === 0 ? (
+              <div className="qs-nav-empty">No settings match “{query.trim()}”.</div>
+            ) : (
+              matches.map((item) => navButton(item, true))
+            )
+          ) : (
+            GROUPS.map((group) => (
+              <div className="qs-nav-section" key={group.key}>
+                <div className="qs-nav-group">{group.label}</div>
+                {PAGES.filter((p) => p.group === group.key).map((item) => navButton(item, false))}
+              </div>
+            ))
+          )}
           <div className="qs-nav-spacer" />
           {onSignOut ? (
             <button type="button" className="qs-nav-item" onClick={onSignOut}>
               <LogOut aria-hidden />
-              Sign out
+              <span className="qs-nav-label">Sign out</span>
             </button>
           ) : null}
         </nav>
@@ -892,10 +1762,11 @@ export default function SettingsModal({
           <button type="button" className="qs-icon-btn qs-close" aria-label="Close settings" onClick={onClose}>
             <X aria-hidden />
           </button>
+          <div className="qs-crumb">{activeGroup}</div>
           <h2 className="qs-title" id="qs-settings-title">
             {active.label}
           </h2>
-          {body[section]()}
+          {body[page]()}
         </div>
       </div>
       {toast ? (

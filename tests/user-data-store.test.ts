@@ -143,7 +143,7 @@ describe('UserDataStore', () => {
       [{ theme: 'blue' }],
       [{ highContrast: 'true' }],
       [{ language: '' }],
-      [{ undoSendSeconds: 31 }],
+      [{ undoSendSeconds: 61 }],
       [{ undoSendSeconds: -1 }],
       [{ undoSendSeconds: 2.5 }],
       [{ swipeActions: { left: 'archive' } }],

@@ -1,4 +1,4 @@
-﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -12,17 +12,32 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
-import { Calendar, ChevronDown, FileText, Paperclip, Sparkles, X, XCircle } from 'lucide-react-native';
+import {
+  AlertTriangle,
+  Calendar,
+  Check,
+  ChevronDown,
+  Clock,
+  FileText,
+  Paperclip,
+  SquarePen,
+  Send,
+  Sparkles,
+  X,
+  XCircle,
+} from 'lucide-react-native';
 import { ThemeColors, makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, AiAssistRequest, EmailTemplateSnippet } from '../types';
 import { apiClient } from '../lib/api-client';
 import {
+  AvailabilitySlot,
   ComposeAttachmentInput,
   cancelScheduledSend,
   createDraft,
   deleteDraft,
   describeComposeError,
+  fetchFreeSlots,
   getDraft,
   isNotFoundError,
   isUndoTooLateError,
@@ -31,8 +46,10 @@ import {
   searchContacts,
   sendMail,
   undoPendingSend,
+  undoSendParam,
   updateDraft,
 } from '../lib/api-compose';
+import { readCachedPrefs } from '../lib/api-settings';
 import { storage } from '../lib/storage';
 import {
   ccListOf,
@@ -162,7 +179,13 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   const [sendError, setSendError] = useState<string | null>(null);
   const [draftStatus, setDraftStatus] = useState<DraftStatus>('idle');
   const [toast, setToast] = useState<ToastState | null>(null);
-
+  const [importanceHigh, setImportanceHigh] = useState(false);
+  const [closeSheetOpen, setCloseSheetOpen] = useState(false);
+  const [signature, setSignature] = useState<string>('');
+  const [availOpen, setAvailOpen] = useState(false);
+  const [slots, setSlots] = useState<AvailabilitySlot[] | null>(null);
+  const [slotsError, setSlotsError] = useState<string | null>(null);
+  const [pickedSlots, setPickedSlots] = useState<string[]>([]);
   const bodyInputRef = useRef<any>(null);
   const draftIdRef = useRef<string | null>(params.draftId ?? null);
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -629,7 +652,9 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
     try {
       await saveChain.current;
-      const undoSeconds = scheduledAt ? 0 : await readUndoSendSeconds();
+      // Server accepts an integer 1..60 and rejects it together with scheduledAt, so the field is
+      // omitted for scheduled sends and when the undo window is off (0).
+      const undoSeconds = undoSendParam(scheduledAt ? 0 : await readUndoSendSeconds(), scheduledAt);
       const result = await sendMail({
         accountId: activeAccount.accountId,
         to: finalTo,
@@ -650,7 +675,8 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
               }))
             : undefined,
         scheduledAt: scheduledAt ?? undefined,
-        undoSendSeconds: scheduledAt ? undefined : undoSeconds,
+        undoSendSeconds: undoSeconds,
+        importance: importanceHigh ? 'high' : undefined,
       });
 
       closed.current = true;
@@ -670,7 +696,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
       if (result.status === 'pending' && result.jobId) {
         const parsed = result.sendAt ? Date.parse(result.sendAt) : NaN;
-        const sendAtMs = Number.isFinite(parsed) ? parsed : Date.now() + undoSeconds * 1000;
+        const sendAtMs = Number.isFinite(parsed) ? parsed : Date.now() + (undoSeconds ?? 0) * 1000;
         setToast({ message: 'Sending', jobId: result.jobId, pending: true, sendAtMs });
         finalize(sendAtMs - Date.now() + 300);
       } else if (result.status === 'scheduled' || scheduledAt) {
@@ -787,28 +813,95 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
       void deleteServerDraft().then(finish);
       return;
     }
-    Alert.alert('Discard this email?', 'You can save it as a draft or discard it.', [
-      {
-        text: 'Save draft',
-        onPress: () => {
-          setDraftStatus('saving');
-          persistDraft()
-            .then(finish)
-            .catch((cause) => {
-              setDraftStatus('error');
-              setSendError(`Draft not saved: ${errorMessage(cause)}`);
-            });
-        },
-      },
-      {
-        text: 'Discard',
-        style: 'destructive',
-        onPress: () => {
-          void deleteServerDraft().then(finish);
-        },
-      },
-      { text: 'Keep editing', style: 'cancel' },
-    ]);
+    setCloseSheetOpen(true);
+  };
+
+  const saveDraftAndClose = (): void => {
+    setCloseSheetOpen(false);
+    setDraftStatus('saving');
+    persistDraft()
+      .then(finish)
+      .catch((cause) => {
+        setDraftStatus('error');
+        setSendError(`Draft not saved: ${errorMessage(cause)}`);
+      });
+  };
+
+  const discardAndClose = (): void => {
+    setCloseSheetOpen(false);
+    void deleteServerDraft().then(finish);
+  };
+
+  // ---------------------------------------------------------------------------
+  // Signature and available times
+  // ---------------------------------------------------------------------------
+
+  useEffect(() => {
+    let cancelled = false;
+    readCachedPrefs()
+      .then((prefs) => {
+        if (cancelled) return;
+        const text = typeof prefs.signature === 'string' ? prefs.signature.trim() : '';
+        setSignature(prefs.signatureEnabled === false ? '' : text);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const insertSignature = (): void => {
+    if (!signature) return;
+    touch();
+    const insertAt = Math.min(selection.start, body.length);
+    const block = `\n\n-- \n${signature}\n`;
+    const next = `${body.slice(0, insertAt)}${block}${body.slice(Math.max(insertAt, selection.end))}`;
+    const caret = insertAt + block.length;
+    setBody(next);
+    setSelection({ start: caret, end: caret });
+  };
+
+  const formatSlot = (slot: AvailabilitySlot): string => {
+    const start = new Date(slot.start);
+    const end = new Date(slot.end);
+    const day = start.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    const time = (d: Date): string => d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    return `${day}, ${time(start)} - ${time(end)}`;
+  };
+
+  const openAvailability = (): void => {
+    setAvailOpen(true);
+    setPickedSlots([]);
+    setSlotsError(null);
+    setSlots(null);
+    const start = new Date();
+    const end = new Date(start.getTime() + 7 * 24 * 60 * 60 * 1000);
+    fetchFreeSlots(start, end, 30)
+      .then((rows) => {
+        if (mounted.current) setSlots(rows.slice(0, 40));
+      })
+      .catch((cause) => {
+        if (!mounted.current) return;
+        setSlots([]);
+        setSlotsError(describeComposeError(cause, 'Available times are unavailable.'));
+      });
+  };
+
+  const togglePickedSlot = (iso: string): void => {
+    setPickedSlots((current) => (current.includes(iso) ? current.filter((v) => v !== iso) : [...current, iso]));
+  };
+
+  const insertSlots = (): void => {
+    const chosen = (slots ?? []).filter((slot) => pickedSlots.includes(slot.start));
+    if (chosen.length === 0) return;
+    touch();
+    const text = `I'm available at:\n${chosen.map((slot) => `- ${formatSlot(slot)}`).join('\n')}\n`;
+    const insertAt = Math.min(selection.start, body.length);
+    const next = `${body.slice(0, insertAt)}${text}${body.slice(Math.max(insertAt, selection.end))}`;
+    const caret = insertAt + text.length;
+    setBody(next);
+    setSelection({ start: caret, end: caret });
+    setAvailOpen(false);
   };
 
   // ---------------------------------------------------------------------------
@@ -909,16 +1002,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
           )}
         </TouchableOpacity>
         <TouchableOpacity
-          style={styles.iconButton}
-          onPress={() => setScheduleOpen(true)}
-          disabled={sending}
-          accessibilityRole="button"
-          accessibilityLabel={scheduledAt ? `Scheduled for ${formatScheduledAt(scheduledAt)}` : 'Schedule send'}
-        >
-          <Calendar size={20} color={scheduledAt ? colors.secondaryAccent : colors.textSecondary} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.sendPill, !canSend && styles.sendPillDisabled]}
+          style={[styles.sendButton, !canSend && styles.sendPillDisabled]}
           onPress={() => {
             void send();
           }}
@@ -929,8 +1013,10 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         >
           {sending ? (
             <ActivityIndicator size="small" color={colors.textInverse} />
+          ) : scheduledAt ? (
+            <Calendar size={20} color={colors.textInverse} />
           ) : (
-            <Text style={styles.sendLabel}>{scheduledAt ? 'Schedule' : 'Send'}</Text>
+            <Send size={20} color={colors.textInverse} />
           )}
         </TouchableOpacity>
       </View>
@@ -1107,6 +1193,51 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         </View>
       ) : null}
 
+      <View style={styles.extrasBar}>
+        <TouchableOpacity
+          style={[styles.extrasButton, scheduledAt ? styles.extrasButtonActive : null]}
+          onPress={() => setScheduleOpen(true)}
+          disabled={sending}
+          accessibilityRole="button"
+          accessibilityLabel={scheduledAt ? `Scheduled for ${formatScheduledAt(scheduledAt)}` : 'Schedule send'}
+        >
+          <Calendar size={20} color={scheduledAt ? colors.accent : colors.textSecondary} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.extrasButton}
+          onPress={openAvailability}
+          disabled={sending}
+          accessibilityRole="button"
+          accessibilityLabel="Available times"
+        >
+          <Clock size={20} color={colors.textSecondary} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.extrasButton, importanceHigh ? styles.extrasButtonActive : null]}
+          onPress={() => {
+            touch();
+            setImportanceHigh((current) => !current);
+          }}
+          disabled={sending}
+          accessibilityRole="button"
+          accessibilityState={{ selected: importanceHigh }}
+          accessibilityLabel={importanceHigh ? 'High importance on' : 'Mark as high importance'}
+        >
+          <AlertTriangle size={20} color={importanceHigh ? colors.danger : colors.textSecondary} />
+        </TouchableOpacity>
+        {signature ? (
+          <TouchableOpacity
+            style={styles.extrasButton}
+            onPress={insertSignature}
+            disabled={sending}
+            accessibilityRole="button"
+            accessibilityLabel="Insert signature"
+          >
+            <SquarePen size={20} color={colors.textSecondary} />
+          </TouchableOpacity>
+        ) : null}
+      </View>
+
       <FormattingToolbar
         formats={formats}
         expanded={formatOpen}
@@ -1156,6 +1287,81 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
           setScheduleOpen(false);
         }}
       />
+
+      <ComposeSheet visible={closeSheetOpen} onClose={() => setCloseSheetOpen(false)} dismissLabel="Dismiss close menu">
+        <TouchableOpacity
+          style={styles.menuRow}
+          onPress={saveDraftAndClose}
+          accessibilityRole="button"
+          accessibilityLabel="Save draft"
+        >
+          <Text style={styles.menuLabel}>Save draft</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.menuRow}
+          onPress={discardAndClose}
+          accessibilityRole="button"
+          accessibilityLabel="Discard"
+        >
+          <Text style={styles.destructiveText}>Discard</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.menuRow}
+          onPress={() => setCloseSheetOpen(false)}
+          accessibilityRole="button"
+          accessibilityLabel="Keep editing"
+        >
+          <Text style={styles.menuLabel}>Keep editing</Text>
+        </TouchableOpacity>
+      </ComposeSheet>
+
+      <ComposeSheet visible={availOpen} onClose={() => setAvailOpen(false)} dismissLabel="Dismiss available times">
+        <Text style={styles.sheetTitle}>Available times</Text>
+        <ScrollView style={{ maxHeight: 360 }} keyboardShouldPersistTaps="handled">
+          {slots === null ? (
+            <View style={styles.aiStatusRow}>
+              <ActivityIndicator color={colors.textSecondary} />
+              <Text style={styles.aiStatusText}>Checking your calendar</Text>
+            </View>
+          ) : null}
+          {slotsError ? (
+            <View style={styles.aiStatusRow}>
+              <XCircle size={15} color={colors.danger} />
+              <Text style={styles.aiErrorText}>{slotsError}</Text>
+            </View>
+          ) : null}
+          {slots && slots.length === 0 && !slotsError ? (
+            <Text style={styles.aiStatusText}>No free 30-minute slots in the next 7 days.</Text>
+          ) : null}
+          {(slots ?? []).map((slot) => {
+            const on = pickedSlots.includes(slot.start);
+            return (
+              <TouchableOpacity
+                key={slot.start}
+                style={styles.slotRow}
+                onPress={() => togglePickedSlot(slot.start)}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: on }}
+                accessibilityLabel={formatSlot(slot)}
+              >
+                <View style={[styles.slotCheck, on && styles.slotCheckOn]}>
+                  {on ? <Check size={14} color={colors.textInverse} /> : null}
+                </View>
+                <Text style={styles.menuLabel}>{formatSlot(slot)}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+        <TouchableOpacity
+          style={[styles.primaryButton, pickedSlots.length === 0 && styles.sendPillDisabled]}
+          onPress={insertSlots}
+          disabled={pickedSlots.length === 0}
+          accessibilityRole="button"
+          accessibilityLabel="Insert selected times"
+        >
+          <Text style={styles.primaryButtonText}>Insert times</Text>
+        </TouchableOpacity>
+      </ComposeSheet>
 
       <ComposeSheet visible={attachMenuOpen} onClose={() => setAttachMenuOpen(false)} dismissLabel="Dismiss attach menu">
         <TouchableOpacity
@@ -1375,23 +1581,74 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   statusError: {
     color: colors.danger,
   },
-  sendPill: {
-    minWidth: 68,
-    height: 36,
+  sendButton: {
+    width: 40,
+    height: 40,
     marginLeft: spacing.xs,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: spacing.lg,
     borderRadius: radii.full,
     backgroundColor: colors.accent,
   },
   sendPillDisabled: {
     opacity: 0.45,
   },
-  sendLabel: {
+  extrasBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSubtle,
+    backgroundColor: colors.surface,
+  },
+  extrasButton: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.full,
+  },
+  extrasButtonActive: {
+    backgroundColor: colors.accentSubtle,
+  },
+  slotRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.xs,
+  },
+  slotCheck: {
+    width: 22,
+    height: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.full,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  slotCheckOn: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accent,
+  },
+  primaryButton: {
+    marginTop: spacing.md,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
+  },
+  primaryButtonText: {
     color: colors.textInverse,
     fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.semibold,
+  },
+  destructiveText: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.md,
   },
   scrollView: {
     flex: 1,

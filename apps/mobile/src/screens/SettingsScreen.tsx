@@ -21,19 +21,26 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Bell,
+  Calendar,
   Check,
+  CircleHelp,
   Clock,
   FileText,
   Globe,
-  HelpCircle,
+  Inbox,
   Info,
+  Key,
+  Mail,
   Moon,
+  Search,
   Server,
   Shield,
   Sliders,
+  SquarePen,
   Tag,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -75,6 +82,15 @@ import { BlockedSendersModal } from '../components/settings/BlockedSendersModal'
 import { APP_VERSION_LABEL, FeedbackSheetModal } from '../components/settings/FeedbackSheetModal';
 import { AddAccountModal } from '../components/settings/AddAccountModal';
 import { AccountScreen } from './AccountScreen';
+import { SignatureScreen } from './settings/SignatureScreen';
+import { AutoRepliesScreen } from './settings/AutoRepliesScreen';
+import { CalendarPrefsScreen } from './settings/CalendarPrefsScreen';
+import { AppearanceScreen } from './settings/AppearanceScreen';
+import { ChangePasswordScreen } from './settings/ChangePasswordScreen';
+import { saveErrorText } from './settings/SubScreenShell';
+
+/** Sub-screens rendered inside this screen (the navigator has no routes for them). */
+type PageName = 'signature' | 'autoReply' | 'calendar' | 'appearance' | 'password' | null;
 
 type SheetName =
   | 'swipe'
@@ -101,8 +117,13 @@ const NOTIFICATION_MODE_LABELS: Record<NotificationMode, string> = {
   none: 'None',
 };
 
+// The prefs validator accepts 0..30. 0 means "off": Compose omits undoSendSeconds, because the send
+// endpoint only accepts integers 1..60 (see undoSendParam in api-compose.ts).
 const UNDO_SEND_OPTIONS = [0, 5, 10, 20, 30];
 const DEFAULT_UNDO_SECONDS = 5;
+const THEME_SHORT: Record<string, string> = { system: 'System', light: 'Light', dark: 'Dark' };
+const CALENDAR_VIEW_LABELS: Record<string, string> = { day: 'Day', workweek: 'Work week', week: 'Week', month: 'Month' };
+const DENSITY_LABELS: Record<string, string> = { comfortable: 'Comfortable', cozy: 'Cozy', compact: 'Compact' };
 const SERVER_URL_PATTERN = /^https?:\/\/[^\s/]+/i;
 
 export function providerLabel(provider: AccountProvider): string {
@@ -153,6 +174,8 @@ export const SettingsScreen: React.FC = () => {
   const [loggingOut, setLoggingOut] = useState(false);
 
   const [sheet, setSheet] = useState<SheetName>(null);
+  const [page, setPage] = useState<PageName>(null);
+  const [query, setQuery] = useState('');
   const [serverDraft, setServerDraft] = useState('');
   const [serverError, setServerError] = useState<string | null>(null);
   const [serverSaving, setServerSaving] = useState(false);
@@ -284,11 +307,23 @@ export const SettingsScreen: React.FC = () => {
       setPrefs(merged);
     } catch (err) {
       setPrefs(previous);
-      setPrefError(errorText(err, 'Could not save this setting.'));
+      setPrefError(saveErrorText(err));
     } finally {
       setSavingPref(null);
     }
   };
+
+  /** Used by sub-screens: throws on failure so the page can show the error and stay open. */
+  const savePage = async (patch: Prefs): Promise<void> => {
+    const merged = await savePrefs(patch);
+    setPrefs(merged);
+  };
+
+  const closePage = () => setPage(null);
+
+  /** Settings search (Outlook 093): a row shows when the query is empty or matches any keyword. */
+  const q = query.trim().toLowerCase();
+  const show = (...keywords: string[]) => q === '' || keywords.some((k) => k.toLowerCase().includes(q));
 
   const pickUndoSend = () => {
     Alert.alert('Undo send', 'How long QuantMail holds a message before sending it.', [
@@ -406,10 +441,377 @@ export const SettingsScreen: React.FC = () => {
 
   const iconColor = colors.textSecondary;
 
+  const pageProps = { prefs, onSave: savePage, onBack: closePage };
+  if (page === 'signature') return <SignatureScreen {...pageProps} />;
+  if (page === 'autoReply') return <AutoRepliesScreen {...pageProps} />;
+  if (page === 'calendar') return <CalendarPrefsScreen {...pageProps} />;
+  if (page === 'appearance') return <AppearanceScreen {...pageProps} />;
+  if (page === 'password') return <ChangePasswordScreen onBack={closePage} />;
+
+  interface Item {
+    id: string;
+    keys: string[];
+    render: (isLast: boolean) => React.ReactNode;
+  }
+
+  /** A grouped card whose rows are filtered by the settings search query. */
+  const group = (id: string, title: string | undefined, items: Item[], footer?: string): React.ReactNode => {
+    const visible = items.filter((it) => show(title ?? '', ...it.keys));
+    if (visible.length === 0) return null;
+    return (
+      <SettingsSection key={id} title={title} footer={q ? undefined : footer}>
+        {visible.map((it, i) => (
+          <React.Fragment key={it.id}>{it.render(i === visible.length - 1)}</React.Fragment>
+        ))}
+      </SettingsSection>
+    );
+  };
+
+  const themeValue = THEME_SHORT[themePrefs.theme] ?? 'System';
+  const densityValue = DENSITY_LABELS[prefs.density ?? 'comfortable'] ?? 'Comfortable';
+  const calendarView = prefs.calendar?.defaultView ?? 'workweek';
+
+  const accountItems: Item[] = [
+    ...accounts.map(
+      (account): Item => ({
+        id: account.accountId,
+        keys: [account.email, account.displayName ?? '', 'account', 'accounts'],
+        render: (isLast) => {
+          const isActive = account.accountId === activeAccount?.accountId;
+          return (
+            <SettingsRow
+              icon={
+                <View style={[styles.avatarSmall, { backgroundColor: avatarColor(account.email) }]}>
+                  <Text style={styles.avatarSmallText}>{initialsFor(account.displayName || account.email)}</Text>
+                </View>
+              }
+              label={account.email}
+              subtitle={accountSubtitle(account)}
+              onPress={() => switchAccount(account)}
+              disabled={switchingId !== null}
+              isLast={isLast}
+              accessibilityHint={isActive ? 'Active mailbox' : 'Makes this the active mailbox'}
+              rightElement={
+                switchingId === account.accountId ? (
+                  <ActivityIndicator size="small" color={colors.muted} />
+                ) : isActive ? (
+                  <Check size={18} color={colors.accent} />
+                ) : undefined
+              }
+            />
+          );
+        },
+      })
+    ),
+    {
+      id: 'addAccount',
+      keys: ['add account', 'gmail', 'imap', 'connect'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<UserPlus size={18} color={iconColor} />}
+          label="Add account"
+          subtitle="Gmail, IMAP or any other mailbox"
+          onPress={() => setSheet('addAccount')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'manageAccounts',
+      keys: ['manage accounts', 'disconnect', 'sync'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Users size={18} color={iconColor} />}
+          label="Manage accounts"
+          subtitle="Sync or disconnect addresses"
+          onPress={() => setSheet('accounts')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+  ];
+
+  const mailItems: Item[] = [
+    {
+      id: 'notifications',
+      keys: ['notifications', 'alerts', 'push', 'sound'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Bell size={18} color={iconColor} />}
+          label="Notifications"
+          value={notificationPrefs.enabled ? NOTIFICATION_MODE_LABELS[notificationPrefs.mode] : 'Off'}
+          onPress={() => setSheet('notifications')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'signature',
+      keys: ['signature'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<SquarePen size={18} color={iconColor} />}
+          label="Signature"
+          value={prefs.signatureEnabled && prefs.signature ? 'On' : 'Off'}
+          onPress={() => setPage('signature')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'swipe',
+      keys: ['swipe options', 'swipe actions', 'gestures'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Sliders size={18} color={iconColor} />}
+          label="Swipe options"
+          subtitle={`Left: ${getSwipeActionLabel(swipePrefs.left)} · Right: ${getSwipeActionLabel(swipePrefs.right)}`}
+          onPress={() => setSheet('swipe')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'focused',
+      keys: ['focused inbox', 'focused', 'other'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Inbox size={18} color={iconColor} />}
+          label="Focused Inbox"
+          isLast={isLast}
+          rightElement={
+            <ObsidianSwitch
+              value={prefs.focusedInbox !== false}
+              onValueChange={(next) => updatePref('focusedInbox', { focusedInbox: next })}
+              disabled={savingPref === 'focusedInbox'}
+              accessibilityLabel="Focused Inbox"
+            />
+          }
+        />
+      ),
+    },
+    {
+      id: 'thread',
+      keys: ['organize by thread', 'conversation view', 'threads'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Mail size={18} color={iconColor} />}
+          label="Organize by thread"
+          isLast={isLast}
+          rightElement={
+            <ObsidianSwitch
+              value={prefs.conversationView !== false}
+              onValueChange={(next) => updatePref('conversationView', { conversationView: next })}
+              disabled={savingPref === 'conversationView'}
+              accessibilityLabel="Organize by thread"
+            />
+          }
+        />
+      ),
+    },
+    {
+      id: 'autoReply',
+      keys: ['automatic replies', 'out of office', 'vacation', 'away'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Clock size={18} color={iconColor} />}
+          label="Automatic replies"
+          value={prefs.autoReply?.enabled ? 'On' : 'Off'}
+          onPress={() => setPage('autoReply')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'undo',
+      keys: ['undo send', 'delay'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Clock size={18} color={iconColor} />}
+          label="Undo send"
+          value={undoLabel(undoSeconds)}
+          onPress={pickUndoSend}
+          disabled={savingPref === 'undoSend'}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'hideSignatures',
+      keys: ['hide signatures', 'signatures in threads'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<FileText size={18} color={iconColor} />}
+          label="Hide signatures in threads"
+          isLast={isLast}
+          rightElement={
+            <ObsidianSwitch
+              value={prefs.hideSignatures === true}
+              onValueChange={(next) => updatePref('hideSignatures', { hideSignatures: next })}
+              disabled={savingPref === 'hideSignatures'}
+              accessibilityLabel="Hide signatures in threads"
+            />
+          }
+        />
+      ),
+    },
+    {
+      id: 'labels',
+      keys: ['labels', 'folders', 'categories'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Tag size={18} color={iconColor} />}
+          label="Labels"
+          onPress={() => setSheet('labels')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+  ];
+
+  const calendarItems: Item[] = [
+    {
+      id: 'calendar',
+      keys: ['calendar', 'week start', 'default view', 'work hours', 'work days'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Calendar size={18} color={iconColor} />}
+          label="Calendar preferences"
+          subtitle="Week start, default view and work hours"
+          value={CALENDAR_VIEW_LABELS[calendarView] ?? 'Work week'}
+          onPress={() => setPage('calendar')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+  ];
+
+  const displayItems: Item[] = [
+    {
+      id: 'appearance',
+      keys: ['appearance', 'theme', 'dark mode', 'light', 'density', 'cozy', 'compact', 'contrast'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Moon size={18} color={iconColor} />}
+          label="Display & appearance"
+          subtitle={`Theme: ${themeValue} · Density: ${densityValue}`}
+          onPress={() => setPage('appearance')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+  ];
+
+  const privacyItems: Item[] = [
+    {
+      id: 'password',
+      keys: ['change password', 'password', 'security'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Key size={18} color={iconColor} />}
+          label="Change password"
+          onPress={() => setPage('password')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'blocked',
+      keys: ['blocked senders', 'block', 'spam'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Shield size={18} color={iconColor} />}
+          label="Blocked senders"
+          onPress={() => setSheet('blocked')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'export',
+      keys: ['export my data', 'download', 'backup'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<FileText size={18} color={iconColor} />}
+          label="Export my data"
+          subtitle="Threads, drafts and labels as JSON"
+          onPress={handleExport}
+          disabled={exporting}
+          rightElement={exporting ? <ActivityIndicator size="small" color={colors.muted} /> : undefined}
+          isLast={isLast}
+        />
+      ),
+    },
+  ];
+
+  const helpItems: Item[] = [
+    {
+      id: 'feedback',
+      keys: ['help', 'feedback', 'support', 'report a problem'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<CircleHelp size={18} color={iconColor} />}
+          label="Help & feedback"
+          onPress={() => setSheet('feedback')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+  ];
+
+  const aboutItems: Item[] = [
+    {
+      id: 'server',
+      keys: ['server', 'endpoint', 'api'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<Server size={18} color={iconColor} />}
+          label="Server"
+          value={customServerUrl ? hostOf(customServerUrl) : `${hostOf(DEFAULT_API_BASE_URL)} (default)`}
+          onPress={openServerSheet}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
+    {
+      id: 'version',
+      keys: ['about', 'version'],
+      render: (isLast) => (
+        <SettingsRow icon={<Info size={18} color={iconColor} />} label="About QuantMail" value={APP_VERSION_LABEL} isLast={isLast} />
+      ),
+    },
+  ];
+
+  const sections = [
+    group('accounts', 'Accounts', accountItems, 'Tap an address to make it your active mailbox.'),
+    group('mail', 'Mail', mailItems),
+    group('calendar', 'Calendar', calendarItems),
+    group('display', 'Display', displayItems),
+    group('privacy', 'Privacy & security', privacyItems),
+    group('help', 'Help', helpItems),
+    group('about', 'About', aboutItems),
+  ];
+  const signOutVisible = show('sign out', 'log out', 'logout');
+
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
       <ScrollView
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.huge }]}
+        keyboardShouldPersistTaps="handled"
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={() => load('refresh')} tintColor={colors.muted} />
         }
@@ -418,73 +820,56 @@ export const SettingsScreen: React.FC = () => {
           Settings
         </Text>
 
-        <View style={styles.profileCard}>
-          <View style={[styles.avatar, { backgroundColor: avatarColor(primaryEmail || displayName) }]}>
-            <Text style={styles.avatarText}>{initialsFor(displayName)}</Text>
-          </View>
-          <View style={styles.profileText}>
-            <Text style={styles.profileName} numberOfLines={1}>
-              {displayName}
-            </Text>
-            {primaryEmail ? (
-              <Text style={styles.profileEmail} numberOfLines={1}>
-                {primaryEmail}
-              </Text>
-            ) : null}
-          </View>
-          {initialLoading ? <ActivityIndicator size="small" color={colors.muted} /> : null}
+        <View style={styles.searchBox}>
+          <Search size={16} color={colors.muted} />
+          <TextInput
+            style={styles.searchInput}
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Search settings"
+            placeholderTextColor={colors.muted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            accessibilityLabel="Search settings"
+          />
+          {query ? (
+            <TouchableOpacity
+              onPress={() => setQuery('')}
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
+              <X size={16} color={colors.muted} />
+            </TouchableOpacity>
+          ) : null}
         </View>
+
+        {q === '' ? (
+          <View style={styles.profileCard}>
+            <View style={[styles.avatar, { backgroundColor: avatarColor(primaryEmail || displayName) }]}>
+              <Text style={styles.avatarText}>{initialsFor(displayName)}</Text>
+            </View>
+            <View style={styles.profileText}>
+              <Text style={styles.profileName} numberOfLines={1}>
+                {displayName}
+              </Text>
+              {primaryEmail ? (
+                <Text style={styles.profileEmail} numberOfLines={1}>
+                  {primaryEmail}
+                </Text>
+              ) : null}
+            </View>
+            {initialLoading ? <ActivityIndicator size="small" color={colors.muted} /> : null}
+          </View>
+        ) : null}
 
         {loadError ? (
           <View style={styles.stateBlock}>
             <InlineState error={loadError} onRetry={() => load('refresh')} />
           </View>
         ) : null}
-
-        <SettingsSection title="Accounts" footer="Tap an address to make it your active mailbox.">
-          {accounts.map((account) => {
-            const isActive = account.accountId === activeAccount?.accountId;
-            return (
-              <SettingsRow
-                key={account.accountId}
-                icon={
-                  <View style={[styles.avatarSmall, { backgroundColor: avatarColor(account.email) }]}>
-                    <Text style={styles.avatarSmallText}>{initialsFor(account.displayName || account.email)}</Text>
-                  </View>
-                }
-                label={account.email}
-                subtitle={accountSubtitle(account)}
-                onPress={() => switchAccount(account)}
-                disabled={switchingId !== null}
-                accessibilityHint={isActive ? 'Active mailbox' : 'Makes this the active mailbox'}
-                rightElement={
-                  switchingId === account.accountId ? (
-                    <ActivityIndicator size="small" color={colors.muted} />
-                  ) : isActive ? (
-                    <Check size={18} color={colors.accent} />
-                  ) : undefined
-                }
-              />
-            );
-          })}
-          <SettingsRow
-            icon={<UserPlus size={18} color={iconColor} />}
-            label="Add account"
-            subtitle="Gmail, Outlook or any IMAP mailbox"
-            onPress={() => setSheet('addAccount')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<Users size={18} color={iconColor} />}
-            label="Manage accounts"
-            subtitle="Sync or disconnect addresses"
-            onPress={() => setSheet('accounts')}
-            showChevron
-            isLast
-          />
-        </SettingsSection>
-
-        {!initialLoading && accounts.length === 0 && !loadError ? (
+        {!initialLoading && accounts.length === 0 && !loadError && q === '' ? (
           <View style={styles.stateBlock}>
             <InlineState empty="No mailboxes connected yet." />
           </View>
@@ -494,118 +879,34 @@ export const SettingsScreen: React.FC = () => {
             <InlineState error={accountNotice} />
           </View>
         ) : null}
-
-        <SettingsSection title="Mail">
-          <SettingsRow
-            icon={<Sliders size={18} color={iconColor} />}
-            label="Swipe actions"
-            subtitle={`Left: ${getSwipeActionLabel(swipePrefs.left)} · Right: ${getSwipeActionLabel(swipePrefs.right)}`}
-            onPress={() => setSheet('swipe')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<Clock size={18} color={iconColor} />}
-            label="Undo send"
-            value={undoLabel(undoSeconds)}
-            onPress={pickUndoSend}
-            disabled={savingPref === 'undoSend'}
-            showChevron
-          />
-          <SettingsRow
-            icon={<FileText size={18} color={iconColor} />}
-            label="Hide signatures in threads"
-            rightElement={
-              <ObsidianSwitch
-                value={prefs.hideSignatures === true}
-                onValueChange={(next) => updatePref('hideSignatures', { hideSignatures: next })}
-                disabled={savingPref === 'hideSignatures'}
-                accessibilityLabel="Hide signatures in threads"
-              />
-            }
-          />
-          <SettingsRow
-            icon={<Tag size={18} color={iconColor} />}
-            label="Labels"
-            onPress={() => setSheet('labels')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<Shield size={18} color={iconColor} />}
-            label="Blocked senders"
-            onPress={() => setSheet('blocked')}
-            showChevron
-            isLast
-          />
-        </SettingsSection>
-
         {prefError ? (
           <View style={styles.stateBlock}>
             <InlineState error={prefError} />
           </View>
         ) : null}
-
-        <SettingsSection title="Preferences">
-          <SettingsRow
-            icon={<Moon size={18} color={iconColor} />}
-            label="Appearance"
-            value={`${THEME_LABELS[themePrefs.theme]}${themePrefs.highContrast ? ' · High contrast' : ''}`}
-            onPress={() => setSheet('theme')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<Bell size={18} color={iconColor} />}
-            label="Notifications"
-            value={notificationPrefs.enabled ? NOTIFICATION_MODE_LABELS[notificationPrefs.mode] : 'Off'}
-            onPress={() => setSheet('notifications')}
-            showChevron
-            isLast
-          />
-        </SettingsSection>
-
-        <SettingsSection title="Support">
-          <SettingsRow
-            icon={<HelpCircle size={18} color={iconColor} />}
-            label="Send feedback"
-            onPress={() => setSheet('feedback')}
-            showChevron
-          />
-          <SettingsRow
-            icon={<FileText size={18} color={iconColor} />}
-            label="Export my data"
-            subtitle="Threads, drafts and labels as JSON"
-            onPress={handleExport}
-            disabled={exporting}
-            rightElement={exporting ? <ActivityIndicator size="small" color={colors.muted} /> : undefined}
-            isLast
-          />
-        </SettingsSection>
-
         {exportError ? (
           <View style={styles.stateBlock}>
             <InlineState error={exportError} onRetry={handleExport} />
           </View>
         ) : null}
 
-        <SettingsSection title="Advanced">
-          <SettingsRow
-            icon={<Server size={18} color={iconColor} />}
-            label="Server"
-            value={customServerUrl ? hostOf(customServerUrl) : `${hostOf(DEFAULT_API_BASE_URL)} (default)`}
-            onPress={openServerSheet}
-            showChevron
-          />
-          <SettingsRow icon={<Info size={18} color={iconColor} />} label="Version" value={APP_VERSION_LABEL} isLast />
-        </SettingsSection>
+        {sections}
 
-        <SettingsSection>
-          <SettingsRow
-            label={loggingOut ? 'Signing out…' : 'Sign out'}
-            destructive
-            onPress={confirmLogout}
-            disabled={loggingOut}
-            isLast
-          />
-        </SettingsSection>
+        {signOutVisible ? (
+          <SettingsSection>
+            <SettingsRow
+              label={loggingOut ? 'Signing out…' : 'Sign out'}
+              destructive
+              onPress={confirmLogout}
+              disabled={loggingOut}
+              isLast
+            />
+          </SettingsSection>
+        ) : null}
+
+        {q !== '' && !sections.some(Boolean) && !signOutVisible ? (
+          <InlineState empty={`No settings match “${query.trim()}”.`} />
+        ) : null}
       </ScrollView>
 
       <SwipeSettingsModal
@@ -782,6 +1083,24 @@ const useStyles = makeStyles((c) => ({
     color: '#FFFFFF',
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.semibold,
+  },
+  searchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: c.surface,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: c.borderSubtle,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+    marginBottom: spacing.lg,
+  },
+  searchInput: {
+    flex: 1,
+    color: c.text,
+    fontSize: typography.fontSizes.base,
+    paddingVertical: 0,
   },
   stateBlock: {
     marginTop: -spacing.md,

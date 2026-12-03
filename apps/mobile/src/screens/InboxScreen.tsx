@@ -62,6 +62,7 @@ import {
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
 import { FolderDrawer } from '../components/FolderDrawer';
+import { ListFilterIcon } from '../components/mail-icons';
 import {
   DEFAULT_SWIPE_PREFS,
   DraftRow,
@@ -80,6 +81,7 @@ export interface InboxScreenProps {
     navigate: {
       (screen: 'ThreadDetail', params: { threadId: string; subject: string }): void;
       (screen: 'Compose', params?: ComposeParams): void;
+      (screen: 'Settings'): void;
     };
   };
 }
@@ -574,9 +576,10 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     applyLocal(ids, patch);
     const target = patch.folder;
     const isMove = target === 'INBOX' || target === 'ARCHIVE' || target === 'TRASH' || target === 'SPAM';
-    const flags: { unread?: boolean; flagged?: boolean } = {};
+    const flags: { unread?: boolean; flagged?: boolean; pinned?: boolean } = {};
     if (patch.unread !== undefined) flags.unread = patch.unread;
     if (patch.flagged !== undefined) flags.flagged = patch.flagged;
+    if (patch.pinned !== undefined) flags.pinned = patch.pinned;
     const results = await Promise.all(
       ids.map(async (id): Promise<Thread | 'ok' | null> => {
         try {
@@ -619,6 +622,9 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         return;
       case 'toggleFlag':
         void updateThreads(ids, { flagged: !thread.flagged });
+        return;
+      case 'togglePin':
+        void updateThreads(ids, { pinned: !thread.pinned });
         return;
       case 'archive':
         if (thread.folder === 'ARCHIVE') return;
@@ -963,60 +969,103 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
       );
     }
 
+    const showFocusToggle = filtersApply && viewFilter === 'ALL';
+    const focusTab: Focus = focus === 'OTHER' ? 'OTHER' : 'FOCUSED';
     return (
       <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
-        <TouchableOpacity
-          style={styles.titleBlock}
-          onPress={() => setDrawerOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel={`${viewTitle}. Open folders and accounts`}
-        >
-          <Text style={styles.accountCaption} numberOfLines={1}>
-            {activeAccount?.email ?? 'QuantMail'}
-          </Text>
-          <View style={styles.titleRow}>
-            <TitleIcon size={22} color={colors.text} />
-            <Text style={styles.title} numberOfLines={1}>
-              {viewTitle}
+        <View style={styles.headerTopRow}>
+          <TouchableOpacity
+            onPress={() => setDrawerOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Open folders and accounts"
+            style={[
+              styles.accountAvatar,
+              { backgroundColor: avatarColor(activeAccount?.email ?? 'quantmail') },
+            ]}
+          >
+            <Text style={styles.accountInitials}>
+              {initialsFor(activeAccount?.displayName || activeAccount?.email || 'QM').slice(0, 2)}
             </Text>
-            {folder === 'INBOX' && inboxUnread > 0 ? (
-              <View style={styles.unreadPill}>
-                <Text style={styles.unreadPillText}>{formatUnread(inboxUnread)}</Text>
-              </View>
-            ) : null}
-            <ChevronDown size={16} color={colors.muted} />
-          </View>
-        </TouchableOpacity>
+          </TouchableOpacity>
 
-        <View style={styles.flexFill} />
+          <TouchableOpacity
+            style={styles.titleBlock}
+            onPress={() => setDrawerOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel={`${viewTitle}. Open folders and accounts`}
+          >
+            <View style={styles.titleRow}>
+              <TitleIcon size={18} color={colors.headerText} />
+              <Text style={styles.title} numberOfLines={1}>
+                {viewTitle}
+              </Text>
+              {folder === 'INBOX' && inboxUnread > 0 ? (
+                <View style={styles.unreadPill}>
+                  <Text style={styles.unreadPillText}>{formatUnread(inboxUnread)}</Text>
+                </View>
+              ) : null}
+              <ChevronDown size={16} color={colors.headerTextSecondary} />
+            </View>
+            <Text style={styles.accountCaption} numberOfLines={1}>
+              {activeAccount?.email ?? 'QuantMail'}
+            </Text>
+          </TouchableOpacity>
 
-        <TouchableOpacity
-          style={styles.headerButton}
-          onPress={() => void sync()}
-          disabled={!activeAccountId || syncing}
-          accessibilityRole="button"
-          accessibilityLabel="Sync mailbox"
-        >
-          {syncing ? (
-            <ActivityIndicator size="small" color={colors.accent} />
+          <View style={styles.flexFill} />
+
+          <TouchableOpacity
+            style={styles.headerButton}
+            onPress={() => void sync()}
+            disabled={!activeAccountId || syncing}
+            accessibilityRole="button"
+            accessibilityLabel="Sync mailbox"
+          >
+            {syncing ? (
+              <ActivityIndicator size="small" color={colors.headerText} />
+            ) : (
+              <RefreshCw size={18} color={colors.headerText} />
+            )}
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.headerBottomRow}>
+          {showFocusToggle ? (
+            <View style={styles.focusToggle} accessibilityRole="tablist">
+              {(['FOCUSED', 'OTHER'] as Focus[]).map((tab) => {
+                const active = focus !== 'ALL' && focusTab === tab;
+                return (
+                  <TouchableOpacity
+                    key={tab}
+                    onPress={() => setFocus(active ? 'ALL' : tab)}
+                    style={[styles.focusTab, active && styles.focusTabActive]}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    accessibilityLabel={tab === 'FOCUSED' ? 'Focused' : 'Other'}
+                  >
+                    <Text style={[styles.focusTabText, active && styles.focusTabTextActive]}>
+                      {tab === 'FOCUSED' ? 'Focused' : 'Other'}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
           ) : (
-            <RefreshCw size={17} color={colors.textSecondary} />
+            <View style={styles.flexFill} />
           )}
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          onPress={() => setDrawerOpen(true)}
-          accessibilityRole="button"
-          accessibilityLabel="Switch account"
-          style={[
-            styles.accountAvatar,
-            { backgroundColor: avatarColor(activeAccount?.email ?? 'quantmail') },
-          ]}
-        >
-          <Text style={styles.accountInitials}>
-            {initialsFor(activeAccount?.displayName || activeAccount?.email || 'QM').slice(0, 2)}
-          </Text>
-        </TouchableOpacity>
+          <View style={styles.flexFill} />
+          <TouchableOpacity
+            style={[styles.headerFilter, activeFilterCount > 0 && styles.headerFilterActive]}
+            onPress={() => setFilterOpen(true)}
+            disabled={isDrafts}
+            accessibilityRole="button"
+            accessibilityLabel={activeFilterCount > 0 ? `Filter, ${activeFilterCount} active` : 'Filter'}
+          >
+            <ListFilterIcon size={16} color={colors.headerText} />
+            <Text style={styles.headerFilterText}>
+              {activeFilterCount > 0 ? `Filter (${activeFilterCount})` : 'Filter'}
+            </Text>
+          </TouchableOpacity>
+        </View>
       </View>
     );
   };
@@ -1313,8 +1362,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     );
   };
 
-  const filterDisabled = isDrafts;
-
   return (
     <View style={styles.screen}>
       {renderHeader()}
@@ -1352,26 +1399,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
       {!isSelectionMode ? (
         <rn.Animated.View style={[styles.bottomBar, { transform: [{ translateY: lift }] }]}>
-          <TouchableOpacity
-            style={[styles.barButton, activeFilterCount > 0 && styles.barButtonActive]}
-            onPress={() => setFilterOpen(true)}
-            disabled={filterDisabled}
-            accessibilityRole="button"
-            accessibilityLabel={
-              activeFilterCount > 0 ? `Filters, ${activeFilterCount} active` : 'Filters'
-            }
-          >
-            <SlidersHorizontal
-              size={19}
-              color={filterDisabled ? colors.textDisabled : activeFilterCount > 0 ? colors.accent : colors.textSecondary}
-            />
-            {activeFilterCount > 0 ? (
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>{activeFilterCount}</Text>
-              </View>
-            ) : null}
-          </TouchableOpacity>
-
           <View style={styles.searchPill}>
             <Search size={16} color={colors.muted} />
             <TextInput
@@ -1403,7 +1430,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             accessibilityRole="button"
             accessibilityLabel="Compose new message"
           >
-            <SquarePen size={20} color={colors.textInverse} />
+            <SquarePen size={22} color={colors.onBrand} />
           </TouchableOpacity>
         </rn.Animated.View>
       ) : null}
@@ -1424,6 +1451,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         onSelectView={(view) => selectView(view)}
         listsError={listsError}
         onRetryLists={() => void loadLists()}
+        onOpenSettings={() => navigation.navigate('Settings')}
         onClose={() => setDrawerOpen(false)}
       />
 
@@ -1583,20 +1611,68 @@ const useStyles = makeStyles((colors) => ({
 
   // Header
   header: {
+    backgroundColor: colors.headerBackground,
+    paddingHorizontal: spacing.base,
+    paddingBottom: spacing.sm,
+    gap: spacing.sm,
+  },
+  headerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+  },
+  headerBottomRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    paddingHorizontal: spacing.base,
-    paddingBottom: spacing.sm,
+  },
+  focusToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 2,
+    borderRadius: radii.full,
+    backgroundColor: colors.headerChip,
+  },
+  focusTab: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+  },
+  focusTabActive: {
+    backgroundColor: colors.headerText,
+  },
+  focusTabText: {
+    color: colors.headerText,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  focusTabTextActive: {
+    color: colors.headerBackground,
+  },
+  headerFilter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+  },
+  headerFilterActive: {
+    backgroundColor: colors.headerChip,
+  },
+  headerFilterText: {
+    color: colors.headerText,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
   titleBlock: {
     flexShrink: 1,
   },
   accountCaption: {
-    color: colors.muted,
+    color: colors.headerTextSecondary,
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.medium,
-    marginBottom: 2,
+    marginTop: 1,
   },
   titleRow: {
     flexDirection: 'row',
@@ -1604,10 +1680,9 @@ const useStyles = makeStyles((colors) => ({
     gap: spacing.sm,
   },
   title: {
-    color: colors.text,
-    fontSize: typography.fontSizes.xl,
-    fontWeight: typography.fontWeights.heavy,
-    letterSpacing: typography.letterSpacing.tight,
+    color: colors.headerText,
+    fontSize: typography.fontSizes.lg,
+    fontWeight: typography.fontWeights.bold,
     flexShrink: 1,
   },
   unreadPill: {
@@ -1615,12 +1690,12 @@ const useStyles = makeStyles((colors) => ({
     height: 20,
     paddingHorizontal: 7,
     borderRadius: radii.full,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.headerChip,
     alignItems: 'center',
     justifyContent: 'center',
   },
   unreadPillText: {
-    color: colors.textInverse,
+    color: colors.headerText,
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.bold,
   },
@@ -1630,16 +1705,15 @@ const useStyles = makeStyles((colors) => ({
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
   },
   accountAvatar: {
-    width: 36,
-    height: 36,
+    width: 32,
+    height: 32,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: colors.headerChip,
   },
   accountInitials: {
     color: colors.text,
@@ -1698,7 +1772,7 @@ const useStyles = makeStyles((colors) => ({
   },
   chipRow: {
     paddingHorizontal: spacing.base,
-    paddingBottom: spacing.sm,
+    paddingVertical: spacing.sm,
     gap: spacing.sm,
   },
   viewChip: {
@@ -1713,8 +1787,8 @@ const useStyles = makeStyles((colors) => ({
     borderColor: colors.border,
   },
   viewChipActive: {
-    backgroundColor: colors.accentSubtle,
-    borderColor: colors.accent,
+    backgroundColor: colors.brandSubtle,
+    borderColor: colors.brand,
   },
   viewChipText: {
     color: colors.textSecondary,
@@ -1722,7 +1796,7 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.medium,
   },
   viewChipTextActive: {
-    color: colors.accent,
+    color: colors.brand,
     fontWeight: typography.fontWeights.semibold,
   },
   viewChipEmoji: {
@@ -1921,12 +1995,17 @@ const useStyles = makeStyles((colors) => ({
     paddingVertical: 0,
   },
   composeButton: {
-    width: 46,
-    height: 46,
-    borderRadius: radii.full,
+    width: 56,
+    height: 56,
+    borderRadius: radii.lg,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.accent,
+    backgroundColor: colors.brand,
+    shadowColor: '#000000',
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
   },
 
   // Sheets

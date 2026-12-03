@@ -37,9 +37,12 @@ import {
   Filter,
   Sparkles,
   User,
+  Calendar as CalendarIcon,
+  Users as PeopleIcon,
+  Paperclip as FilesIcon,
 } from 'lucide-react-native';
 
-import { colors } from '../theme/colors';
+import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { spacing, radii, typography, buttonStyles } from '../theme/spacing';
 import {
   Thread,
@@ -57,6 +60,14 @@ import { InboxScreen } from '../screens/InboxScreen';
 import { ThreadScreen } from '../screens/ThreadScreen';
 import { ComposeScreen as NotionComposeScreen } from '../screens/ComposeScreen';
 import { SearchScreen as NotionSearchScreen } from '../screens/SearchScreen';
+import { CalendarScreen } from '../screens/CalendarScreen';
+import { EventDetailScreen } from '../screens/EventDetailScreen';
+import { EventEditorScreen } from '../screens/EventEditorScreen';
+import { PeopleScreen } from '../screens/PeopleScreen';
+import { ContactDetailScreen } from '../screens/ContactDetailScreen';
+import { ContactEditorScreen } from '../screens/ContactEditorScreen';
+import { FilesScreen } from '../screens/FilesScreen';
+import { FileViewerScreen } from '../screens/FileViewerScreen';
 import { SettingsScreen as NotionSettingsScreen } from '../screens/SettingsScreen';
 
 const Tab = createBottomTabNavigator<RootTabParamList>();
@@ -70,6 +81,8 @@ const CATEGORIES: Category[] = ['PRIMARY', 'UPDATES', 'SOCIAL', 'PROMOTIONS', 'F
 // ============================================================================
 
 export function MailScreen() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const navigation = useNavigation<any>();
   const [threads, setThreads] = useState<Thread[]>([]);
   const [activeFolder, setActiveFolder] = useState<Folder>('INBOX');
@@ -374,6 +387,8 @@ export function MailScreen() {
 // ============================================================================
 
 export function SearchScreen() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const navigation = useNavigation<any>();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Thread[]>([]);
@@ -519,6 +534,8 @@ export function SearchScreen() {
 // ============================================================================
 
 export function ThreadDetailScreen() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
   const { threadId, subject } = route.params || {};
@@ -679,6 +696,8 @@ export function ThreadDetailScreen() {
 // ============================================================================
 
 export function ComposeScreen() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
   const params = route.params || {};
@@ -809,6 +828,8 @@ export function ComposeScreen() {
 // ============================================================================
 
 export function AccountConnectScreen() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const navigation = useNavigation<any>();
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -972,20 +993,19 @@ function ComposeRoute() {
 // ============================================================================
 
 export function MainTabNavigator() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   return (
     <Tab.Navigator
       screenOptions={{
         headerShown: false,
         tabBarStyle: {
-          backgroundColor: colors.surface,
+          backgroundColor: colors.tabBarBackground,
           borderTopColor: colors.border,
-          borderTopWidth: 1,
-          height: 60,
-          paddingBottom: 8,
-          paddingTop: 6,
+          borderTopWidth: 0.5,
         },
-        tabBarActiveTintColor: colors.accent,
-        tabBarInactiveTintColor: colors.muted,
+        tabBarActiveTintColor: colors.tabBarActive,
+        tabBarInactiveTintColor: colors.tabBarInactive,
         tabBarLabelStyle: {
           fontSize: 10,
           fontWeight: '600',
@@ -1003,6 +1023,36 @@ export function MainTabNavigator() {
         }}
       />
       <Tab.Screen
+        name="Calendar"
+        component={CalendarScreen}
+        options={{
+          tabBarLabel: 'Calendar',
+          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
+            <CalendarIcon size={size} color={color} />
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="People"
+        component={PeopleScreen}
+        options={{
+          tabBarLabel: 'People',
+          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
+            <PeopleIcon size={size} color={color} />
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="Files"
+        component={FilesScreen}
+        options={{
+          tabBarLabel: 'Files',
+          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
+            <FilesIcon size={size} color={color} />
+          ),
+        }}
+      />
+      <Tab.Screen
         name="Search"
         component={NotionSearchScreen}
         options={{
@@ -1016,7 +1066,10 @@ export function MainTabNavigator() {
         name="Settings"
         component={NotionSettingsScreen}
         options={{
+          // Hidden from the tab bar (Outlook-style); reached from the folder drawer gear/avatar.
           tabBarLabel: 'Settings',
+          tabBarButton: () => null,
+          tabBarItemStyle: { display: 'none' },
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
             <SettingsIcon size={size} color={color} />
           ),
@@ -1031,6 +1084,8 @@ export function MainTabNavigator() {
 // ============================================================================
 
 export function RootNavigator() {
+  const { colors } = useTheme();
+  const styles = useStyles();
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -1081,6 +1136,11 @@ export function RootNavigator() {
     >
       <Stack.Screen name="MainTabs" component={MainTabNavigator} />
       <Stack.Screen name="ThreadDetail" component={ThreadRoute} />
+      <Stack.Screen name="EventDetail" component={EventDetailScreen} />
+      <Stack.Screen name="EventEditor" component={EventEditorScreen} options={{ presentation: 'modal' }} />
+      <Stack.Screen name="ContactDetail" component={ContactDetailScreen} />
+      <Stack.Screen name="ContactEditor" component={ContactEditorScreen} options={{ presentation: 'modal' }} />
+      <Stack.Screen name="FileViewer" component={FileViewerScreen} />
       <Stack.Screen
         name="Compose"
         component={ComposeRoute}
@@ -1099,7 +1159,7 @@ export function RootNavigator() {
 // Stylesheet - Obsidian Design Tokens
 // ============================================================================
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   screenContainer: {
     flex: 1,
     backgroundColor: colors.background,
@@ -1783,4 +1843,4 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-});
+}));

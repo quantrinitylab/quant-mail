@@ -28,6 +28,10 @@ export interface Label {
   color: string;
   icon?: string;
   rules?: LabelRule[];
+  /** Parent folder id for nested folders (depth <= 3). */
+  parentId?: string | null;
+  /** Shown under Favorites in the folder pane. */
+  favorite?: boolean;
   createdAt: string;
 }
 
@@ -38,6 +42,10 @@ export interface ThreadFilters {
   from?: string;
   unread?: boolean;
   hasAttachment?: boolean;
+  /** Contract spelling (`hasAttachments=true`); sent alongside `hasAttachment`. */
+  hasAttachments?: boolean;
+  pinned?: boolean;
+  mentions?: boolean;
   category?: MailCategory;
   focus?: InboxFocus;
   flaggedOnly?: boolean;
@@ -59,7 +67,32 @@ export interface MailView {
 export type MailThread = MailThreadSummary & {
   labels?: string[];
   hasAttachments?: boolean;
+  pinned?: boolean;
+  importance?: MailImportance;
 };
+
+export type MailImportance = 'low' | 'normal' | 'high';
+export type MailDensity = 'comfortable' | 'cozy' | 'compact';
+export type ReadingPanePosition = 'right' | 'bottom' | 'off';
+export type SwipeAction = 'archive' | 'delete' | 'flag' | 'read' | 'move' | 'snooze' | 'none';
+
+export interface AutoReplyPrefs {
+  enabled: boolean;
+  start?: string;
+  end?: string;
+  internalMessage: string;
+  externalMessage: string;
+  externalAudience: 'none' | 'contacts' | 'all';
+}
+
+export interface CalendarPrefs {
+  weekStart: number;
+  workDays: number[];
+  workStart: string;
+  workEnd: string;
+  defaultView: 'day' | 'workweek' | 'week' | 'month';
+  timeZone?: string;
+}
 
 export type MoveFolder = 'INBOX' | 'ARCHIVE' | 'TRASH' | 'SPAM';
 export type ReportReason = 'phishing' | 'spam' | 'other';
@@ -75,8 +108,25 @@ export interface MailPrefs {
   hoverActions?: string[];
   swipeActions?: { left: string[]; right: string[] };
   undoSendSeconds?: number;
-  notifications?: { enabled: boolean; mode: string; senders: string[] };
+  notifications?: {
+    enabled: boolean;
+    mode?: string;
+    senders?: string[];
+    sound?: boolean;
+    focusedOnly?: boolean;
+  };
   shortcuts?: Record<string, unknown> | boolean;
+  density?: MailDensity;
+  readingPane?: ReadingPanePosition;
+  conversationView?: boolean;
+  focusedInbox?: boolean;
+  signature?: string;
+  signatureEnabled?: boolean;
+  autoReply?: AutoReplyPrefs;
+  swipeLeft?: SwipeAction;
+  swipeRight?: SwipeAction;
+  dnd?: { enabled: boolean; until?: string };
+  calendar?: CalendarPrefs;
   [key: string]: unknown;
 }
 
@@ -123,7 +173,12 @@ export function threadSearchParams(options: ThreadSearchOptions): URLSearchParam
   if (options.label) params.set('label', options.label);
   if (options.from && options.from.trim()) params.set('from', options.from.trim());
   if (options.unread) params.set('unread', 'true');
-  if (options.hasAttachment) params.set('hasAttachment', 'true');
+  if (options.hasAttachment || options.hasAttachments) {
+    params.set('hasAttachment', 'true');
+    params.set('hasAttachments', 'true');
+  }
+  if (options.pinned) params.set('pinned', 'true');
+  if (options.mentions) params.set('mentions', 'true');
   if (options.category) params.set('category', options.category);
   if (options.focus) params.set('focus', options.focus);
   if (options.flaggedOnly) params.set('flaggedOnly', 'true');
@@ -157,7 +212,7 @@ export async function searchThreadsPage(options: ThreadSearchOptions & { limit: 
 
 export async function patchThreadState(
   threadId: string,
-  patch: { unread?: boolean; flagged?: boolean },
+  patch: { unread?: boolean; flagged?: boolean; pinned?: boolean },
 ): Promise<void> {
   await request(`/v1/mail/threads/${id(threadId)}`, {
     method: 'PATCH',
@@ -221,7 +276,7 @@ export async function createLabel(input: {
 
 export async function updateLabel(
   labelId: string,
-  patch: Partial<Pick<Label, 'name' | 'color' | 'icon' | 'rules'>>,
+  patch: Partial<Pick<Label, 'name' | 'color' | 'icon' | 'rules' | 'parentId' | 'favorite'>>,
 ): Promise<Label | null> {
   const body = { ...patch };
   if (body.name !== undefined) body.name = cleanName(body.name);

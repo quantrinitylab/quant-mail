@@ -22,13 +22,16 @@ import {
   RefreshCw,
   Search as SearchIcon,
   Tag,
-  Send as Reply,
-  Users as ReplyAll,
-  Mail as Forward,
   ShieldAlert,
   ShieldCheck,
   Trash2,
 } from 'lucide-react-native';
+import {
+  EllipsisIcon,
+  ForwardIcon as Forward,
+  ReplyAllIcon as ReplyAll,
+  ReplyIcon as Reply,
+} from '../components/mail-icons';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Message, RootStackParamList } from '../types';
@@ -210,6 +213,9 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     if (thread.flagged) {
       chips.push({ key: 'flag', text: 'STARRED', color: colors.warning });
     }
+    if (thread.pinned) {
+      chips.push({ key: 'pin', text: 'PINNED', color: colors.accent });
+    }
     if (thread.snoozedUntil) {
       chips.push({
         key: 'snooze',
@@ -270,7 +276,10 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     }
   };
 
-  const applyPatch = async (patch: { unread?: boolean; flagged?: boolean }, busyKey: string): Promise<void> => {
+  const applyPatch = async (
+    patch: { unread?: boolean; flagged?: boolean; pinned?: boolean },
+    busyKey: string,
+  ): Promise<void> => {
     if (!thread || busyAction !== null) return;
     setBusyAction(busyKey);
     const previous = thread;
@@ -502,7 +511,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             accessibilityRole="button"
             accessibilityLabel="More actions"
           >
-            <Text style={styles.moreText}>More</Text>
+            <EllipsisIcon size={20} color={colors.textSecondary} />
           </TouchableOpacity>
         </>
       ) : null}
@@ -556,8 +565,13 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     },
     {
       id: 'star',
-      label: thread.flagged ? 'Remove star' : 'Star',
+      label: thread.flagged ? 'Remove flag' : 'Flag',
       onPress: () => void applyPatch({ flagged: !thread.flagged }, 'flag'),
+    },
+    {
+      id: 'pin',
+      label: thread.pinned ? 'Unpin' : 'Pin to top',
+      onPress: () => void applyPatch({ pinned: !thread.pinned }, 'pin'),
     },
     {
       id: 'read',
@@ -792,7 +806,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           accessibilityRole="button"
           accessibilityLabel="Reply"
         >
-          <Reply size={18} color={colors.text} />
+          <Reply size={20} color={colors.brand} />
           <Text style={styles.actionLabel}>Reply</Text>
         </TouchableOpacity>
         <TouchableOpacity
@@ -801,7 +815,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           accessibilityRole="button"
           accessibilityLabel="Reply all"
         >
-          <ReplyAll size={18} color={colors.text} />
+          <ReplyAll size={20} color={colors.brand} />
           <Text style={styles.actionLabel}>Reply all</Text>
         </TouchableOpacity>
         <TouchableOpacity
@@ -810,7 +824,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           accessibilityRole="button"
           accessibilityLabel="Forward"
         >
-          <Forward size={18} color={colors.text} />
+          <Forward size={20} color={colors.brand} />
           <Text style={styles.actionLabel}>Forward</Text>
         </TouchableOpacity>
       </View>
@@ -1086,10 +1100,10 @@ const useStyles = makeStyles((colors) => ({
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
     borderRadius: radii.full,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.brand,
   },
   retryText: {
-    color: colors.textInverse,
+    color: colors.onBrand,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.semibold,
   },
@@ -1110,11 +1124,6 @@ const useStyles = makeStyles((colors) => ({
   },
   topSpacer: {
     flex: 1,
-  },
-  moreText: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
   },
   scroll: {
     paddingHorizontal: spacing.base,

@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { Modal, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import {
   Archive,
@@ -12,6 +12,7 @@ import {
   FileText,
   Tag,
   Filter,
+  Settings,
 } from 'lucide-react-native';
 import { makeStyles, ThemeColors, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -29,6 +30,8 @@ export interface FolderDrawerProps {
   onSelectFolder: (folder: Folder) => void;
   onOpenContacts?: () => void;
   onOpenTemplates?: () => void;
+  /** Opens the Settings screen (the Settings tab is hidden from the tab bar). */
+  onOpenSettings?: () => void;
   onClose: () => void;
   /** Labels from GET /v1/labels. */
   labels?: MailLabel[];
@@ -92,6 +95,7 @@ export function FolderDrawer({
   onSelectFolder,
   onOpenContacts,
   onOpenTemplates,
+  onOpenSettings,
   onClose,
   labels = [],
   views = [],
@@ -129,6 +133,11 @@ export function FolderDrawer({
 
   const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
 
+  const openSettings = () => {
+    onClose();
+    onOpenSettings?.();
+  };
+
   return (
     <Modal visible={visible} transparent animationType="none" onRequestClose={close}>
       <View style={styles.overlay}>
@@ -141,14 +150,26 @@ export function FolderDrawer({
         <rn.Animated.View style={[styles.drawer, { width, transform: [{ translateX }] }]}>
           <View style={styles.brandRow}>
             <Text style={styles.brand}>QUANTMAIL</Text>
-            <TouchableOpacity
-              onPress={close}
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-              accessibilityRole="button"
-              accessibilityLabel="Close drawer"
-            >
-              <Text style={styles.close}>x</Text>
-            </TouchableOpacity>
+            <View style={styles.brandActions}>
+              {onOpenSettings ? (
+                <TouchableOpacity
+                  onPress={openSettings}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Settings"
+                >
+                  <Settings size={20} color={colors.textSecondary} />
+                </TouchableOpacity>
+              ) : null}
+              <TouchableOpacity
+                onPress={close}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                accessibilityRole="button"
+                accessibilityLabel="Close drawer"
+              >
+                <Text style={styles.close}>x</Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
@@ -163,6 +184,7 @@ export function FolderDrawer({
                     key={account.accountId}
                     activeOpacity={0.8}
                     onPress={() => onSelectAccount(account)}
+                    onLongPress={onOpenSettings ? openSettings : undefined}
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
                     accessibilityLabel={`Switch to ${account.email}`}
@@ -207,7 +229,7 @@ export function FolderDrawer({
                   style={[styles.folderRow, active && styles.folderRowActive]}
                 >
                   <View style={[styles.folderIcon, active && styles.folderIconActive]}>
-                    <Icon size={17} color={active ? colors.accent : colors.textSecondary} />
+                    <Icon size={17} color={active ? colors.brand : colors.textSecondary} />
                   </View>
                   <Text style={[styles.folderLabel, active && styles.folderLabelActive]}>{meta.label}</Text>
                   {count > 0 ? (
@@ -345,12 +367,42 @@ export function FolderDrawer({
             ) : null}
           </ScrollView>
 
-          <View style={styles.footer}>
-            <Text style={styles.footerLabel} numberOfLines={1}>
-              {activeAccount ? activeAccount.email : 'No account selected'}
-            </Text>
-            <Text style={styles.footerMeta}>SOVEREIGN OBSIDIAN CLIENT</Text>
-          </View>
+          {onOpenSettings ? (
+            <TouchableOpacity
+              style={styles.footer}
+              activeOpacity={0.8}
+              onPress={openSettings}
+              accessibilityRole="button"
+              accessibilityLabel={`Account and settings${activeAccount ? ` for ${activeAccount.email}` : ''}`}
+            >
+              <View style={styles.footerRow}>
+                <View
+                  style={[
+                    styles.avatar,
+                    { backgroundColor: avatarColor(activeAccount?.email ?? 'QuantMail') },
+                  ]}
+                >
+                  <Text style={styles.avatarText}>
+                    {initialsFor(activeAccount?.displayName || activeAccount?.email || 'QM')}
+                  </Text>
+                </View>
+                <View style={styles.accountText}>
+                  <Text style={styles.footerLabel} numberOfLines={1}>
+                    {activeAccount ? activeAccount.email : 'No account selected'}
+                  </Text>
+                  <Text style={styles.footerMeta}>Account and settings</Text>
+                </View>
+                <Settings size={18} color={colors.textSecondary} />
+              </View>
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.footer}>
+              <Text style={styles.footerLabel} numberOfLines={1}>
+                {activeAccount ? activeAccount.email : 'No account selected'}
+              </Text>
+              <Text style={styles.footerMeta}>QuantMail</Text>
+            </View>
+          )}
         </rn.Animated.View>
       </View>
     </Modal>
@@ -391,6 +443,16 @@ const useStyles = makeStyles((colors) => ({
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.heavy,
     letterSpacing: typography.letterSpacing.wider,
+  },
+  brandActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.base,
+  },
+  footerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
   },
   close: {
     color: colors.textSecondary,
@@ -479,8 +541,8 @@ const useStyles = makeStyles((colors) => ({
     borderLeftColor: 'transparent',
   },
   folderRowActive: {
-    backgroundColor: colors.accentSubtle,
-    borderLeftColor: colors.accent,
+    backgroundColor: colors.brandSubtle,
+    borderLeftColor: colors.brand,
   },
   folderIcon: {
     width: 30,

@@ -179,7 +179,10 @@ export function visibleDays(view: ViewKey, anchor: Date, prefs: CalendarPrefs): 
       const s = startOfWeek(a, prefs.weekStart);
       const work = prefs.workDays.length ? prefs.workDays : [1, 2, 3, 4, 5];
       const days = Array.from({ length: 7 }, (_, i) => addDays(s, i)).filter((d) => work.includes(d.getDay()));
-      return days.length ? days : [a];
+      if (!days.length) return [a];
+      // On a day after the week's last work day (e.g. Saturday), show the coming work week.
+      if (a > days[days.length - 1]) return days.map((d) => addDays(d, 7));
+      return days;
     }
     case 'month': {
       const s = startOfWeek(startOfMonth(a), prefs.weekStart);

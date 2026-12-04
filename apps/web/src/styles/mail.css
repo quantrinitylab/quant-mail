@@ -500,6 +500,19 @@
   }
   .list-head > .filter-bar {
     padding: 0;
+    gap: 5px;
+  }
+  .list-head .filter-chip {
+    padding: 0 8px;
+  }
+  /* The sender box takes the leftover width so it stays on the chip row. */
+  .list-head .filter-from {
+    flex: 1 1 0;
+    min-width: 72px;
+    max-width: 220px;
+  }
+  .list-head .filter-from input {
+    width: 100%;
   }
   .list-title {
     font-size: 18px;

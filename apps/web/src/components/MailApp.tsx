@@ -2293,6 +2293,14 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
             <X size={16} aria-hidden />
           </button>
         </div>
+        <form
+          noValidate
+          className="modal-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
         <div className="modal-body">
           <div className="field">
             <label htmlFor="connect-provider">Provider</label>
@@ -2332,6 +2340,11 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
               autoComplete="off"
             />
           </div>
+
+          {provider === 'QUANT_MOX' || provider === 'GMAIL_OAUTH' || provider === 'OUTLOOK_GRAPH' ? (
+            // Chrome wants a username before any password field in a form; type="hidden" is ignored.
+            <input type="text" hidden readOnly autoComplete="username" value={email} tabIndex={-1} aria-hidden />
+          ) : null}
 
           {provider === 'QUANT_MOX' ? (
             <div className="field">
@@ -2394,7 +2407,7 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
                   className="input"
                   value={username}
                   onChange={(event) => setUsername(event.target.value)}
-                  autoComplete="off"
+                  autoComplete="username"
                   spellCheck={false}
                 />
               </div>
@@ -2416,7 +2429,7 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
           {error ? <div className="inline-error">{error}</div> : null}
         </div>
         <div className="modal-foot">
-          <button type="button" className="btn primary" onClick={() => void submit()} disabled={busy}>
+          <button type="submit" className="btn primary" disabled={busy}>
             {busy ? <span className="spinner" aria-hidden /> : null}
             Connect
           </button>
@@ -2425,6 +2438,7 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
             Cancel
           </button>
         </div>
+        </form>
       </div>
     </div>
   );

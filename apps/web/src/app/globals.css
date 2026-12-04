@@ -1732,6 +1732,14 @@ a:hover {
   flex: none;
 }
 
+/* A form wrapping .modal-body + .modal-foot keeps the modal's column layout so the body still scrolls. */
+.modal-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .modal-body {
   padding: 16px;
   overflow-y: auto;

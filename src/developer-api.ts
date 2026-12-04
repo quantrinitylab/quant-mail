@@ -550,7 +550,7 @@ export class DeveloperApiEngine {
     let finalSubject = input.subject;
 
     if (input.templateId) {
-      const rendered = this.templates.render(input.templateId, input.variables ?? {});
+      const rendered = this.templates.render(input.templateId, input.variables ?? {}, ownerId);
       finalHtml = rendered.html;
       finalText = rendered.text;
       if (rendered.subject && (!finalSubject || finalSubject === '')) {

@@ -321,13 +321,15 @@ function toSnippet(raw: unknown): Snippet | null {
 export async function listSnippets(): Promise<Snippet[]> {
   const data = await request<{ data?: unknown[] }>('/v1/templates');
   const list = Array.isArray(data?.data) ? data.data : [];
-  return list.map(toSnippet).filter((s): s is Snippet => s !== null);
+  // System templates (welcome, OTP, ...) are server mail, not the user's snippets.
+  const own = list.filter((t) => !(t && typeof t === 'object' && (t as Record<string, unknown>).system === true));
+  return own.map(toSnippet).filter((s): s is Snippet => s !== null);
 }
 
 /**
  * Creates via POST /v1/templates; updates via PATCH /v1/templates/:id.
- * Until the server ships PATCH, a 404 on update falls back to the POST upsert
- * (which accepts `id`), so edits still persist for real.
+ * A 404 on update (snippet deleted elsewhere) falls back to the POST upsert,
+ * which accepts `id`, so the edit still persists.
  */
 export async function saveSnippet(input: SnippetInput): Promise<Snippet> {
   const name = input.name.trim().slice(0, SNIPPET_NAME_MAX);
@@ -360,7 +362,7 @@ export async function saveSnippet(input: SnippetInput): Promise<Snippet> {
   return record;
 }
 
-/** PATCH /v1/templates/:id with only the icon. Throws (404) until the server supports it. */
+/** PATCH /v1/templates/:id with only the icon. */
 export async function updateSnippetIcon(id: string, icon: string | null): Promise<Snippet> {
   const res = await request<Record<string, unknown>>(`/v1/templates/${encodeURIComponent(id)}`, {
     method: 'PATCH',

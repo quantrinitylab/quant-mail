@@ -299,10 +299,21 @@ const TEMPLATE_CATEGORIES: TemplateCategory[] = ['QUICK_REPLY', 'SNIPPET', 'OUTR
 export async function listTemplates(): Promise<EmailTemplateSnippet[]> {
   const res = await apiClient.call<unknown>('/v1/templates', { method: 'GET' });
   const out: EmailTemplateSnippet[] = [];
-  for (const item of listFrom(res, 'templates')) {
+  // Server shape: { data: EmailTemplate[] } with html/text; older shapes used { templates } + body.
+  const items = listFrom(res, 'data');
+  for (const item of items.length > 0 ? items : listFrom(res, 'templates')) {
     const obj = asObject(item);
+    // System templates (welcome, OTP, ...) are server mail, not the user's snippets.
+    if (obj.system === true) continue;
     const templateId = str(obj.templateId) ?? str(obj.id);
-    const body = typeof obj.body === 'string' ? obj.body : undefined;
+    const body =
+      typeof obj.body === 'string'
+        ? obj.body
+        : typeof obj.text === 'string'
+          ? obj.text
+          : typeof obj.html === 'string'
+            ? obj.html.replace(/<[^>]+>/g, '').trim()
+            : undefined;
     if (!templateId || body === undefined) continue;
     const category = TEMPLATE_CATEGORIES.includes(obj.category as TemplateCategory)
       ? (obj.category as TemplateCategory)

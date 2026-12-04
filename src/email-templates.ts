@@ -6,6 +6,9 @@ export interface EmailTemplate {
   subject?: string;
   html: string;
   text?: string;
+  icon?: string;
+  /** True for the built-in templates (otp, welcome, ...); they are shared and read-only. */
+  system?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -16,6 +19,77 @@ export interface CreateTemplateInput {
   subject?: string;
   html: string;
   text?: string;
+  icon?: string;
+}
+
+export interface UpdateTemplateInput {
+  name?: string;
+  subject?: string | null;
+  html?: string;
+  text?: string | null;
+  icon?: string | null;
+}
+
+/** Per-owner storage for user templates. The default keeps them in memory. */
+export interface TemplateStore {
+  list(ownerId: string): EmailTemplate[];
+  get(ownerId: string, id: string): EmailTemplate | null;
+  put(ownerId: string, template: EmailTemplate): void;
+  delete(ownerId: string, id: string): boolean;
+  count(ownerId: string): number;
+}
+
+export class TemplateError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+
+  constructor(code: string, message: string, statusCode: number) {
+    super(message);
+    this.name = 'TemplateError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export const TEMPLATE_LIMITS = {
+  id: 80,
+  name: 120,
+  subject: 300,
+  html: 200 * 1024,
+  icon: 16,
+  perOwner: 500,
+} as const;
+
+const TEMPLATE_ID_RE = /^[A-Za-z0-9_.-]+$/;
+
+class MemoryTemplateStore implements TemplateStore {
+  private readonly byOwner = new Map<string, Map<string, EmailTemplate>>();
+
+  list(ownerId: string): EmailTemplate[] {
+    return [...(this.byOwner.get(ownerId)?.values() ?? [])].map((t) => ({ ...t }));
+  }
+
+  get(ownerId: string, id: string): EmailTemplate | null {
+    const tpl = this.byOwner.get(ownerId)?.get(id);
+    return tpl ? { ...tpl } : null;
+  }
+
+  put(ownerId: string, template: EmailTemplate): void {
+    let owned = this.byOwner.get(ownerId);
+    if (!owned) {
+      owned = new Map();
+      this.byOwner.set(ownerId, owned);
+    }
+    owned.set(template.id, { ...template });
+  }
+
+  delete(ownerId: string, id: string): boolean {
+    return this.byOwner.get(ownerId)?.delete(id) ?? false;
+  }
+
+  count(ownerId: string): number {
+    return this.byOwner.get(ownerId)?.size ?? 0;
+  }
 }
 
 export interface RenderTemplateResult {
@@ -201,68 +275,161 @@ export const PREBUILT_TEMPLATES: Record<string, { name: string; subject: string;
   },
 };
 
-export class EmailTemplateEngine {
-  private readonly templates = new Map<string, EmailTemplate>();
+const DEFAULT_OWNER = 'developer';
 
-  constructor() {
-    // Seed prebuilt templates
+function optionalText(value: unknown, field: string, max: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw new TemplateError('INVALID_TEMPLATE', `Template ${field} must be a string`, 400);
+  }
+  if (value.length > max) {
+    throw new TemplateError('INVALID_TEMPLATE', `Template ${field} must be at most ${max} characters`, 400);
+  }
+  return value;
+}
+
+function requiredText(value: unknown, field: string, max: number): string {
+  const text = optionalText(value, field, max)?.trim();
+  if (!text) {
+    throw new TemplateError('INVALID_TEMPLATE', `Template ${field} is required`, 400);
+  }
+  return text;
+}
+
+/**
+ * Templates come in two kinds:
+ * - system templates (PREBUILT_TEMPLATES): shared, read-only, used by the server itself
+ *   for signup OTP and welcome mail;
+ * - user templates: private to one owner, kept in a {@link TemplateStore}.
+ * A user can never create, change or delete a system template id.
+ */
+export class EmailTemplateEngine {
+  private readonly system = new Map<string, EmailTemplate>();
+  private store: TemplateStore;
+
+  constructor(store?: TemplateStore) {
+    this.store = store ?? new MemoryTemplateStore();
+    const now = new Date().toISOString();
     for (const [id, tpl] of Object.entries(PREBUILT_TEMPLATES)) {
-      const now = new Date().toISOString();
-      this.templates.set(id, {
+      this.system.set(id, {
         id,
         name: tpl.name,
         subject: tpl.subject,
         html: tpl.html,
         text: htmlToPlainText(tpl.html),
+        system: true,
         createdAt: now,
         updatedAt: now,
       });
     }
   }
 
-  createTemplate(input: CreateTemplateInput): EmailTemplate {
-    const id = input.id?.trim() || `tpl_${randomUUID()}`;
-    const name = input.name.trim();
-    if (!name) {
-      throw new Error('Template name is required');
+  /** Swap the user-template storage (for example to the persistent SQLite store). */
+  setStore(store: TemplateStore): void {
+    this.store = store;
+  }
+
+  isSystemTemplate(id: string): boolean {
+    return this.system.has(id);
+  }
+
+  createTemplate(input: CreateTemplateInput, ownerId: string = DEFAULT_OWNER): EmailTemplate {
+    if (!input || typeof input !== 'object') {
+      throw new TemplateError('INVALID_TEMPLATE', 'Template body must be a JSON object', 400);
     }
-    if (!input.html) {
-      throw new Error('Template HTML is required');
+    const rawId = optionalText(input.id, 'id', TEMPLATE_LIMITS.id)?.trim();
+    if (rawId && !TEMPLATE_ID_RE.test(rawId)) {
+      throw new TemplateError('INVALID_TEMPLATE', 'Template id may only contain letters, digits, ".", "_" and "-"', 400);
+    }
+    const id = rawId || `tpl_${randomUUID()}`;
+    if (this.system.has(id)) {
+      throw new TemplateError('TEMPLATE_RESERVED', `Template id '${id}' is reserved for a system template`, 409);
+    }
+    const name = requiredText(input.name, 'name', TEMPLATE_LIMITS.name);
+    const html = requiredText(input.html, 'html', TEMPLATE_LIMITS.html);
+    const subject = optionalText(input.subject, 'subject', TEMPLATE_LIMITS.subject);
+    const text = optionalText(input.text, 'text', TEMPLATE_LIMITS.html);
+    const icon = optionalText(input.icon, 'icon', TEMPLATE_LIMITS.icon);
+
+    const existing = this.store.get(ownerId, id);
+    if (!existing && this.store.count(ownerId) >= TEMPLATE_LIMITS.perOwner) {
+      throw new TemplateError('TEMPLATE_LIMIT', `At most ${TEMPLATE_LIMITS.perOwner} templates per account`, 400);
     }
 
     const now = new Date().toISOString();
     const template: EmailTemplate = {
       id,
       name,
-      subject: input.subject,
-      html: input.html,
-      text: input.text ?? htmlToPlainText(input.html),
-      createdAt: now,
+      subject,
+      html,
+      text: text ?? htmlToPlainText(html),
+      icon: icon || undefined,
+      createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-
-    this.templates.set(id, template);
+    this.store.put(ownerId, template);
     return { ...template };
   }
 
-  getTemplate(id: string): EmailTemplate | null {
-    const tpl = this.templates.get(id);
-    return tpl ? { ...tpl } : null;
+  updateTemplate(id: string, patch: UpdateTemplateInput, ownerId: string = DEFAULT_OWNER): EmailTemplate {
+    if (this.system.has(id)) {
+      throw new TemplateError('TEMPLATE_READ_ONLY', `System template '${id}' cannot be changed`, 403);
+    }
+    const existing = this.store.get(ownerId, id);
+    if (!existing) {
+      throw new TemplateError('TEMPLATE_NOT_FOUND', `Template '${id}' not found`, 404);
+    }
+    if (!patch || typeof patch !== 'object') {
+      throw new TemplateError('INVALID_TEMPLATE', 'Template body must be a JSON object', 400);
+    }
+    const next: EmailTemplate = { ...existing };
+    if (patch.name !== undefined) next.name = requiredText(patch.name, 'name', TEMPLATE_LIMITS.name);
+    if (patch.html !== undefined) {
+      next.html = requiredText(patch.html, 'html', TEMPLATE_LIMITS.html);
+      if (patch.text === undefined) next.text = htmlToPlainText(next.html);
+    }
+    if (patch.subject !== undefined) next.subject = optionalText(patch.subject, 'subject', TEMPLATE_LIMITS.subject);
+    if (patch.text !== undefined) {
+      next.text = optionalText(patch.text, 'text', TEMPLATE_LIMITS.html) ?? htmlToPlainText(next.html);
+    }
+    if (patch.icon !== undefined) next.icon = optionalText(patch.icon, 'icon', TEMPLATE_LIMITS.icon) || undefined;
+    next.updatedAt = new Date().toISOString();
+    this.store.put(ownerId, next);
+    return { ...next };
   }
 
-  listTemplates(): EmailTemplate[] {
-    return Array.from(this.templates.values()).map((t) => ({ ...t }));
+  /** The owner's own template first, then a system template. */
+  getTemplate(id: string, ownerId: string = DEFAULT_OWNER): EmailTemplate | null {
+    const own = this.store.get(ownerId, id);
+    if (own) return own;
+    const sys = this.system.get(id);
+    return sys ? { ...sys } : null;
   }
 
-  deleteTemplate(id: string): boolean {
-    return this.templates.delete(id);
+  /** System templates followed by the owner's templates. */
+  listTemplates(ownerId: string = DEFAULT_OWNER): EmailTemplate[] {
+    return [...[...this.system.values()].map((t) => ({ ...t })), ...this.store.list(ownerId)];
   }
 
+  /** Deletes one of the owner's templates. System templates throw 403. */
+  deleteTemplate(id: string, ownerId: string = DEFAULT_OWNER): boolean {
+    if (this.system.has(id)) {
+      throw new TemplateError('TEMPLATE_READ_ONLY', `System template '${id}' cannot be deleted`, 403);
+    }
+    return this.store.delete(ownerId, id);
+  }
+
+  /**
+   * Renders a template id (owner template first, then system) or, when no template
+   * matches, treats the argument as raw HTML. Without an owner only system templates match.
+   */
   render(
     templateIdOrHtml: string,
     variables: Record<string, unknown> = {},
+    ownerId?: string,
   ): RenderTemplateResult {
-    const tpl = this.templates.get(templateIdOrHtml);
+    const tpl =
+      (ownerId ? this.store.get(ownerId, templateIdOrHtml) : null) ?? this.system.get(templateIdOrHtml);
     if (tpl) {
       const renderedHtml = substituteVariables(tpl.html, variables);
       const renderedText = tpl.text

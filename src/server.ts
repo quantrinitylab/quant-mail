@@ -62,6 +62,7 @@ import {
   type ApiKeyRecord,
   type ResendEmailInput,
 } from './developer-api.js';
+import { TemplateError, type UpdateTemplateInput } from './email-templates.js';
 import {
   SqliteMailStore,
   SqliteStoreError,
@@ -1462,7 +1463,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     });
 
   const templates = developerApi.getTemplateEngine();
+  // User templates (compose snippets) are owner-scoped and persisted with the other user data.
+  templates.setStore(userDataStore.templateStore());
   if (typeof (templates as any).renderTemplate !== 'function') {
+    // Server-side mail (signup OTP, welcome) renders system templates only: no owner is passed.
     (templates as any).renderTemplate = (templateId: string, vars: Record<string, unknown>) =>
       templates.render(templateId, vars);
   }
@@ -1679,7 +1683,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   }, 15_000);
   timer.unref();
 
-  const USER_DATA_PATH = /^\/v1\/(labels|views|prefs|blocked-senders|feedback|announcements|push\/devices|referrals|support\/messages)(\/|$)/;
+  const USER_DATA_PATH = /^\/v1\/(labels|views|prefs|blocked-senders|feedback|announcements|push\/devices|referrals|support\/messages|support\/chat)(\/|$)/;
   const isUserDataPath = (p: string): boolean => USER_DATA_PATH.test(p);
 
   // Domain engines (calendar, people, files). Each owns its SQLite file next to the mail DB.
@@ -1995,7 +1999,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       });
       return true;
     }
-    const seenMatch = /^\/v1\/announcements\/([^/]+)\/seen$/.exec(pathname);
+    // `/dismiss` is the name the mobile client uses; it means the same as `/seen`.
+    const seenMatch = /^\/v1\/announcements\/([^/]+)\/(?:seen|dismiss)$/.exec(pathname);
     if (seenMatch && method === 'POST') {
       const id = decodeSegment(seenMatch[1]);
       userDataStore.markAnnouncementSeen(ownerId, id);
@@ -2046,6 +2051,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         sendJson(res, 201, { message });
         return true;
       }
+    }
+    // Mobile "Ask support": stores the question in the same support thread.
+    // There is no live agent behind it, so the reply says so plainly.
+    if (pathname === '/v1/support/chat' && method === 'POST') {
+      const body = await readJsonObject(req);
+      const message = userDataStore.addSupportMessage(ownerId, {
+        body: (body['message'] ?? body['body']) as string,
+        from: 'user',
+      });
+      sendJson(res, 201, {
+        message,
+        reply: 'Thanks, our team got your message and will reply to you by email.',
+      });
+      return true;
     }
 
     return false;
@@ -4034,18 +4053,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // Templates are private per owner; the built-in system templates (otp, welcome, ...)
+      // are shared and read-only. A signed-in caller always acts as themselves.
+      const templateOwnerId = (): string =>
+        authenticatedOwnerId || parsedUrl.searchParams.get('ownerId')?.trim() || 'developer';
+
       // GET /v1/templates (List Templates)
       if (method === 'GET' && pathname === '/v1/templates') {
-        const templates = developerApi.getTemplateEngine().listTemplates();
+        const templates = developerApi.getTemplateEngine().listTemplates(templateOwnerId());
         sendJson(res, 200, { data: templates });
         return;
       }
 
-      // POST /v1/templates (Create Template)
+      // POST /v1/templates (Create or upsert a template)
       if (method === 'POST' && pathname === '/v1/templates') {
         const rawBuf = await readRawBody(req);
-        const body = parseOwnedBody<{ id?: string; name: string; subject?: string; html: string; text?: string }>(rawBuf);
-        const template = developerApi.getTemplateEngine().createTemplate(body);
+        const body = parseOwnedBody<{ id?: string; name: string; subject?: string; html: string; text?: string; icon?: string }>(rawBuf);
+        const template = developerApi.getTemplateEngine().createTemplate(body, templateOwnerId());
         sendJson(res, 201, { template });
         return;
       }
@@ -4054,7 +4078,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const singleTemplateMatch = /^\/v1\/templates\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && singleTemplateMatch) {
         const templateId = decodeURIComponent(singleTemplateMatch[1] ?? '');
-        const template = developerApi.getTemplateEngine().getTemplate(templateId);
+        const template = developerApi.getTemplateEngine().getTemplate(templateId, templateOwnerId());
         if (!template) {
           throw new DeveloperApiError('TEMPLATE_NOT_FOUND', `Template '${templateId}' not found`, 404);
         }
@@ -4062,10 +4086,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // PATCH /v1/templates/:id
+      if (method === 'PATCH' && singleTemplateMatch) {
+        const templateId = decodeURIComponent(singleTemplateMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<UpdateTemplateInput>(rawBuf);
+        const template = developerApi.getTemplateEngine().updateTemplate(templateId, body, templateOwnerId());
+        sendJson(res, 200, { template });
+        return;
+      }
+
       // DELETE /v1/templates/:id
       if (method === 'DELETE' && singleTemplateMatch) {
         const templateId = decodeURIComponent(singleTemplateMatch[1] ?? '');
-        const deleted = developerApi.getTemplateEngine().deleteTemplate(templateId);
+        const deleted = developerApi.getTemplateEngine().deleteTemplate(templateId, templateOwnerId());
         if (!deleted) {
           throw new DeveloperApiError('TEMPLATE_NOT_FOUND', `Template '${templateId}' not found`, 404);
         }
@@ -4146,6 +4180,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         error instanceof AttachmentLimitError ||
         error instanceof InvalidAttachmentError ||
         error instanceof DeveloperApiError ||
+        error instanceof TemplateError ||
         error instanceof SqliteStoreError
       ) {
         sendJson(res, (error as any).statusCode ?? 400, {

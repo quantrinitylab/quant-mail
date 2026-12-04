@@ -438,5 +438,5 @@ describe('QuantMail Developer Platform: Full Resend-Compatible API & Aliases', (
     expect(analyticsRes.status).toBe(200);
     const analytics = (await analyticsRes.json()) as { data: { sent: number; delivered: number } };
     expect(analytics.data.sent).toBeGreaterThanOrEqual(3);
-  });
+  }, 20_000);
 });

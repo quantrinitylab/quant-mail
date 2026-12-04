@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import type { EmailTemplate, TemplateStore } from './email-templates.js';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -343,6 +344,18 @@ CREATE TABLE IF NOT EXISTS ud_support_messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ud_support_messages_owner ON ud_support_messages (owner_id);
+CREATE TABLE IF NOT EXISTS ud_templates (
+  owner_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  subject TEXT,
+  html TEXT NOT NULL,
+  text TEXT,
+  icon TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, id)
+);
 `;
 
 // ---------------------------------------------------------------------------
@@ -1169,6 +1182,76 @@ export class UserDataStore {
       .prepare('INSERT INTO ud_support_messages (id, owner_id, body, sender, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, ownerId, body, input.from, now);
     return { id, ownerId, body, from: input.from, createdAt: now };
+  }
+
+  // ---- Email templates (snippets) -------------------------------------------
+  // Validation lives in EmailTemplateEngine; this is plain owner-scoped storage.
+
+  /** Owner-scoped persistent storage for user templates, for EmailTemplateEngine. */
+  templateStore(): TemplateStore {
+    const db = this.db;
+    const toTemplate = (r: Row): EmailTemplate => {
+      const tpl: EmailTemplate = {
+        id: str(r, 'id'),
+        name: str(r, 'name'),
+        html: str(r, 'html'),
+        createdAt: str(r, 'created_at'),
+        updatedAt: str(r, 'updated_at'),
+      };
+      const subject = strOrNull(r, 'subject');
+      const text = strOrNull(r, 'text');
+      const icon = strOrNull(r, 'icon');
+      if (subject !== null) tpl.subject = subject;
+      if (text !== null) tpl.text = text;
+      if (icon !== null) tpl.icon = icon;
+      return tpl;
+    };
+    return {
+      list(ownerId) {
+        requireOwner(ownerId);
+        const rows = db
+          .prepare('SELECT * FROM ud_templates WHERE owner_id = ? ORDER BY created_at, rowid')
+          .all(ownerId) as Row[];
+        return rows.map(toTemplate);
+      },
+      get(ownerId, id) {
+        requireOwner(ownerId);
+        const row = db
+          .prepare('SELECT * FROM ud_templates WHERE owner_id = ? AND id = ?')
+          .get(ownerId, id) as Row | undefined;
+        return row ? toTemplate(row) : null;
+      },
+      put(ownerId, t) {
+        requireOwner(ownerId);
+        db.prepare(
+          `INSERT INTO ud_templates (owner_id, id, name, subject, html, text, icon, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (owner_id, id) DO UPDATE SET
+             name = excluded.name, subject = excluded.subject, html = excluded.html,
+             text = excluded.text, icon = excluded.icon, updated_at = excluded.updated_at`,
+        ).run(
+          ownerId,
+          t.id,
+          t.name,
+          t.subject ?? null,
+          t.html,
+          t.text ?? null,
+          t.icon ?? null,
+          t.createdAt,
+          t.updatedAt,
+        );
+      },
+      delete(ownerId, id) {
+        requireOwner(ownerId);
+        const result = db.prepare('DELETE FROM ud_templates WHERE owner_id = ? AND id = ?').run(ownerId, id);
+        return Number(result.changes) > 0;
+      },
+      count(ownerId) {
+        requireOwner(ownerId);
+        const row = db.prepare('SELECT COUNT(*) AS n FROM ud_templates WHERE owner_id = ?').get(ownerId) as Row;
+        return Number(row['n'] ?? 0);
+      },
+    };
   }
 }
 

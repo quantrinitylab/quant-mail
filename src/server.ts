@@ -12,7 +12,12 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { createSovereignMailEngine, SmtpInboundServer } from './sovereign-mail-engine.js';
+import {
+  buildDeliveryStatusNotification,
+  createSovereignMailEngine,
+  SmtpInboundServer,
+} from './sovereign-mail-engine.js';
+import { DirectMxController, parseDirectMxMode } from './direct-mx.js';
 import {
   evaluateDomainDnsRecords,
   extractMessageIds,
@@ -753,6 +758,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     .map((d: string) => d.trim().toLowerCase())
     .filter(Boolean);
 
+  // Own-engine outbound: deliver straight to the recipient's MX on port 25 when the network
+  // and DNS allow it (QUANTMAIL_DIRECT_MX=auto checks port 25, FCrDNS and SPF in the
+  // background), with the relays as fallback. Off by default.
+  const smtpHeloName = process.env['QUANTMAIL_SMTP_HELO']?.trim() || 'mail.quantmail.in';
+  const directMxMode = parseDirectMxMode(process.env['QUANTMAIL_DIRECT_MX']);
+  const directMx =
+    relayConfig && !deps.moxClient && directMxMode !== 'off'
+      ? new DirectMxController({
+          mode: directMxMode,
+          heloName: smtpHeloName,
+          senderDomains: localMailDomains,
+          share: Number(process.env['QUANTMAIL_DIRECT_SHARE'] ?? 1),
+          dailyCap: Number(process.env['QUANTMAIL_DIRECT_DAILY_CAP'] ?? 200),
+          probeHost: process.env['QUANTMAIL_DIRECT_PROBE_HOST']?.trim() || undefined,
+          log: (message) => console.log(message),
+        })
+      : undefined;
+  directMx?.start();
+  /** Keeps logs free of full recipient addresses: "alice@gmail.com" becomes "a***@gmail.com". */
+  const maskAddresses = (text: string): string =>
+    text.replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '$1***@$2');
+
   // RFC 5321 s4.5.1 / RFC 2142: postmaster@ (and abuse@) must be deliverable. They are
   // reserved handles, so mail for them goes to the admin handle named in the env.
   const roleAliasTarget = (process.env['QUANTMAIL_POSTMASTER_HANDLE'] ?? '').trim().replace(/^@/, '').toLowerCase();
@@ -875,6 +902,33 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             onRelaySenderRefused: () => requestSenderSync(),
           }
         : {}),
+      ...(directMx
+        ? {
+            heloName: smtpHeloName,
+            directGate: (info: { messageId: string; envelopeFrom: string }) => directMx.gate(info),
+            // Deferred mail is retried for about a day (60 s doubling, capped at 1 h).
+            maxAttempts: 30,
+            retryBaseMs: 60_000,
+            retryMaxDelayMs: 60 * 60_000,
+          }
+        : {}),
+      onDelivery: (event) => {
+        if (event.route !== 'direct' && event.status === 'delivered') return;
+        const detail = event.detail ? ` ${maskAddresses(event.detail).slice(0, 300)}` : '';
+        const rejected = event.rejected?.length
+          ? ` rejected=${event.rejected.map((entry) => entry.code).join(',')}`
+          : '';
+        console.log(
+          `[quant-mail] delivery ${event.route ?? 'relay'} ${event.status} domain=${event.domain} attempt=${event.attempt}${rejected}${detail}`,
+        );
+      },
+      onBounce: (bounce) => {
+        const report = buildDeliveryStatusNotification(bounce, { reportingMta: smtpHeloName });
+        const delivered = deliverToLocalMailboxes([bounce.originalSender], report);
+        console.log(
+          `[quant-mail] bounce (${bounce.reason}) for ${bounce.recipients.length} recipient(s) ${delivered.length > 0 ? 'sent to sender' : 'not deliverable to sender'}`,
+        );
+      },
       localDomains: localMailDomains,
       localDeliver: ({ recipients, raw }) => deliverToLocalMailboxes(recipients, raw),
       dkimLookup: (domain) => {
@@ -2103,6 +2157,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             accounts: accountSync.listAccounts().length,
             ...inboxStats,
           },
+          ...(directMx ? { outbound: { directMx: directMx.status() } } : {}),
           timestamp: new Date().toISOString(),
         });
         return;

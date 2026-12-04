@@ -9,6 +9,7 @@ import { connect as tlsConnectClient, type TLSSocket } from 'node:tls';
 import {
   SmtpInboundServer,
   SovereignMailEngine,
+  buildDeliveryStatusNotification,
   canonicalizeBodyRelaxed,
   describeSocketError,
   dkimDnsRecord,
@@ -19,7 +20,10 @@ import {
   verifyDkimSignature,
   type InboundEnvelope,
   type SmtpInboundServerOptions,
+  type SovereignBounce,
+  type SovereignMailEngineOptions,
 } from '../src/sovereign-mail-engine.js';
+import { DirectMxController, parseDirectMxMode } from '../src/direct-mx.js';
 
 function makeKeyPem(): string {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -630,6 +634,266 @@ describe('sovereign relay sender fallback', () => {
       await primary.close();
       await secondary.close();
     }
+  });
+
+  async function closedPort(): Promise<number> {
+    const probe = await startStrictRelay([]);
+    await probe.close();
+    return probe.port;
+  }
+
+  function directEngine(relayPort: number, directPort: number, extra: Partial<SovereignMailEngineOptions> = {}) {
+    return new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: relayPort },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+      directGate: () => true,
+      directPort,
+      directTimeoutMs: 2000,
+      mxResolver: async () => ['127.0.0.1'],
+      ...extra,
+    });
+  }
+
+  it('delivers straight to the MX when the direct gate allows it', async () => {
+    const mx = await startStrictRelay(['alice@quantmail.in']);
+    const relay = await startStrictRelay(['alice@quantmail.in']);
+    const routes: string[] = [];
+    const engine = directEngine(relay.port, mx.port, { onDelivery: (event) => routes.push(`${event.route}:${event.status}`) });
+    try {
+      const result = await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(result.status).toBe('ACCEPTED');
+      expect(mx.messages).toHaveLength(1);
+      expect(mx.messages[0]!.envelopeFrom).toBe('alice@quantmail.in');
+      expect(relay.messages).toHaveLength(0);
+      expect(routes).toEqual(['direct:delivered']);
+      expect(engine.deliveryStats).toMatchObject({ directAttempts: 1, directDelivered: 1, directFallbacks: 0 });
+    } finally {
+      engine.close();
+      await mx.close();
+      await relay.close();
+    }
+  });
+
+  it('falls back to the relay when the MX cannot be reached', async () => {
+    const relay = await startStrictRelay(['alice@quantmail.in']);
+    const engine = directEngine(relay.port, await closedPort());
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(relay.messages.map((m) => m.recipients)).toEqual([['b@elsewhere.net']]);
+      expect(engine.deliveryStats).toMatchObject({ directAttempts: 1, directDelivered: 0, directFallbacks: 1 });
+    } finally {
+      engine.close();
+      await relay.close();
+    }
+  });
+
+  it('skips direct delivery when the gate says no', async () => {
+    const mx = await startStrictRelay(['alice@quantmail.in']);
+    const relay = await startStrictRelay(['alice@quantmail.in']);
+    const engine = directEngine(relay.port, mx.port, { directGate: () => false });
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(mx.messages).toHaveLength(0);
+      expect(relay.messages).toHaveLength(1);
+      expect(engine.deliveryStats.directAttempts).toBe(0);
+    } finally {
+      engine.close();
+      await mx.close();
+      await relay.close();
+    }
+  });
+
+  it('bounces an unknown mailbox from the MX instead of resending it through the relay', async () => {
+    const mx = await startStrictRelay(['alice@quantmail.in'], ['ghost@elsewhere.net']);
+    const relay = await startStrictRelay(['alice@quantmail.in']);
+    const bounces: SovereignBounce[] = [];
+    const engine = directEngine(relay.port, mx.port, { onBounce: (bounce) => bounces.push(bounce) });
+    try {
+      await engine.sendMessage({
+        from: 'Alice <alice@quantmail.in>',
+        to: ['b@elsewhere.net', 'ghost@elsewhere.net'],
+        subject: 'Quarterly plan',
+        text: 'hi',
+      });
+      expect(mx.messages.map((m) => m.recipients)).toEqual([['b@elsewhere.net']]);
+      expect(relay.messages).toHaveLength(0);
+      expect(bounces).toHaveLength(1);
+      expect(bounces[0]).toMatchObject({ originalSender: 'alice@quantmail.in', reason: 'rejected' });
+      expect(bounces[0]!.recipients.map((entry) => entry.recipient)).toEqual(['ghost@elsewhere.net']);
+      expect(bounces[0]!.originalHeaders).toMatch(/^Subject: Quarterly plan$/m);
+    } finally {
+      engine.close();
+      await mx.close();
+      await relay.close();
+    }
+  });
+
+  it('does not retry recipients the relay refused permanently and reports them once', async () => {
+    const relay = await startStrictRelay(['alice@quantmail.in'], ['c@elsewhere.net']);
+    const bounces: SovereignBounce[] = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: relay.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 3,
+      retryBaseMs: 10,
+      onBounce: (bounce) => bounces.push(bounce),
+    });
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net', 'c@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(engine.pendingCount).toBe(0);
+      expect(bounces.map((bounce) => bounce.recipients.map((entry) => entry.code))).toEqual([['550']]);
+    } finally {
+      engine.close();
+      await relay.close();
+    }
+  });
+
+  it('never bounces mail sent by an automated address', async () => {
+    const relay = await startStrictRelay(['no-reply@quantmail.in'], ['c@elsewhere.net']);
+    const bounces: SovereignBounce[] = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: relay.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+      onBounce: (bounce) => bounces.push(bounce),
+    });
+    try {
+      await engine.sendMessage({ from: 'no-reply@quantmail.in', to: ['b@elsewhere.net', 'c@elsewhere.net'], subject: 's', text: 'hi' });
+      expect(bounces).toHaveLength(0);
+    } finally {
+      engine.close();
+      await relay.close();
+    }
+  });
+});
+
+describe('delivery status notification', () => {
+  it('builds an RFC 3464 multipart/report addressed to the sender', () => {
+    const report = buildDeliveryStatusNotification(
+      {
+        messageId: '<m1@quantmail.in>',
+        originalSender: 'alice@quantmail.in',
+        reason: 'rejected',
+        recipients: [{ recipient: 'ghost@elsewhere.net', code: '550', message: '5.1.1 user unknown' }],
+        originalHeaders: 'From: alice@quantmail.in\r\nSubject: Plan\r\nMessage-ID: <m1@quantmail.in>',
+      },
+      { reportingMta: 'mail.quantmail.in', now: new Date('2026-12-04T00:00:00Z') },
+    );
+    expect(report).toMatch(/^From: Mail Delivery Subsystem <mailer-daemon@quantmail\.in>$/m);
+    expect(report).toMatch(/^To: <alice@quantmail\.in>$/m);
+    expect(report).toMatch(/^Subject: Undeliverable: Plan$/m);
+    expect(report).toMatch(/^Auto-Submitted: auto-replied$/m);
+    expect(report).toMatch(/^In-Reply-To: <m1@quantmail\.in>$/m);
+    expect(report).toContain('report-type=delivery-status');
+    expect(report).toMatch(/^Final-Recipient: rfc822; ghost@elsewhere\.net$/m);
+    expect(report).toMatch(/^Status: 5\.1\.1$/m);
+    expect(report).toMatch(/^Diagnostic-Code: smtp; 550 5\.1\.1 user unknown$/m);
+    expect(report).toContain('Content-Type: text/rfc822-headers');
+  });
+
+  it('uses 4.4.7 for mail that expired in the retry queue', () => {
+    const report = buildDeliveryStatusNotification(
+      {
+        messageId: '<m2@quantmail.in>',
+        originalSender: 'alice@quantmail.in',
+        reason: 'expired',
+        recipients: [{ recipient: 'b@slow.example', code: '4.4.7', message: 'expired' }],
+        originalHeaders: 'Subject: Hi',
+      },
+      { reportingMta: 'mail.quantmail.in' },
+    );
+    expect(report).toMatch(/^Status: 4\.4\.7$/m);
+    expect(report).not.toContain('Diagnostic-Code');
+  });
+});
+
+describe('direct-to-MX controller', () => {
+  const resolver = (options: { ptr?: string; spf?: string } = {}) => ({
+    resolve4: async () => ['130.210.86.242'],
+    reverse: async () => (options.ptr ? [options.ptr] : []),
+    resolveTxt: async () => (options.spf ? [[options.spf]] : []),
+  });
+
+  it('stays inactive in auto mode until port 25, reverse DNS and SPF all check out', async () => {
+    const closed = new DirectMxController({
+      mode: 'auto',
+      heloName: 'mail.quantmail.in',
+      senderDomains: ['quantmail.in'],
+      probe: async () => false,
+      resolver: resolver({ ptr: 'mail.quantmail.in', spf: 'v=spf1 ip4:130.210.86.242 -all' }),
+    });
+    expect((await closed.refresh()).active).toBe(false);
+    expect(closed.gate({ messageId: '<a@x>', envelopeFrom: 'alice@quantmail.in' })).toBe(false);
+
+    const noPtr = new DirectMxController({
+      mode: 'auto',
+      heloName: 'mail.quantmail.in',
+      senderDomains: ['quantmail.in'],
+      probe: async () => true,
+      resolver: resolver({ spf: 'v=spf1 ip4:130.210.86.242 -all' }),
+    });
+    expect(await noPtr.refresh()).toMatchObject({ active: false, port25: 'open', reverseDns: 'missing', spf: 'ok' });
+
+    const noSpf = new DirectMxController({
+      mode: 'auto',
+      heloName: 'mail.quantmail.in',
+      senderDomains: ['quantmail.in'],
+      probe: async () => true,
+      resolver: resolver({ ptr: 'mail.quantmail.in.', spf: 'v=spf1 include:example.com -all' }),
+    });
+    expect(await noSpf.refresh()).toMatchObject({ active: false, reverseDns: 'ok', spf: 'missing' });
+
+    const ready = new DirectMxController({
+      mode: 'auto',
+      heloName: 'mail.quantmail.in',
+      senderDomains: ['quantmail.in'],
+      probe: async () => true,
+      resolver: resolver({ ptr: 'mail.quantmail.in.', spf: 'v=spf1 ip4:130.210.86.242 include:example.com -all' }),
+    });
+    expect((await ready.refresh()).active).toBe(true);
+    expect(ready.gate({ messageId: '<a@x>', envelopeFrom: 'alice@quantmail.in' })).toBe(true);
+    expect(ready.gate({ messageId: '<b@x>', envelopeFrom: 'dev@customer.example' })).toBe(false);
+  });
+
+  it('applies the daily cap and the warm-up share', () => {
+    let now = Date.parse('2026-12-04T10:00:00Z');
+    const capped = new DirectMxController({
+      mode: 'on',
+      heloName: 'mail.quantmail.in',
+      senderDomains: ['quantmail.in'],
+      dailyCap: 2,
+      now: () => now,
+    });
+    const sends = [1, 2, 3].map((n) => capped.gate({ messageId: `<${n}@x>`, envelopeFrom: 'a@quantmail.in' }));
+    expect(sends).toEqual([true, true, false]);
+    now += 24 * 60 * 60_000;
+    expect(capped.gate({ messageId: '<4@x>', envelopeFrom: 'a@quantmail.in' })).toBe(true);
+
+    const none = new DirectMxController({ mode: 'on', heloName: 'h', senderDomains: ['quantmail.in'], share: 0 });
+    expect(none.gate({ messageId: '<5@x>', envelopeFrom: 'a@quantmail.in' })).toBe(false);
+
+    const half = new DirectMxController({ mode: 'on', heloName: 'h', senderDomains: ['quantmail.in'], share: 0.5 });
+    const ids = Array.from({ length: 200 }, (_, n) => `<${n}@x>`);
+    const first = ids.map((id) => half.gate({ messageId: id, envelopeFrom: 'a@quantmail.in' }));
+    const second = ids.map((id) => half.gate({ messageId: id, envelopeFrom: 'a@quantmail.in' }));
+    expect(second).toEqual(first);
+    const share = first.filter(Boolean).length / ids.length;
+    expect(share).toBeGreaterThan(0.3);
+    expect(share).toBeLessThan(0.7);
+  });
+
+  it('parses the mode setting', () => {
+    expect(parseDirectMxMode(undefined)).toBe('off');
+    expect(parseDirectMxMode('AUTO')).toBe('auto');
+    expect(parseDirectMxMode('on')).toBe('on');
+    expect(parseDirectMxMode('yes please')).toBe('off');
   });
 });
 

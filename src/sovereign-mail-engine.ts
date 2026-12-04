@@ -62,6 +62,50 @@ function isSenderNotAuthorized(error: unknown): boolean {
   return /from address .*not authori[sz]ed/i.test(error.message);
 }
 
+type SmtpRejection = { recipient: string; code: string; message: string };
+
+/** 5xx replies are permanent (RFC 5321 s4.2.1); anything else is worth another try later. */
+function splitRejections(rejected: SmtpRejection[]): { permanent: SmtpRejection[]; temporary: SmtpRejection[] } {
+  const permanent = rejected.filter((entry) => /^5\d\d$/.test(entry.code));
+  const temporary = rejected.filter((entry) => !/^5\d\d$/.test(entry.code));
+  return { permanent, temporary };
+}
+
+/**
+ * True for "this mailbox does not exist" (5.1.x) answers. Those are final: another
+ * route (a relay) would get the same answer, so the recipient bounces instead.
+ */
+function isMailboxUnknown(entry: SmtpRejection): boolean {
+  if (!/^55[0-3]$/.test(entry.code)) return false;
+  if (/\b5\.1\.[0-9]\b/.test(entry.message)) return true;
+  return /no such (user|mailbox|recipient)|user unknown|unknown (user|recipient)|mailbox (unavailable|not found)|does not exist/i.test(
+    entry.message,
+  );
+}
+
+function describeRejections(rejected: SmtpRejection[]): string {
+  return rejected.map((entry) => `${entry.recipient}: ${entry.code} ${entry.message}`.trim()).join('; ');
+}
+
+/**
+ * Checks whether an outbound TCP connection to host:port opens. Used to find out if the
+ * network allows direct-to-MX delivery on port 25 before routing real mail that way.
+ */
+export function probeSmtpPort(host: string, port = 25, timeoutMs = 5_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (open: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    const socket = netConnect({ host, port }, () => finish(true));
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.on('error', () => finish(false));
+  });
+}
+
 function domainOf(address: string): string {
   const parsed = parseEmailAddress(address);
   const email = parsed?.address ?? address;
@@ -774,13 +818,51 @@ export interface SovereignMailEngineOptions {
     accepted?: string[];
     rejected?: Array<{ recipient: string; code: string; message: string }>;
     usedTls?: boolean;
+    route?: 'direct' | 'relay' | 'local';
   }) => void;
+  /**
+   * Decides per message whether to try direct-to-MX delivery (port 25, opportunistic
+   * STARTTLS) before the relays. Only consulted when `relay` is set; recipients the
+   * remote MX does not take are offered to the relays, except hard "no such user" bounces.
+   */
+  directGate?: (info: { messageId: string; domain: string; envelopeFrom: string }) => boolean | Promise<boolean>;
+  /** Port for direct-to-MX attempts made through `directGate` (default 25). */
+  directPort?: number;
+  /** Timeout for one direct-to-MX attempt (default 15 s). */
+  directTimeoutMs?: number;
+  /** Longest wait between two retries (default 1 h). */
+  retryMaxDelayMs?: number;
+  /**
+   * Called when recipients are permanently lost after `sendMessage` already returned:
+   * a 5xx rejection inside an otherwise accepted send, or a retry budget running out.
+   * The host uses it to put a non-delivery report in the sender's mailbox.
+   */
+  onBounce?: (bounce: SovereignBounce) => void;
+}
+
+export interface SovereignBounce {
+  messageId: string;
+  /** The user's own address, even if the message went out from the relay fallback sender. */
+  originalSender: string;
+  recipients: SmtpRejection[];
+  reason: 'rejected' | 'expired';
+  /** Header section of the undelivered message, for the text/rfc822-headers part. */
+  originalHeaders: string;
+}
+
+export interface SovereignDeliveryStats {
+  directAttempts: number;
+  directDelivered: number;
+  directFallbacks: number;
+  bounces: number;
 }
 
 interface QueuedDelivery {
   messageId: string;
   domain: string;
   envelopeFrom: string;
+  /** Sender before any relay fallback rewrite; bounces go here. */
+  originalSender: string;
   recipients: string[];
   rawMessage: string;
   attempts: number;
@@ -810,6 +892,12 @@ export class SovereignMailEngine implements MoxClientPort {
   private readonly relayRefusedSenders = new Map<string, number>();
   private readonly relayRefusalTtlMs: number;
   private readonly onRelaySenderRefused?: (sender: string) => void;
+  private readonly directGate?: SovereignMailEngineOptions['directGate'];
+  private readonly directPort: number;
+  private readonly directTimeoutMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly onBounce?: (bounce: SovereignBounce) => void;
+  private readonly stats: SovereignDeliveryStats = { directAttempts: 0, directDelivered: 0, directFallbacks: 0, bounces: 0 };
   private readonly suppressions: MoxSuppressionEntry[] = [];
   private readonly retryTimers = new Set<NodeJS.Timeout>();
   private readonly pending = new Map<string, QueuedDelivery>();
@@ -834,6 +922,16 @@ export class SovereignMailEngine implements MoxClientPort {
     this.relayFallbackFrom = fallback?.toLowerCase();
     this.relayRefusalTtlMs = options.relayRefusalTtlMs ?? 5 * 60_000;
     this.onRelaySenderRefused = options.onRelaySenderRefused;
+    this.directGate = options.directGate;
+    this.directPort = options.directPort ?? 25;
+    this.directTimeoutMs = options.directTimeoutMs ?? 15_000;
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? 60 * 60_000;
+    this.onBounce = options.onBounce;
+  }
+
+  /** Counters for direct-to-MX delivery and bounces since start. */
+  get deliveryStats(): SovereignDeliveryStats {
+    return { ...this.stats };
   }
 
   private isRelayRefused(sender: string): boolean {
@@ -904,6 +1002,8 @@ export class SovereignMailEngine implements MoxClientPort {
 
     let acceptedTotal = 0;
     let lastError: Error | undefined;
+    const permanentRejections: SmtpRejection[] = [];
+    const retries: QueuedDelivery[] = [];
 
     for (const [domain, recipients] of byDomain) {
       if (this.localDeliver && this.localDomains.has(domain.toLowerCase())) {
@@ -918,6 +1018,7 @@ export class SovereignMailEngine implements MoxClientPort {
             attempt: 1,
             accepted,
             rejected: rejected.map((recipient) => ({ recipient, code: 'NO_MAILBOX', message: 'No local mailbox' })),
+            route: 'local',
           });
           if (accepted.length === 0) {
             lastError = new MoxAdapterError('NO_LOCAL_MAILBOX', `No mailbox for ${recipients.join(', ')}`, 422);
@@ -927,7 +1028,25 @@ export class SovereignMailEngine implements MoxClientPort {
         }
         continue;
       }
-      let item: QueuedDelivery = { messageId, domain, envelopeFrom, recipients, rawMessage: raw, attempts: 1 };
+      let item: QueuedDelivery = {
+        messageId,
+        domain,
+        envelopeFrom,
+        originalSender: envelopeFrom,
+        recipients,
+        rawMessage: raw,
+        attempts: 1,
+      };
+      if (await this.shouldTryDirect(item)) {
+        const direct = await this.deliverDirect(item);
+        acceptedTotal += direct.accepted.length;
+        permanentRejections.push(...direct.bounced);
+        if (direct.remaining.length === 0) {
+          if (direct.accepted.length === 0) lastError = new MoxAdapterError('SMTP_RECIPIENTS_REJECTED', describeRejections(direct.bounced), 422);
+          continue;
+        }
+        item = { ...item, recipients: direct.remaining };
+      }
       // The relay already refused this sender once; skip the doomed first attempt. With a
       // secondary relay the user's own address may still go out there, so keep trying it.
       if (!this.secondaryRelay && this.canUseRelayFallback(envelopeFrom) && this.isRelayRefused(envelopeFrom)) {
@@ -945,9 +1064,14 @@ export class SovereignMailEngine implements MoxClientPort {
           result = await this.deliverDomain(item);
         }
         acceptedTotal += result.accepted.length;
-        if (result.rejected.length > 0) {
-          // Retry only the recipients that were refused; the accepted ones already have the message.
-          this.scheduleRetry({ ...item, recipients: result.rejected.map((entry) => entry.recipient) });
+        const { permanent, temporary } = splitRejections(result.rejected);
+        permanentRejections.push(...permanent);
+        if (permanent.length > 0 && result.accepted.length === 0 && temporary.length === 0) {
+          lastError = new MoxAdapterError('SMTP_RECIPIENTS_REJECTED', describeRejections(permanent), 422);
+        }
+        if (temporary.length > 0) {
+          // Retry only the recipients that were refused for now; the accepted ones already have the message.
+          retries.push({ ...item, recipients: temporary.map((entry) => entry.recipient) });
         }
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
@@ -956,9 +1080,17 @@ export class SovereignMailEngine implements MoxClientPort {
         const permanent =
           error instanceof MoxAdapterError && (error.code === 'SMTP_NULL_MX' || isSenderNotAuthorized(error));
         if (!permanent) {
-          this.scheduleRetry(item);
+          retries.push(item);
         }
       }
+    }
+
+    // Only tell the sender about later failures when this call reported success; a failed
+    // call already surfaced the error to them.
+    const notify = acceptedTotal > 0;
+    for (const retry of retries) this.scheduleRetry(retry, notify);
+    if (notify && permanentRejections.length > 0) {
+      this.emitBounce({ messageId, originalSender: envelopeFrom, rawMessage: raw }, permanentRejections, 'rejected');
     }
 
     if (acceptedTotal === 0) {
@@ -986,6 +1118,104 @@ export class SovereignMailEngine implements MoxClientPort {
   }
 
   // -- internals ----------------------------------------------------------
+
+  private async shouldTryDirect(item: QueuedDelivery): Promise<boolean> {
+    if (!this.relay || !this.directGate) return false;
+    try {
+      return Boolean(
+        await this.directGate({ messageId: item.messageId, domain: item.domain, envelopeFrom: item.envelopeFrom }),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * One direct-to-MX attempt on port 25. Never throws: recipients the MX did not take
+   * are returned in `remaining` for the relays, except "no such mailbox" answers, which
+   * would fail the same way everywhere and are returned in `bounced`.
+   */
+  private async deliverDirect(
+    item: QueuedDelivery,
+  ): Promise<{ accepted: string[]; remaining: string[]; bounced: SmtpRejection[] }> {
+    this.stats.directAttempts += 1;
+    let hosts: string[];
+    try {
+      hosts = await this.mxResolver(item.domain);
+    } catch (error) {
+      if (error instanceof MoxAdapterError && error.code === 'SMTP_NULL_MX') {
+        const bounced = item.recipients.map((recipient) => ({ recipient, code: '556', message: error.message }));
+        return { accepted: [], remaining: [], bounced };
+      }
+      hosts = [];
+    }
+    let detail = hosts.length === 0 ? `no MX hosts for ${item.domain}` : '';
+    for (const host of hosts.slice(0, 3)) {
+      try {
+        const result = await smtpDeliverRaw({
+          host,
+          port: this.directPort,
+          heloName: this.heloName,
+          envelopeFrom: item.envelopeFrom,
+          recipients: item.recipients,
+          rawMessage: item.rawMessage,
+          timeoutMs: this.directTimeoutMs,
+          // RFC 7435 opportunistic TLS: MX certificates are rarely valid for the MX name.
+          starttls: 'opportunistic',
+          rejectUnauthorized: false,
+          servername: host,
+        });
+        const bounced = result.rejected.filter(isMailboxUnknown);
+        const remaining = result.rejected.filter((entry) => !isMailboxUnknown(entry)).map((entry) => entry.recipient);
+        if (result.accepted.length > 0) this.stats.directDelivered += 1;
+        if (remaining.length > 0) this.stats.directFallbacks += 1;
+        this.onDelivery?.({
+          messageId: item.messageId,
+          domain: item.domain,
+          status: result.accepted.length > 0 ? 'delivered' : remaining.length > 0 ? 'deferred' : 'failed',
+          attempt: item.attempts,
+          accepted: result.accepted,
+          rejected: result.rejected,
+          usedTls: result.usedTls,
+          route: 'direct',
+        });
+        return { accepted: result.accepted, remaining, bounced };
+      } catch (error) {
+        detail = error instanceof Error ? error.message : String(error);
+        // A connect timeout means outbound port 25 is filtered; other MX hosts will time out too.
+        if (error instanceof MoxAdapterError && error.code === 'SMTP_CONNECT_TIMEOUT') break;
+      }
+    }
+    this.stats.directFallbacks += 1;
+    this.onDelivery?.({
+      messageId: item.messageId,
+      domain: item.domain,
+      status: 'deferred',
+      attempt: item.attempts,
+      detail: `direct delivery failed, using relay: ${detail}`,
+      route: 'direct',
+    });
+    return { accepted: [], remaining: item.recipients, bounced: [] };
+  }
+
+  private emitBounce(
+    context: { messageId: string; originalSender: string; rawMessage: string },
+    recipients: SmtpRejection[],
+    reason: SovereignBounce['reason'],
+  ): void {
+    if (!this.onBounce || recipients.length === 0) return;
+    const sender = context.originalSender.toLowerCase();
+    // Never bounce to automated senders: that is how mail loops start.
+    if (sender === this.relayFallbackFrom || /^(mailer-daemon|postmaster|no-?reply|bounces?)@/i.test(sender)) return;
+    const headerEnd = context.rawMessage.indexOf('\r\n\r\n');
+    const originalHeaders = headerEnd === -1 ? context.rawMessage : context.rawMessage.slice(0, headerEnd);
+    this.stats.bounces += 1;
+    try {
+      this.onBounce({ messageId: context.messageId, originalSender: context.originalSender, recipients, reason, originalHeaders });
+    } catch {
+      // A failing bounce hook must not break delivery.
+    }
+  }
 
   private canUseRelayFallback(envelopeFrom: string): boolean {
     return Boolean(this.relay && this.relayFallbackFrom && envelopeFrom.toLowerCase() !== this.relayFallbackFrom);
@@ -1135,6 +1365,7 @@ export class SovereignMailEngine implements MoxClientPort {
             accepted: result.accepted,
             rejected: result.rejected,
             usedTls: result.usedTls,
+            route: relay ? 'relay' : 'direct',
           });
           return result;
         } catch (error) {
@@ -1146,7 +1377,7 @@ export class SovereignMailEngine implements MoxClientPort {
     throw lastError ?? new MoxAdapterError('SMTP_NO_HOSTS', `No MX hosts reachable for ${queueItem.domain}`, 502);
   }
 
-  private scheduleRetry(queueItem: QueuedDelivery): void {
+  private scheduleRetry(queueItem: QueuedDelivery, notify = true): void {
     if (this.closed) return;
     const attempts = queueItem.attempts + 1;
     if (attempts > this.maxAttempts) {
@@ -1157,10 +1388,19 @@ export class SovereignMailEngine implements MoxClientPort {
         attempt: attempts,
         detail: 'retry budget exhausted',
       });
+      if (notify) {
+        this.emitBounce(
+          queueItem,
+          queueItem.recipients.map((recipient) => ({ recipient, code: '4.4.7', message: 'Delivery time expired after repeated temporary failures' })),
+          'expired',
+        );
+      }
       return;
     }
 
-    const delay = this.retryBaseMs * 2 ** (attempts - 1);
+    const exponential = this.retryBaseMs * 2 ** (attempts - 1);
+    // Up to 10% jitter so a burst of deferred mail does not retry in lockstep.
+    const delay = Math.min(this.retryMaxDelayMs, exponential + Math.floor(Math.random() * exponential * 0.1));
     this.pending.set(`${queueItem.messageId}:${queueItem.domain}`, { ...queueItem, attempts });
 
     const timer = setTimeout(async () => {
@@ -1171,12 +1411,14 @@ export class SovereignMailEngine implements MoxClientPort {
       try {
         const result = await this.deliverDomain(current);
         this.pending.delete(key);
-        if (result.rejected.length > 0) {
-          this.scheduleRetry({ ...current, recipients: result.rejected.map((entry) => entry.recipient) });
+        const { permanent, temporary } = splitRejections(result.rejected);
+        if (notify) this.emitBounce(current, permanent, 'rejected');
+        if (temporary.length > 0) {
+          this.scheduleRetry({ ...current, recipients: temporary.map((entry) => entry.recipient) }, notify);
         }
       } catch (error) {
         this.pending.delete(key);
-        this.scheduleRetry(current);
+        this.scheduleRetry(current, notify);
         this.onDelivery?.({
           messageId: current.messageId,
           domain: current.domain,
@@ -1648,6 +1890,83 @@ export class SmtpInboundServer {
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
+
+/**
+ * Builds an RFC 3464 non-delivery report (multipart/report; report-type=delivery-status)
+ * for a bounce, addressed to the original sender.
+ */
+export function buildDeliveryStatusNotification(
+  bounce: SovereignBounce,
+  options: { reportingMta: string; from?: string; now?: Date },
+): string {
+  const from = options.from ?? `Mail Delivery Subsystem <mailer-daemon@${domainOf(bounce.originalSender) || options.reportingMta}>`;
+  const now = options.now ?? new Date();
+  const boundary = `qm-dsn-${randomUUID()}`;
+  const subjectMatch = /^Subject:[ \t]*(.*(?:\r\n[ \t].*)*)/im.exec(bounce.originalHeaders);
+  const originalSubject = subjectMatch?.[1]?.replace(/\r\n[ \t]+/g, ' ').trim();
+  const subject = originalSubject ? `Undeliverable: ${originalSubject}` : 'Undeliverable message';
+  const expired = bounce.reason === 'expired';
+  const lines = bounce.recipients.map(
+    (entry) => `  ${entry.recipient}: ${expired ? 'delivery kept failing and was given up' : `${entry.code} ${stripCrLf(entry.message)}`}`,
+  );
+  const human = [
+    "Your message couldn't be delivered to these recipients:",
+    '',
+    ...lines,
+    '',
+    expired
+      ? 'The receiving server was unreachable or kept deferring the message, so QuantMail stopped retrying.'
+      : 'The receiving server refused the message. Check the address and try again.',
+  ].join('\r\n');
+  const perRecipient = bounce.recipients
+    .map((entry) => {
+      const status = expired ? '4.4.7' : (/\b([245]\.\d{1,3}\.\d{1,3})\b/.exec(entry.message)?.[1] ?? (/^4/.test(entry.code) ? '4.0.0' : '5.0.0'));
+      return [
+        `Final-Recipient: rfc822; ${stripCrLf(entry.recipient)}`,
+        `Action: failed`,
+        `Status: ${status}`,
+        ...(expired ? [] : [`Diagnostic-Code: smtp; ${stripCrLf(`${entry.code} ${entry.message}`)}`]),
+      ].join('\r\n');
+    })
+    .join('\r\n\r\n');
+  const encodedSubject = /^[\x20-\x7e]*$/.test(subject)
+    ? stripCrLf(subject)
+    : `=?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=`;
+  return [
+    `From: ${from}`,
+    `To: <${stripCrLf(bounce.originalSender)}>`,
+    `Subject: ${encodedSubject}`,
+    `Date: ${now.toUTCString()}`,
+    `Message-ID: <dsn-${randomUUID()}@${options.reportingMta}>`,
+    `In-Reply-To: ${stripCrLf(bounce.messageId)}`,
+    `References: ${stripCrLf(bounce.messageId)}`,
+    'Auto-Submitted: auto-replied',
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/report; report-type=delivery-status; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    human,
+    '',
+    `--${boundary}`,
+    'Content-Type: message/delivery-status',
+    '',
+    `Reporting-MTA: dns; ${options.reportingMta}`,
+    `Arrival-Date: ${now.toUTCString()}`,
+    '',
+    perRecipient,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/rfc822-headers',
+    '',
+    bounce.originalHeaders.replace(/\r?\n/g, '\r\n'),
+    '',
+    `--${boundary}--`,
+    '',
+  ].join('\r\n');
+}
 
 export interface SovereignEnginePaths {
   engine: SovereignMailEngine;

@@ -113,6 +113,8 @@ export function htmlToPlainText(html: string): string {
     // Remove script and style tags and content
     .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
     .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
+    // Drop the decorative logo badge so the text part and inbox preview start with the content
+    .replace(/<span\b[^>]*\bclass="[^"]*\blogo-badge\b[^"]*"[^>]*>[\s\S]*?<\/span>/gi, '')
     // Replace breaks and paragraphs with newlines
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>/gi, '\n\n')

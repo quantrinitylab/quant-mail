@@ -240,8 +240,7 @@ export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDa
     <div className="qm-cal-agenda">
       <DayStrip anchor={anchor} weekStart={weekStart} now={now} busy={busy} onPick={onPickDay} />
       <div className="qm-cal-agenda-scroll">
-        {rangeEmpty ? <p className="qm-cal-agenda-empty">Nothing scheduled in this range.</p> : null}
-        {visible.map(({ day, items }) => (
+        {visible.map(({ day, items }, index) => (
           <section key={dayKey(day)} className="qm-cal-agenda-day" aria-label={fmtDate(day, { weekday: 'long', month: 'long', day: 'numeric' })}>
             <header className={sameDay(day, now) ? 'today' : ''}>
               <span>
@@ -283,7 +282,10 @@ export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDa
                   );
                 })}
               </ul>
-            ) : rangeEmpty ? null : (
+            ) : rangeEmpty ? (
+              // Shown once, under the first day header, so the date stays at the top of the list.
+              index === 0 ? <p className="qm-cal-agenda-empty">Nothing scheduled in this range.</p> : null
+            ) : (
               <p className="qm-cal-agenda-empty">No events</p>
             )}
           </section>

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createQuantMailServer, type QuantMailServerInstance } from '../src/index.js';
-import { EmailTemplateEngine, TemplateError } from '../src/email-templates.js';
+import { EmailTemplateEngine, TemplateError, htmlToPlainText } from '../src/email-templates.js';
 
 const AUTH_SECRET = 'test-auth-secret-templates-2026';
 const PASSWORD = 'Correct-Horse-Battery-Staple-2026';
@@ -194,5 +194,14 @@ describe('EmailTemplateEngine', () => {
     expect(engine.render('hello', {}).html).toBe('hello');
     expect(engine.render('otp', { code: '123456' }).html).toContain('123456');
     expect(() => engine.deleteTemplate('otp', 'usr_a')).toThrow(TemplateError);
+  });
+
+  it('keeps the logo badge out of the plain-text part so previews start with the greeting', () => {
+    const engine = new EmailTemplateEngine();
+    const text = engine.render('welcome', { name: 'Ana', brandName: 'QuantMail', actionUrl: 'https://quantmail.in' }).text;
+    expect(text.startsWith('Welcome, Ana!')).toBe(true);
+    expect(text).toContain('Your QuantMail account is now active.');
+    expect(htmlToPlainText('<span class="logo-badge" style="x">QUANTGIT</span><p>Deploy ok</p>')).toBe('Deploy ok');
+    expect(htmlToPlainText('<span class="tag">Keep</span>')).toBe('Keep');
   });
 });

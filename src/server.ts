@@ -763,14 +763,21 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   // background), with the relays as fallback. Off by default.
   const smtpHeloName = process.env['QUANTMAIL_SMTP_HELO']?.trim() || 'mail.quantmail.in';
   const directMxMode = parseDirectMxMode(process.env['QUANTMAIL_DIRECT_MX']);
+  /** Numeric env with a fallback: unset, blank or non-numeric values keep the default. */
+  const numberEnv = (name: string, fallback: number): number => {
+    const raw = process.env[name]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
+  };
   const directMx =
     relayConfig && !deps.moxClient && directMxMode !== 'off'
       ? new DirectMxController({
           mode: directMxMode,
           heloName: smtpHeloName,
           senderDomains: localMailDomains,
-          share: Number(process.env['QUANTMAIL_DIRECT_SHARE'] ?? 1),
-          dailyCap: Number(process.env['QUANTMAIL_DIRECT_DAILY_CAP'] ?? 200),
+          share: numberEnv('QUANTMAIL_DIRECT_SHARE', 1),
+          dailyCap: numberEnv('QUANTMAIL_DIRECT_DAILY_CAP', 200),
           probeHost: process.env['QUANTMAIL_DIRECT_PROBE_HOST']?.trim() || undefined,
           log: (message) => console.log(message),
         })

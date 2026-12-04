@@ -62,7 +62,7 @@ function isSenderNotAuthorized(error: unknown): boolean {
   return /from address .*not authori[sz]ed/i.test(error.message);
 }
 
-type SmtpRejection = { recipient: string; code: string; message: string };
+export type SmtpRejection = { recipient: string; code: string; message: string };
 
 /** 5xx replies are permanent (RFC 5321 s4.2.1); anything else is worth another try later. */
 function splitRejections(rejected: SmtpRejection[]): { permanent: SmtpRejection[]; temporary: SmtpRejection[] } {

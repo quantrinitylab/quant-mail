@@ -38,6 +38,16 @@ import { avatarInitials, avatarTone } from '@/lib/avatar';
 
 export type NotifyKind = 'info' | 'ok' | 'error';
 
+// Automated senders (no-reply, bounces, QuantMail's own welcome mail) get no smart replies.
+const SYSTEM_SENDER_RE = /^(?:no-?reply|do-?not-?reply|mailer-daemon|postmaster)(?:[+.-][^@]*)?@/i;
+const QUANTMAIL_SYSTEM_SENDERS = new Set(['founder@quantmail.in', 'no-reply@quantmail.in']);
+
+export function isSystemSender(address: string | undefined | null): boolean {
+  const normalized = (address ?? '').trim().toLowerCase();
+  if (!normalized) return false;
+  return QUANTMAIL_SYSTEM_SENDERS.has(normalized) || SYSTEM_SENDER_RE.test(normalized);
+}
+
 interface ThreadViewProps {
   thread: MailThreadSummary | null;
   loading: boolean;
@@ -251,6 +261,8 @@ export default function ThreadView({
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const replyRef = useRef<HTMLTextAreaElement | null>(null);
   const threadId = thread?.threadId ?? null;
+  const lastSender = thread?.messages?.[thread.messages.length - 1]?.from?.address;
+  const smartRepliesOff = isSystemSender(lastSender);
 
   useEffect(() => {
     setReplyBody('');
@@ -260,7 +272,10 @@ export default function ThreadView({
   }, [threadId]);
 
   useEffect(() => {
-    if (!threadId) return;
+    if (!threadId || smartRepliesOff) {
+      setSuggestionsLoading(false);
+      return;
+    }
     let cancelled = false;
     setSuggestionsLoading(true);
     aiReplySuggestions({ threadId })
@@ -276,7 +291,7 @@ export default function ThreadView({
     return () => {
       cancelled = true;
     };
-  }, [threadId]);
+  }, [threadId, smartRepliesOff]);
 
   const messages = thread?.messages ?? [];
 
@@ -712,6 +727,7 @@ export default function ThreadView({
             <Reply size={14} aria-hidden />
             Reply to {replyToLabel || thread.primarySender.split('<')[0]?.trim() || 'sender'}
           </div>
+          {smartRepliesOff ? null : (
           <div className="reply-chips">
             {suggestionsLoading && suggestions.length === 0 ? (
               <span className="chip ghost">Quanty is drafting smart replies...</span>
@@ -747,6 +763,7 @@ export default function ThreadView({
               </button>
             ) : null}
           </div>
+          )}
           <div className="reply-body">
             <textarea
               id="inline-reply"

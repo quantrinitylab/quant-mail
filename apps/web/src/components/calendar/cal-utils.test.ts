@@ -149,6 +149,28 @@ describe('time zones', () => {
     expect(utcToZoned(new Date('2026-12-05T03:30:00Z'), 'Asia/Kolkata')).toEqual({ date: '2026-12-05', time: '09:00' });
     expect(utcToZoned(new Date('2026-12-05T23:30:00Z'), 'Asia/Kolkata')).toEqual({ date: '2026-12-06', time: '05:00' });
   });
+
+  it('moves a skipped spring-forward time ahead by the gap', () => {
+    // 02:30 does not exist on these days; it becomes 03:30 in the new offset.
+    expect(zonedToUtc('2026-03-08', '02:30', 'America/New_York').toISOString()).toBe('2026-03-08T07:30:00.000Z');
+    expect(zonedToUtc('2026-03-29', '02:30', 'Europe/Berlin').toISOString()).toBe('2026-03-29T01:30:00.000Z');
+    expect(utcToZoned(zonedToUtc('2026-03-08', '02:30', 'America/New_York'), 'America/New_York')).toEqual({
+      date: '2026-03-08',
+      time: '03:30',
+    });
+  });
+
+  it('picks the earlier instant for a repeated fall-back time', () => {
+    expect(zonedToUtc('2026-10-25', '02:30', 'Europe/Berlin').toISOString()).toBe('2026-10-25T00:30:00.000Z');
+    expect(zonedToUtc('2026-11-01', '01:30', 'America/New_York').toISOString()).toBe('2026-11-01T05:30:00.000Z');
+  });
+
+  it('keeps times next to a DST change exact', () => {
+    expect(zonedToUtc('2026-03-08', '01:59', 'America/New_York').toISOString()).toBe('2026-03-08T06:59:00.000Z');
+    expect(zonedToUtc('2026-03-08', '03:00', 'America/New_York').toISOString()).toBe('2026-03-08T07:00:00.000Z');
+    expect(zonedToUtc('2026-10-25', '03:00', 'Europe/Berlin').toISOString()).toBe('2026-10-25T02:00:00.000Z');
+    expect(zonedToUtc('2026-12-31', '23:59', 'Pacific/Kiritimati').toISOString()).toBe('2026-12-31T09:59:00.000Z');
+  });
 });
 
 describe('recurrence presets', () => {

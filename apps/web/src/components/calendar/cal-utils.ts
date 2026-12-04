@@ -358,7 +358,8 @@ function partsInTz(date: Date, timeZone: string): Parts {
     }
     tzFormatters.set(timeZone, f);
   }
-  const get = (type: string) => Number(f.formatToParts(date).find((p) => p.type === type)?.value ?? 0);
+  const parts = f.formatToParts(date);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
   return { y: get('year'), m: get('month'), d: get('day'), h: get('hour') % 24, mi: get('minute') };
 }
 
@@ -367,16 +368,24 @@ function tzOffsetMs(ts: number, timeZone: string): number {
   return Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi) - Math.floor(ts / 60_000) * 60_000;
 }
 
-/** Wall-clock date + time in `timeZone` → UTC instant. */
+const DAY_MS = 86_400_000;
+
+/**
+ * Wall-clock date + time in `timeZone` → UTC instant. Around DST changes this matches
+ * Temporal's "compatible" rule: a repeated time picks the earlier instant, and a skipped
+ * time moves forward by the length of the gap (02:30 on a spring-forward day becomes 03:30).
+ */
 export function zonedToUtc(date: string, time: string, timeZone: string): Date {
   const [y, m, d] = date.split('-').map(Number);
   const mins = parseHHMM(time);
   const guess = Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1, Math.floor(mins / 60), mins % 60);
-  const off = tzOffsetMs(guess, timeZone);
-  let ts = guess - off;
-  const off2 = tzOffsetMs(ts, timeZone);
-  if (off2 !== off) ts = guess - off2;
-  return new Date(ts);
+  // A day either side of the wall time sees the offsets in force before and after any change.
+  const before = tzOffsetMs(guess - DAY_MS, timeZone);
+  const after = tzOffsetMs(guess + DAY_MS, timeZone);
+  const valid = [...new Set([before, after])]
+    .map((offset) => guess - offset)
+    .filter((ts) => tzOffsetMs(ts, timeZone) === guess - ts);
+  return new Date(valid.length ? Math.min(...valid) : guess - before);
 }
 
 /** UTC instant → wall-clock date + time in `timeZone`. */

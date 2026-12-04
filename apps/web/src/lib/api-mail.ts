@@ -177,12 +177,17 @@ export interface ThreadSearchOptions extends ThreadFilters {
   limit?: number;
   offset?: number;
   accountId?: string;
+  /** Folders to leave out of an all-folder search (e.g. TRASH and SPAM). */
+  excludeFolders?: string[];
 }
 
 export function threadSearchParams(options: ThreadSearchOptions): URLSearchParams {
   const params = new URLSearchParams({ ownerId: getOwnerId() });
   const folder = options.folder ?? (options.label || options.q ? undefined : 'INBOX');
   if (folder) params.set('folder', folder);
+  if (!folder && options.excludeFolders && options.excludeFolders.length > 0) {
+    params.set('excludeFolders', options.excludeFolders.join(','));
+  }
   if (options.q && options.q.trim()) params.set('q', options.q.trim());
   if (options.label) params.set('label', options.label);
   if (options.from && options.from.trim()) params.set('from', options.from.trim());

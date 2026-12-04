@@ -3131,6 +3131,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (folderParam && !isValidMailFolder(folderParam)) {
           throw new QuantMailServerError('INVALID_FOLDER', `Invalid folder filter '${folderParam}'`, 400);
         }
+        // excludeFolders=TRASH,SPAM: all-folder search that leaves deleted/junk mail out.
+        const excludeFolders = (parsedUrl.searchParams.get('excludeFolders') ?? '')
+          .split(',')
+          .map((value) => value.trim().toUpperCase())
+          .filter((value) => value.length > 0);
+        for (const value of excludeFolders) {
+          if (!isValidMailFolder(value)) {
+            throw new QuantMailServerError('INVALID_FOLDER', `Invalid excludeFolders entry '${value}'`, 400);
+          }
+        }
         if (focusParam && focusParam !== 'FOCUSED' && focusParam !== 'OTHER') {
           throw new QuantMailServerError('INVALID_FOCUS', `Invalid focus filter '${focusParam}'`, 400);
         }
@@ -3152,6 +3162,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           category: categoryParam as MailCategory | undefined,
           focus: focusParam as 'FOCUSED' | 'OTHER' | undefined,
           folder: folderParam as MailFolder | undefined,
+          ...(excludeFolders.length > 0 ? { excludeFolders: excludeFolders as MailFolder[] } : {}),
           q,
           flaggedOnly,
           label,
@@ -3171,6 +3182,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             const sqlThreads = sqliteStore.listThreads({
               ownerId,
               folder: folderParam as any,
+              ...(excludeFolders.length > 0 ? { excludeFolders } : {}),
               category: categoryParam as any,
               focus: focusParam as any,
               flaggedOnly,

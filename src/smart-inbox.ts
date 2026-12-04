@@ -550,6 +550,8 @@ export interface ThreadQueryFilters {
   category?: MailCategory;
   focus?: InboxFocus;
   folder?: MailFolder;
+  /** Threads in any of these folders are left out (e.g. TRASH and SPAM for all-folder search). */
+  excludeFolders?: MailFolder[];
   q?: string;
   unreadOnly?: boolean;
   flaggedOnly?: boolean;
@@ -1462,6 +1464,7 @@ export class SmartInboxEngine {
       if (filters.category && thread.category !== filters.category) continue;
       if (filters.focus && thread.focus !== filters.focus) continue;
       if (filters.folder && thread.folder !== filters.folder) continue;
+      if (filters.excludeFolders && filters.excludeFolders.includes(thread.folder)) continue;
       if (filters.unreadOnly && !thread.unread) continue;
       if (filters.flaggedOnly && !thread.flagged) continue;
       if (typeof filters.unread === 'boolean' && thread.unread !== filters.unread) continue;

@@ -114,6 +114,8 @@ export interface SqliteThreadQueryFilters {
   ownerId?: string;
   accountId?: string;
   folder?: string;
+  /** Threads in any of these folders are left out (e.g. TRASH and SPAM for all-folder search). */
+  excludeFolders?: string[];
   category?: string;
   focus?: string;
   q?: string;
@@ -1048,6 +1050,10 @@ export class SqliteMailStore {
     if (filters.folder) {
       where.push('folder = ?');
       params.push(filters.folder);
+    }
+    if (filters.excludeFolders && filters.excludeFolders.length > 0) {
+      where.push(`folder NOT IN (${filters.excludeFolders.map(() => '?').join(', ')})`);
+      params.push(...filters.excludeFolders);
     }
     if (filters.category) {
       where.push('category = ?');

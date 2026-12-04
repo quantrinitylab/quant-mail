@@ -580,6 +580,8 @@ export default function MailApp() {
     searchThreadsPage({
       ...viewFilters,
       folder: scoped ? viewFilters.folder : searchEverywhere ? undefined : folderToFolder(folderKey),
+      // All-folder search skips Trash and Spam unless Settings > Search > Include deleted items is on.
+      excludeFolders: searchEverywhere && !searchIncludeDeleted ? ['TRASH', 'SPAM'] : undefined,
       focus: (focus || viewFilters.focus) || undefined,
       category: (category || viewFilters.category) || undefined,
       q: query || viewFilters.q,
@@ -596,12 +598,7 @@ export default function MailApp() {
     })
       .then((page) => {
         if (seq !== listSeq.current) return;
-        // All-folder search skips Trash and Spam unless Settings > Search > Include deleted items is on.
-        const visible =
-          searchEverywhere && !searchIncludeDeleted
-            ? page.threads.filter((entry) => entry.folder !== 'TRASH' && entry.folder !== 'SPAM')
-            : page.threads;
-        setThreads(visible);
+        setThreads(page.threads);
         setHasMore(page.hasMore);
         setDrafts([]);
       })

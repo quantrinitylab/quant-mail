@@ -2196,9 +2196,19 @@ export class SmartInboxEngine {
       ...importanceHeaders(importance),
       ...(input.approvalGrantId ? { 'X-Quant-Approval-Grant': input.approvalGrantId } : {}),
     };
+    // Attachments without content (metadata-only) cannot be transmitted and are skipped.
+    const attachedFiles = (input.attachments ?? [])
+      .map((item) => ({ item, data: item.contentBase64?.replace(/\s+/g, '') }))
+      .filter((entry): entry is { item: MailAttachmentInput; data: string } => Boolean(entry.data))
+      .map(({ item, data }) => ({
+        Name: item.filename?.trim() || 'attachment.bin',
+        ContentType: item.contentType?.trim() || 'application/octet-stream',
+        Data: data,
+      }));
     let delivery: MoxSendResult | undefined;
     if (sender) {
       delivery = await sender.sendMessage({
+        ...(attachedFiles.length > 0 ? { attachedFiles } : {}),
         from: input.from,
         to: input.to,
         cc: input.cc,

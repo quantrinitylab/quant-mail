@@ -16,6 +16,7 @@ import {
   verifyDkimSignature,
   type InboundEnvelope,
 } from '../src/sovereign-mail-engine.js';
+import { SmartInboxEngine } from '../src/smart-inbox.js';
 
 /** Base64 string that decodes to exactly `bytes` bytes, without allocating the buffer. */
 function base64OfSize(bytes: number): string {
@@ -170,6 +171,44 @@ describe('sovereign send with attachments', () => {
     expect(raw).toMatch(/Content-Type: multipart\/mixed; boundary=/);
     expect(raw).toContain('filename="notes.txt"');
     expect((await verifyDkimSignature(raw, dkimPublicKeyBase64(pem))).status).toBe('pass');
+    engine.close();
+  });
+
+  it('passes composed attachments from the inbox send path to the transport', async () => {
+    const delivered: string[] = [];
+    const engine = new SovereignMailEngine({
+      mxResolver: async () => [],
+      localDomains: ['quantmail.in'],
+      localDeliver: ({ recipients, raw }) => {
+        delivered.push(raw);
+        return recipients;
+      },
+    });
+    const inbox = new SmartInboxEngine();
+    const content = Buffer.from('quarterly numbers attached').toString('base64');
+    const result = await inbox.queueOrSendEmail(
+      {
+        ownerId: 'usr_att',
+        accountId: 'acc_att',
+        from: 'alex@quantmail.in',
+        to: ['bob@quantmail.in'],
+        subject: 'Report',
+        body: 'see attached',
+        attachments: [
+          { filename: 'report.csv', contentType: 'text/csv', contentBase64: content },
+          // Metadata-only entries carry no bytes and must not break the send.
+          { filename: 'missing.bin', sizeBytes: 10 },
+        ],
+      },
+      engine,
+    );
+    expect(result.status).toBe('SENT');
+    expect(delivered).toHaveLength(1);
+    const raw = delivered[0]!;
+    expect(raw).toMatch(/Content-Type: multipart\/mixed; boundary=/);
+    expect(raw).toContain('Content-Disposition: attachment; filename="report.csv"');
+    expect(raw).toContain(content);
+    expect(raw).not.toContain('missing.bin');
     engine.close();
   });
 

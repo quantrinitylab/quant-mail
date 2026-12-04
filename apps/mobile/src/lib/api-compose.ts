@@ -97,6 +97,9 @@ export function isNotFoundError(err: unknown): boolean {
 export function describeComposeError(err: unknown, fallback: string): string {
   if (isApiError(err)) {
     if (err.status === 0) return 'You appear to be offline. Check your connection and try again.';
+    if (err.code === 'MESSAGE_TOO_LARGE') {
+      return err.message || 'This message is too large for external recipients. Share large files from Files instead.';
+    }
     if (err.status === 413 || err.code === 'ATTACHMENTS_TOO_LARGE' || err.code === 'PAYLOAD_TOO_LARGE') {
       return 'Attachments are too large. Keep the total under 20 MB.';
     }

@@ -62,6 +62,33 @@ function isSenderNotAuthorized(error: unknown): boolean {
   return /from address .*not authori[sz]ed/i.test(error.message);
 }
 
+/**
+ * True when a server refused the message because of its size (RFC 3463 5.3.4, or a
+ * 5xx reply that says so). Another attempt with the same bytes cannot succeed.
+ */
+function isMessageTooLarge(error: unknown): boolean {
+  if (!(error instanceof MoxAdapterError)) return false;
+  if (error.code === 'MESSAGE_TOO_LARGE') return true;
+  if (!['SMTP_MESSAGE_REJECTED', 'SMTP_DATA_REJECTED', 'SMTP_MAIL_FROM_REJECTED'].includes(error.code)) return false;
+  if (!/\(5\d\d\)/.test(error.message)) return false;
+  return /\b5\.3\.4\b|too (large|big)|exceeds? (the )?(maximum|max|size|limit)|size (limit|exceeded)|message size/i.test(
+    error.message,
+  );
+}
+
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function messageTooLargeError(sizeBytes: number, limitBytes?: number): MoxAdapterError {
+  const limit = limitBytes !== undefined ? ` External delivery accepts at most ${formatMegabytes(limitBytes)}.` : '';
+  return new MoxAdapterError(
+    'MESSAGE_TOO_LARGE',
+    `This message is ${formatMegabytes(sizeBytes)} after encoding, too large for external recipients.${limit} Share large files from Files instead.`,
+    413,
+  );
+}
+
 export type SmtpRejection = { recipient: string; code: string; message: string };
 
 /** 5xx replies are permanent (RFC 5321 s4.2.1); anything else is worth another try later. */
@@ -1077,6 +1104,17 @@ export class SovereignMailEngine implements MoxClientPort {
     const permanentRejections: SmtpRejection[] = [];
     const retries: QueuedDelivery[] = [];
 
+    // Refuse up front when no relay can carry the message to external recipients, so
+    // nobody gets a partial delivery and nothing sits in the retry queue for a day.
+    const rawBytes = Buffer.byteLength(raw, 'utf8');
+    const relayCap = this.relayCapacity();
+    const hasExternal = [...byDomain.keys()].some(
+      (domain) => !(this.localDeliver && this.localDomains.has(domain.toLowerCase())),
+    );
+    if (hasExternal && relayCap !== undefined && rawBytes > relayCap) {
+      throw messageTooLargeError(rawBytes, relayCap);
+    }
+
     for (const [domain, recipients] of byDomain) {
       if (this.localDeliver && this.localDomains.has(domain.toLowerCase())) {
         try {
@@ -1148,9 +1186,16 @@ export class SovereignMailEngine implements MoxClientPort {
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
         // A null MX is a permanent "this domain accepts no mail"; retrying cannot succeed.
-        // A sender the relay refuses even after the fallback will not succeed on retry either.
+        // A sender the relay refuses even after the fallback will not succeed on retry either,
+        // and neither will a message every relay refused for its size.
+        const tooLarge = isMessageTooLarge(error);
+        if (tooLarge) {
+          const message = lastError.message;
+          permanentRejections.push(...item.recipients.map((recipient) => ({ recipient, code: '552', message })));
+        }
         const permanent =
-          error instanceof MoxAdapterError && (error.code === 'SMTP_NULL_MX' || isSenderNotAuthorized(error));
+          tooLarge ||
+          (error instanceof MoxAdapterError && (error.code === 'SMTP_NULL_MX' || isSenderNotAuthorized(error)));
         if (!permanent) {
           retries.push(item);
         }
@@ -1169,6 +1214,7 @@ export class SovereignMailEngine implements MoxClientPort {
       if (lastError instanceof MoxAdapterError && lastError.code === 'NO_LOCAL_MAILBOX' && byDomain.size === 1) {
         throw lastError;
       }
+      if (isMessageTooLarge(lastError)) throw messageTooLargeError(rawBytes);
       const detail = lastError?.message ?? 'every recipient was rejected by the remote MX';
       throw new MoxAdapterError('SMTP_DELIVERY_FAILED', detail, 502);
     }
@@ -1356,15 +1402,29 @@ export class SovereignMailEngine implements MoxClientPort {
     return raw;
   }
 
-  /** Relays to try for a message, in order. Oversized messages skip a primary that cannot take them. */
+  /**
+   * Largest message any configured relay accepts, or undefined when there is no relay or
+   * one of them has no known limit (then the remote server decides).
+   */
+  private relayCapacity(): number | undefined {
+    const relays = [this.relay, this.secondaryRelay].filter((relay): relay is SmtpRelayConfig => Boolean(relay));
+    if (relays.length === 0) return undefined;
+    let max = 0;
+    for (const relay of relays) {
+      if (relay.maxMessageBytes === undefined) return undefined;
+      max = Math.max(max, relay.maxMessageBytes);
+    }
+    return max;
+  }
+
+  /** Relays to try for a message, in order. Relays too small for the message are skipped. */
   private relayOrder(rawMessage: string): SmtpRelayConfig[] {
     if (!this.relay) return [];
-    if (!this.secondaryRelay) return [this.relay];
-    const limit = this.relay.maxMessageBytes;
-    if (limit !== undefined && Buffer.byteLength(rawMessage, 'utf8') > limit) {
-      return [this.secondaryRelay, this.relay];
-    }
-    return [this.relay, this.secondaryRelay];
+    const ordered = this.secondaryRelay ? [this.relay, this.secondaryRelay] : [this.relay];
+    const size = Buffer.byteLength(rawMessage, 'utf8');
+    const fits = ordered.filter((relay) => relay.maxMessageBytes === undefined || size <= relay.maxMessageBytes);
+    // When nothing fits, still try them all: the configured limits may be conservative.
+    return fits.length > 0 ? fits : ordered;
   }
 
   private async deliverDomain(queueItem: QueuedDelivery): Promise<RawSmtpDeliveryResult> {
@@ -1498,6 +1558,26 @@ export class SovereignMailEngine implements MoxClientPort {
         }
       } catch (error) {
         this.pending.delete(key);
+        if (isMessageTooLarge(error)) {
+          // Same bytes, same answer: bounce now instead of retrying for a day.
+          this.forgetRetry(key);
+          const message = error instanceof Error ? error.message : String(error);
+          if (notify) {
+            this.emitBounce(
+              current,
+              current.recipients.map((recipient) => ({ recipient, code: '552', message })),
+              'rejected',
+            );
+          }
+          this.onDelivery?.({
+            messageId: current.messageId,
+            domain: current.domain,
+            status: 'failed',
+            attempt: current.attempts,
+            detail: message,
+          });
+          return;
+        }
         this.scheduleRetry(current, notify);
         this.onDelivery?.({
           messageId: current.messageId,

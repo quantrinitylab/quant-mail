@@ -734,6 +734,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   // fails, refuses a sender, or the message is over QUANTMAIL_SMTP_RELAY_MAX_BYTES.
   const relay2Host = process.env['QUANTMAIL_SMTP_RELAY2_HOST']?.trim();
   const relay2Port = Number(process.env['QUANTMAIL_SMTP_RELAY2_PORT'] ?? 465) || 465;
+  // Cloudflare Email Sending caps the whole message at 25 MiB; set this so oversized mail
+  // is refused with a clear 413 instead of being retried.
+  const relay2MaxBytes = Number(process.env['QUANTMAIL_SMTP_RELAY2_MAX_BYTES'] ?? '') || undefined;
   const secondaryRelayConfig =
     relayConfig && relay2Host
       ? {
@@ -742,6 +745,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           username: process.env['QUANTMAIL_SMTP_RELAY2_USER'],
           password: process.env['QUANTMAIL_SMTP_RELAY2_PASS'],
           tls: relay2Port === 465,
+          maxMessageBytes: relay2MaxBytes,
         }
       : undefined;
   if (relayConfig && !deps.moxClient) {

@@ -36,6 +36,9 @@ export const UNDO_SEND_MAX_SECONDS = 60;
 export function composeErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     if (err.status === 0) return 'You appear to be offline. Check your connection and try again.';
+    if (err.code === 'MESSAGE_TOO_LARGE') {
+      return err.message || 'This message is too large for external recipients. Share large files from Files instead.';
+    }
     if (err.status === 413 || err.code === 'ATTACHMENTS_TOO_LARGE' || err.code === 'PAYLOAD_TOO_LARGE') {
       return 'Attachments are too large. The total must stay under 20 MB.';
     }

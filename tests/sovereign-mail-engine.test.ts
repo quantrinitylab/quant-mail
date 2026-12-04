@@ -349,7 +349,7 @@ describe('sovereign MX resolution and error reporting', () => {
 
 describe('sovereign relay sender fallback', () => {
   /** Minimal relay that only accepts approved senders, like OCI Email Delivery. */
-  async function startStrictRelay(approved: string[], rejectRecipients: string[] = []) {
+  async function startStrictRelay(approved: string[], rejectRecipients: string[] = [], maxDataBytes?: number) {
     const messages: Array<{ envelopeFrom: string; data: string; recipients: string[] }> = [];
     let mailFromAttempts = 0;
     const server = createNetServer((socket) => {
@@ -368,7 +368,9 @@ describe('sovereign relay sender fallback', () => {
             buffer = buffer.slice(end + 5);
             inData = false;
             const fromHeader = /^From: .*<([^>]+)>/im.exec(data)?.[1] ?? /^From: (\S+)/im.exec(data)?.[1] ?? '';
-            if (approved.includes(fromHeader.toLowerCase())) {
+            if (maxDataBytes !== undefined && Buffer.byteLength(data, 'utf8') > maxDataBytes) {
+              socket.write('552 5.3.4 Message size exceeds fixed maximum message size\r\n');
+            } else if (approved.includes(fromHeader.toLowerCase())) {
               messages.push({ envelopeFrom, data, recipients });
               socket.write('250 queued\r\n');
             } else {
@@ -580,6 +582,106 @@ describe('sovereign relay sender fallback', () => {
       engine.close();
       await primary.close();
       await secondary.close();
+    }
+  });
+
+  it('refuses a message larger than every relay limit with 413 before sending anything', async () => {
+    const primary = await startStrictRelay(['alice@quantmail.in']);
+    const secondary = await startStrictRelay(['alice@quantmail.in']);
+    const delivered: string[] = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: primary.port, maxMessageBytes: 2048 },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port, maxMessageBytes: 4096 },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 3,
+      localDomains: ['quantmail.in'],
+      localDeliver: ({ recipients, raw }) => {
+        delivered.push(raw);
+        return recipients;
+      },
+    });
+    try {
+      await expect(
+        engine.sendMessage({
+          from: 'alice@quantmail.in',
+          to: ['b@elsewhere.net', 'bob@quantmail.in'],
+          subject: 'huge',
+          text: 'x'.repeat(8000),
+        }),
+      ).rejects.toMatchObject({ code: 'MESSAGE_TOO_LARGE', statusCode: 413 });
+      expect(primary.attempts() + secondary.attempts()).toBe(0);
+      expect(delivered).toHaveLength(0);
+      expect(engine.pendingCount).toBe(0);
+
+      // Local-only mail is not bound by the relay limits.
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['bob@quantmail.in'], subject: 'huge', text: 'x'.repeat(8000) });
+      expect(delivered).toHaveLength(1);
+    } finally {
+      engine.close();
+      await primary.close();
+      await secondary.close();
+    }
+  });
+
+  it('skips a relay whose limit is too small and keeps order otherwise', async () => {
+    const primary = await startStrictRelay(['alice@quantmail.in']);
+    const secondary = await startStrictRelay(['alice@quantmail.in']);
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: primary.port, maxMessageBytes: 2048 },
+      secondaryRelay: { host: '127.0.0.1', port: secondary.port, maxMessageBytes: 64 * 1024 },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 1,
+    });
+    try {
+      await engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 'big', text: 'x'.repeat(8000) });
+      expect(primary.attempts()).toBe(0);
+      expect(secondary.messages).toHaveLength(1);
+    } finally {
+      engine.close();
+      await primary.close();
+      await secondary.close();
+    }
+  });
+
+  it('treats a 552 size rejection as permanent: no retry, sender gets a bounce', async () => {
+    const relay = await startStrictRelay(['alice@quantmail.in'], [], 1024);
+    const bounces: Array<{ reason: string; codes: string[] }> = [];
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: relay.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 5,
+      retryBaseMs: 10,
+      localDomains: ['quantmail.in'],
+      localDeliver: ({ recipients }) => recipients,
+      onBounce: (bounce) => bounces.push({ reason: bounce.reason, codes: bounce.recipients.map((r) => r.code) }),
+    });
+    try {
+      // External only: the caller sees a clear 413, nothing is queued.
+      await expect(
+        engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 'big', text: 'x'.repeat(4000) }),
+      ).rejects.toMatchObject({ code: 'MESSAGE_TOO_LARGE', statusCode: 413 });
+      expect(engine.pendingCount).toBe(0);
+
+      // Mixed: the local copy is delivered, the external recipient bounces at once.
+      const result = await engine.sendMessage({
+        from: 'alice@quantmail.in',
+        to: ['b@elsewhere.net', 'bob@quantmail.in'],
+        subject: 'big',
+        text: 'x'.repeat(4000),
+      });
+      expect(result.status).toBe('ACCEPTED');
+      expect(engine.pendingCount).toBe(0);
+      expect(bounces).toEqual([{ reason: 'rejected', codes: ['552'] }]);
+      expect(relay.messages).toHaveLength(0);
+    } finally {
+      engine.close();
+      await relay.close();
     }
   });
 

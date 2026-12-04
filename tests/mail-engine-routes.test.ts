@@ -122,6 +122,33 @@ describe('mail engine routes', { timeout: 20_000 }, () => {
     expect((await call(url, `/v1/mail/threads/${target.threadId}/report`, { token: alice, body: { reason: 'SPAM' } })).status).toBe(404);
   });
 
+  it('moves a thread between folders and keeps Trash out of excluded searches', async () => {
+    const { url, bob, alice } = await setup();
+    const target = (await threads(url, bob)).threads.find((t) => t.subject === 'Quarterly numbers')!;
+    const move = (folder: unknown, token = bob) =>
+      call(url, `/v1/mail/threads/${target.threadId}/move`, { token, body: { folder } });
+
+    const trashed = await move('TRASH');
+    expect(trashed.status).toBe(200);
+    expect(((await trashed.json()) as { thread: Thread }).thread.folder).toBe('TRASH');
+    expect((await threads(url, bob, '?folder=TRASH')).threads.map((t) => t.threadId)).toContain(target.threadId);
+    expect((await threads(url, bob, '?q=Quarterly')).threads.map((t) => t.threadId)).toContain(target.threadId);
+    expect(
+      (await threads(url, bob, '?q=Quarterly&excludeFolders=TRASH,SPAM')).threads.map((t) => t.threadId),
+    ).not.toContain(target.threadId);
+
+    expect((await move('archive')).status).toBe(200);
+    expect((await threads(url, bob, '?folder=ARCHIVE')).threads.map((t) => t.threadId)).toContain(target.threadId);
+    expect((await move('INBOX')).status).toBe(200);
+    expect((await threads(url, bob, '?folder=INBOX')).threads.map((t) => t.threadId)).toContain(target.threadId);
+
+    expect((await move('SENT')).status).toBe(400);
+    expect((await move(42)).status).toBe(400);
+    expect((await call(url, '/v1/mail/threads/thr_missing/move', { token: bob, body: { folder: 'TRASH' } })).status).toBe(404);
+    // Alice cannot move Bob's thread.
+    expect([403, 404]).toContain((await move('TRASH', alice)).status);
+  });
+
   it('suggests contacts and excludes the caller', async () => {
     const { url, bob, alice } = await setup();
     const res = await call(url, '/v1/contacts?q=ali', { token: bob });

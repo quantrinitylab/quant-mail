@@ -254,6 +254,8 @@ export interface QuantMailServerInstance {
 const DEFAULT_PORT = 4200;
 const MAX_BODY_BYTES = 2_097_152; // 2 MiB (accommodates raw RFC 5322 emails)
 const MAX_MAIL_BODY_BYTES = 31_457_280; // 30 MiB for send / draft bodies carrying attachments
+/** Folders a client may move a thread into via POST /v1/mail/threads/:id/move. */
+const THREAD_MOVE_FOLDERS = ['INBOX', 'ARCHIVE', 'TRASH', 'SPAM'] as const;
 
 const SECURITY_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
@@ -3387,6 +3389,30 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           note: typeof body.note === 'string' ? body.note : undefined,
         });
         sendJson(res, 200, result);
+        return;
+      }
+
+      // POST /v1/mail/threads/:threadId/move {folder: INBOX|ARCHIVE|TRASH|SPAM} (web + mobile Archive/Delete/Spam)
+      const threadMoveMatch = /^\/v1\/mail\/threads\/([^/]+)\/move$/.exec(pathname);
+      if (method === 'POST' && threadMoveMatch) {
+        const threadId = decodeURIComponent(threadMoveMatch[1] ?? '');
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<{ ownerId?: string; folder?: unknown }>(rawBuf);
+        const ownerId = resolveOwnerId(body.ownerId?.trim() || authenticatedOwnerId || '') ?? '';
+        if (!ownerId) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const folder = typeof body.folder === 'string' ? body.folder.trim().toUpperCase() : '';
+        if (!(THREAD_MOVE_FOLDERS as readonly string[]).includes(folder)) {
+          throw new QuantMailServerError(
+            'INVALID_FOLDER',
+            `folder must be one of: ${THREAD_MOVE_FOLDERS.join(', ')}`,
+            400,
+          );
+        }
+        ensureThreadLoaded(ownerId, threadId);
+        const thread = inbox.updateThreadState(ownerId, threadId, { folder: folder as MailFolder });
+        sendJson(res, 200, { thread });
         return;
       }
 

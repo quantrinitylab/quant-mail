@@ -838,6 +838,28 @@ export interface SovereignMailEngineOptions {
    * The host uses it to put a non-delivery report in the sender's mailbox.
    */
   onBounce?: (bounce: SovereignBounce) => void;
+  /**
+   * Keeps deferred deliveries outside the process so a restart does not drop them.
+   * Entries are written when a retry is scheduled, removed when it settles, and
+   * re-armed when the engine is constructed (overdue ones fire right away).
+   */
+  retryStore?: SovereignRetryStore;
+}
+
+/** A deferred delivery as kept by a retry store. */
+export interface SovereignRetryEntry {
+  key: string;
+  item: QueuedDelivery;
+  /** Whether a later permanent failure should be reported to the sender. */
+  notify: boolean;
+  /** Epoch milliseconds when the next attempt is due. */
+  dueAt: number;
+}
+
+export interface SovereignRetryStore {
+  save(entry: SovereignRetryEntry): void;
+  remove(key: string): void;
+  loadAll(): SovereignRetryEntry[];
 }
 
 export interface SovereignBounce {
@@ -857,7 +879,7 @@ export interface SovereignDeliveryStats {
   bounces: number;
 }
 
-interface QueuedDelivery {
+export interface QueuedDelivery {
   messageId: string;
   domain: string;
   envelopeFrom: string;
@@ -897,6 +919,7 @@ export class SovereignMailEngine implements MoxClientPort {
   private readonly directTimeoutMs: number;
   private readonly retryMaxDelayMs: number;
   private readonly onBounce?: (bounce: SovereignBounce) => void;
+  private readonly retryStore?: SovereignRetryStore;
   private readonly stats: SovereignDeliveryStats = { directAttempts: 0, directDelivered: 0, directFallbacks: 0, bounces: 0 };
   private readonly suppressions: MoxSuppressionEntry[] = [];
   private readonly retryTimers = new Set<NodeJS.Timeout>();
@@ -927,6 +950,55 @@ export class SovereignMailEngine implements MoxClientPort {
     this.directTimeoutMs = options.directTimeoutMs ?? 15_000;
     this.retryMaxDelayMs = options.retryMaxDelayMs ?? 60 * 60_000;
     this.onBounce = options.onBounce;
+    this.retryStore = options.retryStore;
+    this.restoreRetries();
+  }
+
+  /** Re-arms deliveries a previous process deferred. Overdue ones are spread over a few seconds. */
+  private restoreRetries(): void {
+    if (!this.retryStore) return;
+    let entries: SovereignRetryEntry[];
+    try {
+      entries = this.retryStore.loadAll();
+    } catch (error) {
+      this.reportStoreError('load', error);
+      return;
+    }
+    const now = Date.now();
+    let overdue = 0;
+    for (const entry of entries) {
+      this.pending.set(entry.key, entry.item);
+      const wait = entry.dueAt - now;
+      this.armRetry(entry.key, entry.notify, wait > 0 ? wait : Math.min(overdue++ * 250, 30_000));
+    }
+  }
+
+  private persistRetry(entry: SovereignRetryEntry): void {
+    if (!this.retryStore) return;
+    try {
+      this.retryStore.save(entry);
+    } catch (error) {
+      this.reportStoreError('save', error);
+    }
+  }
+
+  private forgetRetry(key: string): void {
+    if (!this.retryStore) return;
+    try {
+      this.retryStore.remove(key);
+    } catch (error) {
+      this.reportStoreError('remove', error);
+    }
+  }
+
+  private reportStoreError(action: string, error: unknown): void {
+    this.onDelivery?.({
+      messageId: '',
+      domain: '',
+      status: 'deferred',
+      attempt: 0,
+      detail: `retry store ${action} failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
   }
 
   /** Counters for direct-to-MX delivery and bounces since start. */
@@ -1379,8 +1451,10 @@ export class SovereignMailEngine implements MoxClientPort {
 
   private scheduleRetry(queueItem: QueuedDelivery, notify = true): void {
     if (this.closed) return;
+    const key = `${queueItem.messageId}:${queueItem.domain}`;
     const attempts = queueItem.attempts + 1;
     if (attempts > this.maxAttempts) {
+      this.forgetRetry(key);
       this.onDelivery?.({
         messageId: queueItem.messageId,
         domain: queueItem.domain,
@@ -1401,11 +1475,15 @@ export class SovereignMailEngine implements MoxClientPort {
     const exponential = this.retryBaseMs * 2 ** (attempts - 1);
     // Up to 10% jitter so a burst of deferred mail does not retry in lockstep.
     const delay = Math.min(this.retryMaxDelayMs, exponential + Math.floor(Math.random() * exponential * 0.1));
-    this.pending.set(`${queueItem.messageId}:${queueItem.domain}`, { ...queueItem, attempts });
+    const item: QueuedDelivery = { ...queueItem, attempts };
+    this.pending.set(key, item);
+    this.persistRetry({ key, item, notify, dueAt: Date.now() + delay });
+    this.armRetry(key, notify, delay);
+  }
 
+  private armRetry(key: string, notify: boolean, delay: number): void {
     const timer = setTimeout(async () => {
       this.retryTimers.delete(timer);
-      const key = `${queueItem.messageId}:${queueItem.domain}`;
       const current = this.pending.get(key);
       if (!current || this.closed) return;
       try {
@@ -1415,6 +1493,8 @@ export class SovereignMailEngine implements MoxClientPort {
         if (notify) this.emitBounce(current, permanent, 'rejected');
         if (temporary.length > 0) {
           this.scheduleRetry({ ...current, recipients: temporary.map((entry) => entry.recipient) }, notify);
+        } else {
+          this.forgetRetry(key);
         }
       } catch (error) {
         this.pending.delete(key);

@@ -24,6 +24,7 @@ import {
   type SovereignMailEngineOptions,
 } from '../src/sovereign-mail-engine.js';
 import { DirectMxController, parseDirectMxMode } from '../src/direct-mx.js';
+import { SqliteRetryStore } from '../src/delivery-queue-store.js';
 
 function makeKeyPem(): string {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -770,6 +771,139 @@ describe('sovereign relay sender fallback', () => {
     } finally {
       engine.close();
       await relay.close();
+    }
+  });
+
+  async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
+    const start = Date.now();
+    while (!check()) {
+      if (Date.now() - start > timeoutMs) throw new Error('timed out waiting for condition');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  it('keeps a deferred delivery in the retry store and sends it after a restart', async () => {
+    const store = new SqliteRetryStore();
+    const deadPort = await closedPort();
+    const first = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: deadPort },
+      starttls: 'off',
+      timeoutMs: 2000,
+      maxAttempts: 5,
+      retryBaseMs: 60_000,
+      retryStore: store,
+    });
+    await expect(
+      first.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 'Survives restart', text: 'hi' }),
+    ).rejects.toThrow();
+    expect(first.pendingCount).toBe(1);
+    first.close();
+    // Closing the engine (a deploy or restart) must not drop the queued delivery.
+    expect(store.size).toBe(1);
+    const [entry] = store.loadAll();
+    expect(entry!.item.recipients).toEqual(['b@elsewhere.net']);
+    expect(entry!.item.attempts).toBe(2);
+    expect(entry!.notify).toBe(false);
+
+    // Make it overdue so the next engine sends it right away.
+    store.save({ ...entry!, dueAt: Date.now() - 1000 });
+    const relay = await startStrictRelay(['alice@quantmail.in']);
+    const second = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: relay.port },
+      starttls: 'off',
+      timeoutMs: 5000,
+      maxAttempts: 5,
+      retryBaseMs: 60_000,
+      retryStore: store,
+    });
+    try {
+      expect(second.pendingCount).toBe(1);
+      await waitFor(() => relay.messages.length === 1 && store.size === 0);
+      expect(relay.messages[0]!.recipients).toEqual(['b@elsewhere.net']);
+      expect(relay.messages[0]!.data).toMatch(/^Subject: Survives restart$/m);
+      expect(second.pendingCount).toBe(0);
+    } finally {
+      second.close();
+      store.close();
+      await relay.close();
+    }
+  });
+
+  it('removes a queued delivery from the store when the retry budget runs out', async () => {
+    const store = new SqliteRetryStore();
+    const deadPort = await closedPort();
+    const engine = new SovereignMailEngine({
+      heloName: 'out.test.local',
+      relay: { host: '127.0.0.1', port: deadPort },
+      starttls: 'off',
+      timeoutMs: 2000,
+      maxAttempts: 2,
+      retryBaseMs: 200,
+      retryStore: store,
+    });
+    try {
+      await expect(
+        engine.sendMessage({ from: 'alice@quantmail.in', to: ['b@elsewhere.net'], subject: 's', text: 'hi' }),
+      ).rejects.toThrow();
+      expect(store.size).toBe(1);
+      await waitFor(() => store.size === 0 && engine.pendingCount === 0);
+    } finally {
+      engine.close();
+      store.close();
+    }
+  });
+});
+
+describe('sqlite retry store', () => {
+  it('saves, updates, lists soonest first and removes entries', () => {
+    const store = new SqliteRetryStore();
+    const item = (messageId: string) => ({
+      messageId,
+      domain: 'elsewhere.net',
+      envelopeFrom: 'alice@quantmail.in',
+      originalSender: 'alice@quantmail.in',
+      recipients: ['b@elsewhere.net'],
+      rawMessage: 'Subject: x\r\n\r\nhi',
+      attempts: 2,
+    });
+    store.save({ key: 'm2:elsewhere.net', item: item('m2'), notify: true, dueAt: 2000 });
+    store.save({ key: 'm1:elsewhere.net', item: item('m1'), notify: false, dueAt: 1000 });
+    store.save({ key: 'm2:elsewhere.net', item: { ...item('m2'), attempts: 3 }, notify: true, dueAt: 3000 });
+    const entries = store.loadAll();
+    expect(entries.map((entry) => entry.key)).toEqual(['m1:elsewhere.net', 'm2:elsewhere.net']);
+    expect(entries[1]).toMatchObject({ notify: true, dueAt: 3000, item: { attempts: 3 } });
+    store.remove('m1:elsewhere.net');
+    expect(store.size).toBe(1);
+    store.close();
+  });
+
+  it('persists across reopening the same file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qm-retry-'));
+    const dbPath = join(dir, 'delivery-queue.sqlite');
+    try {
+      const first = new SqliteRetryStore({ dbPath });
+      first.save({
+        key: 'm1:elsewhere.net',
+        item: {
+          messageId: 'm1',
+          domain: 'elsewhere.net',
+          envelopeFrom: 'alice@quantmail.in',
+          originalSender: 'alice@quantmail.in',
+          recipients: ['b@elsewhere.net'],
+          rawMessage: 'Subject: x\r\n\r\nhi',
+          attempts: 2,
+        },
+        notify: true,
+        dueAt: 1000,
+      });
+      first.close();
+      const second = new SqliteRetryStore({ dbPath });
+      expect(second.loadAll().map((entry) => entry.item.messageId)).toEqual(['m1']);
+      second.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

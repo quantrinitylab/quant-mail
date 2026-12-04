@@ -16,7 +16,9 @@ import {
   buildDeliveryStatusNotification,
   createSovereignMailEngine,
   SmtpInboundServer,
+  SovereignMailEngine,
 } from './sovereign-mail-engine.js';
+import { SqliteRetryStore } from './delivery-queue-store.js';
 import { DirectMxController, parseDirectMxMode } from './direct-mx.js';
 import {
   evaluateDomainDnsRecords,
@@ -897,9 +899,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return delivered;
   };
 
+  // Deferred outbound deliveries survive restarts in delivery-queue.sqlite next to the mail DB.
+  const retryStore = deps.moxClient
+    ? undefined
+    : new SqliteRetryStore({
+        dbPath: domainDbPath('delivery-queue.sqlite', dbPath, process.env['QUANTMAIL_DATA_DIR'], join, dirname),
+      });
   const moxClient: MoxClientPort =
     deps.moxClient ??
     createSovereignMailEngine({
+      ...(retryStore ? { retryStore } : {}),
       ...(relayConfig
         ? {
             relay: relayConfig,
@@ -2164,7 +2173,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             accounts: accountSync.listAccounts().length,
             ...inboxStats,
           },
-          ...(directMx ? { outbound: { directMx: directMx.status() } } : {}),
+          ...(directMx || retryStore
+            ? {
+                outbound: {
+                  ...(directMx ? { directMx: directMx.status() } : {}),
+                  ...(retryStore ? { retryQueue: retryStore.size } : {}),
+                },
+              }
+            : {}),
           timestamp: new Date().toISOString(),
         });
         return;
@@ -4347,6 +4363,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }
     if (ownsUserData) {
       userDataStore.close();
+    }
+    if (retryStore) {
+      // Stop the retry timers first; queued entries stay on disk for the next start.
+      if (moxClient instanceof SovereignMailEngine) moxClient.close();
+      retryStore.close();
     }
     for (const routes of domainRoutes) {
       try {

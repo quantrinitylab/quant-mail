@@ -213,7 +213,7 @@ jobs:
         if: ${{ inputs.deploy_live != false }}
         env:
           SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
-          VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '130.210.86.242' }}
+          VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '137.23.44.221' }}
           SSH_USER: ${{ vars.QUANTMAIL_SSH_USER || vars.QUANT_SSH_USER || 'ubuntu' }}
           APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
         run: |

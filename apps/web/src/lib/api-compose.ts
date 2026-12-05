@@ -278,6 +278,56 @@ export async function cancelScheduledSend(jobId: string): Promise<void> {
   });
 }
 
+export type SendJobStatus = 'SCHEDULED' | 'SENT' | 'CANCELLED' | 'FAILED';
+
+export interface SendJobState {
+  status: SendJobStatus;
+  error?: string;
+}
+
+/** GET /v1/mail/scheduled/:jobId. Resolves to null when the job is unknown (404). */
+export async function getSendJobState(jobId: string): Promise<SendJobState | null> {
+  try {
+    const data = await request<{ job?: { status?: unknown; error?: unknown } }>(
+      `/v1/mail/scheduled/${encodeURIComponent(jobId)}`,
+      { ownerOverride: getOwnerId() },
+    );
+    const status = String(data?.job?.status ?? '').toUpperCase();
+    if (status !== 'SCHEDULED' && status !== 'SENT' && status !== 'CANCELLED' && status !== 'FAILED') return null;
+    const error = typeof data?.job?.error === 'string' && data.job.error ? data.job.error : undefined;
+    return { status, error };
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Waits for a held (undo-send) job to leave SCHEDULED. Polls from `sendAt` + 1.5 s,
+ * every 2 s, for at most ~30 s. Resolves to null when the state stays unknown.
+ */
+export async function waitForSendJob(jobId: string, sendAt: number): Promise<SendJobState | null> {
+  const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, Math.max(0, ms)));
+  await sleep(sendAt - Date.now() + 1500);
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    let state: SendJobState | null = null;
+    try {
+      state = await getSendJobState(jobId);
+    } catch {
+      state = null; // transient (offline, 5xx): try again
+    }
+    if (state && state.status !== 'SCHEDULED') return state;
+    await sleep(2000);
+  }
+  return null;
+}
+
+/** User-facing text for a background send that failed after the undo window. */
+export function sendJobFailureMessage(error: string | undefined): string {
+  if (error && /too large/i.test(error)) return error;
+  return 'Your message could not be sent. Open it to try again.';
+}
+
 /* ------------------------------------------------------------------ */
 /* Snippets (backed by /v1/templates)                                  */
 /* ------------------------------------------------------------------ */

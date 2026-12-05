@@ -557,6 +557,33 @@ describe('SmartInboxEngine: RFC 5322 Threading, Learned Overrides, Snooze, Sched
     expect(dispatched[0]?.status).toBe('SENT');
     expect(mox.deliveries).toHaveLength(1);
 
+    // A background failure stays visible through the slim, owner-scoped status getter.
+    const doomed = await inbox.queueOrSendEmail(
+      {
+        ownerId: 'usr_1',
+        accountId: 'acc_1',
+        from: 'me@quantmail.in',
+        to: ['colleague@quantrinity.in'],
+        subject: 'Huge deck',
+        body: 'attached',
+        scheduledAt: '2026-11-19T14:10:00.000Z',
+      },
+      mox,
+    );
+    const doomedId = doomed.status === 'SCHEDULED' ? doomed.job.jobId : '';
+    expect(inbox.getScheduledSendStatus('usr_1', doomedId)?.status).toBe('SCHEDULED');
+    expect(inbox.getScheduledSendStatus('usr_2', doomedId)).toBeNull();
+    const failingSender = Object.create(mox) as InMemoryMoxClient;
+    failingSender.sendMessage = async () => {
+      throw new Error('Message is 30.0 MB, too large for external delivery.');
+    };
+    currentTime = new Date('2026-11-19T14:11:00.000Z');
+    await inbox.processDueScheduledSends(currentTime, failingSender);
+    const failed = inbox.getScheduledSendStatus('usr_1', doomedId);
+    expect(failed?.status).toBe('FAILED');
+    expect(failed?.error).toMatch(/too large/);
+    expect(failed).not.toHaveProperty('body');
+
     // Phishing scan on malicious email
     const phishReport = scanEmailForPhishing({
       from: {

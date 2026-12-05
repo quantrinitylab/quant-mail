@@ -1860,6 +1860,23 @@ export class SmartInboxEngine {
     return { ...job, to: [...job.to], cc: [...job.cc], bcc: [...job.bcc] };
   }
 
+  /** Status of one owned scheduled/undo-send job, without its content. Null when missing or not owned. */
+  getScheduledSendStatus(
+    ownerId: string,
+    jobId: string,
+  ): Pick<ScheduledSendJob, 'jobId' | 'status' | 'scheduledAt' | 'executedAt' | 'messageId' | 'error'> | null {
+    const job = this.scheduledSends.get(jobId);
+    if (!job || !ownerId?.trim() || job.ownerId !== ownerId.trim()) return null;
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      scheduledAt: job.scheduledAt,
+      ...(job.executedAt ? { executedAt: job.executedAt } : {}),
+      ...(job.messageId ? { messageId: job.messageId } : {}),
+      ...(job.error ? { error: job.error } : {}),
+    };
+  }
+
   listScheduledSends(ownerId?: string, status?: ScheduledSendJob['status']): ScheduledSendJob[] {
     const out: ScheduledSendJob[] = [];
     for (const job of this.scheduledSends.values()) {

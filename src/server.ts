@@ -3672,8 +3672,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // DELETE /v1/mail/scheduled/:id
+      // GET /v1/mail/scheduled/:id (slim status; clients poll it after an undo-send window)
       const scheduledMatch = /^\/v1\/mail\/scheduled\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && scheduledMatch) {
+        const jobId = decodeURIComponent(scheduledMatch[1] ?? '');
+        const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';
+        if (!ownerId.trim()) {
+          throw new QuantMailServerError('INVALID_OWNER_ID', 'ownerId is required', 400);
+        }
+        const job = inbox.getScheduledSendStatus(ownerId.trim(), jobId);
+        if (!job) {
+          throw new QuantMailServerError('SCHEDULED_SEND_NOT_FOUND', `Scheduled send '${jobId}' not found`, 404);
+        }
+        sendJson(res, 200, { job });
+        return;
+      }
+
+      // DELETE /v1/mail/scheduled/:id
       if (method === 'DELETE' && scheduledMatch) {
         const jobId = decodeURIComponent(scheduledMatch[1] ?? '');
         const ownerId = parsedUrl.searchParams.get('ownerId') || authenticatedOwnerId || '';

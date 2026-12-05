@@ -155,6 +155,50 @@ export function isUndoTooLateError(err: unknown): boolean {
   return isApiError(err) && (err.status === 404 || err.status === 409 || err.code === 'UNDO_WINDOW_CLOSED');
 }
 
+export interface SendJobState {
+  status: 'SCHEDULED' | 'SENT' | 'CANCELLED' | 'FAILED';
+  error?: string;
+}
+
+/** GET /v1/mail/scheduled/:jobId. Null when the job is unknown or the server lacks the route. */
+export async function getSendJobState(jobId: string): Promise<SendJobState | null> {
+  try {
+    const res = asObject(await apiClient.call<unknown>(`/v1/mail/scheduled/${encodeURIComponent(jobId)}`, { method: 'GET' }));
+    const job = asObject(res.job);
+    const status = (str(job.status) ?? '').toUpperCase();
+    if (status !== 'SCHEDULED' && status !== 'SENT' && status !== 'CANCELLED' && status !== 'FAILED') return null;
+    return { status, error: str(job.error) };
+  } catch (err) {
+    if (isNotFoundError(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Polls a held (undo-send) job until it leaves SCHEDULED, at most `attempts` times
+ * 1.5 s apart. Null when the state stays unknown.
+ */
+export async function waitForSendJob(jobId: string, attempts = 6): Promise<SendJobState | null> {
+  for (let i = 0; i < attempts; i += 1) {
+    let state: SendJobState | null = null;
+    try {
+      state = await getSendJobState(jobId);
+    } catch {
+      state = null;
+    }
+    if (state && state.status !== 'SCHEDULED') return state;
+    if (state === null && i > 0) return null;
+    await new Promise<void>((resolve) => setTimeout(resolve, 1500));
+  }
+  return null;
+}
+
+/** User-facing text for a held send that failed after the undo window. */
+export function sendJobFailureMessage(error: string | undefined): string {
+  if (error && /too large/i.test(error)) return error;
+  return 'This email could not be sent. Check it and try again.';
+}
+
 /**
  * Undo-send window in seconds from cached prefs, clamped to 0..60. 0 means "off" locally;
  * use `undoSendParam` to turn it into a value that is safe to put on the wire.

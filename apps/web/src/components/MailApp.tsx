@@ -82,7 +82,13 @@ import {
   type ThreadFilters,
   type ViewSort,
 } from '@/lib/api-mail';
-import { composeErrorMessage, isUndoWindowClosed, undoPendingSend } from '@/lib/api-compose';
+import {
+  composeErrorMessage,
+  isUndoWindowClosed,
+  sendJobFailureMessage,
+  undoPendingSend,
+  waitForSendJob,
+} from '@/lib/api-compose';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
 import CommandPalette from './CommandPalette';
 import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
@@ -2095,6 +2101,17 @@ export default function MailApp() {
             );
             // The server dispatches the held message at window end (+250ms); refresh so Sent shows it.
             window.setTimeout(() => reloadAll(), Math.max(undo.seconds, 1) * 1000 + 1500);
+            // A failure after the window (e.g. too large for external delivery) is otherwise silent.
+            const dueAt = undo.sendAt ?? Date.now() + Math.max(undo.seconds, 1) * 1000;
+            void waitForSendJob(undo.jobId, dueAt).then((state) => {
+              if (state?.status !== 'FAILED') return;
+              notify(
+                sendJobFailureMessage(state.error),
+                'error',
+                { label: 'Edit', run: () => openCompose(undo.restore) },
+                12000,
+              );
+            });
           } else {
             notify(message, 'ok');
           }

@@ -77,6 +77,8 @@ interface ComposeModalProps {
 export interface ComposeUndo {
   jobId: string;
   seconds: number;
+  /** Epoch ms when the server dispatches the held message. */
+  sendAt?: number;
   restore: ComposePrefill;
 }
 
@@ -709,6 +711,7 @@ export default function ComposeModal({
         onSent('Sending...', {
           jobId: outcome.jobId,
           seconds: undoSendSeconds,
+          sendAt: outcome.sendAt,
           restore: {
             to: payload.to,
             cc: payload.cc,

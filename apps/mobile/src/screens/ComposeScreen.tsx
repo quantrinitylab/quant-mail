@@ -44,10 +44,12 @@ import {
   listTemplates,
   readUndoSendSeconds,
   searchContacts,
+  sendJobFailureMessage,
   sendMail,
   undoPendingSend,
   undoSendParam,
   updateDraft,
+  waitForSendJob,
 } from '../lib/api-compose';
 import { readCachedPrefs } from '../lib/api-settings';
 import { storage } from '../lib/storage';
@@ -683,14 +685,37 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
       if (!mounted.current) return;
       setSending(false);
 
-      const finalize = (delayMs: number): void => {
+      const leave = (): void => {
+        if (!mounted.current || !closed.current) return;
+        // The send contract carries no draftId, so the draft is removed once the send is final.
+        void deleteServerDraft();
+        navigation.goBack();
+      };
+
+      const finalize = (delayMs: number, heldJobId?: string): void => {
         if (undoTimer.current) clearTimeout(undoTimer.current);
         undoTimer.current = setTimeout(() => {
           undoTimer.current = null;
           if (!mounted.current || !closed.current) return;
-          // The send contract carries no draftId, so the draft is removed once the send is final.
-          void deleteServerDraft();
-          navigation.goBack();
+          if (!heldJobId) {
+            leave();
+            return;
+          }
+          // The held message is dispatched in the background; a failure there (e.g. too large for
+          // external delivery) would otherwise be silent and the content lost. Keep the screen open.
+          setToast({ message: 'Sending' });
+          void waitForSendJob(heldJobId).then((state) => {
+            if (!mounted.current || !closed.current) return;
+            if (state?.status === 'FAILED') {
+              closed.current = false;
+              dirty.current = true;
+              attachmentVersion.current += 1;
+              setToast(null);
+              setSendError(sendJobFailureMessage(state.error));
+              return;
+            }
+            leave();
+          });
         }, Math.max(0, delayMs));
       };
 
@@ -698,7 +723,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         const parsed = result.sendAt ? Date.parse(result.sendAt) : NaN;
         const sendAtMs = Number.isFinite(parsed) ? parsed : Date.now() + (undoSeconds ?? 0) * 1000;
         setToast({ message: 'Sending', jobId: result.jobId, pending: true, sendAtMs });
-        finalize(sendAtMs - Date.now() + 300);
+        finalize(sendAtMs - Date.now() + 1200, result.jobId);
       } else if (result.status === 'scheduled' || scheduledAt) {
         setToast({
           message: `Email scheduled for ${formatScheduledAt(result.sendAt ?? scheduledAt ?? '')}`,

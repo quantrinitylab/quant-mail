@@ -315,7 +315,17 @@ describe('mail extras', { timeout: 30_000 }, () => {
     const held = await send(url, alice, { subject: 'Held', undoSendSeconds: 60 });
     expect(held.status).toBe(202);
     const { jobId } = (await held.json()) as { jobId: string };
+    const status = async (token: string) => call(url, `/v1/mail/scheduled/${jobId}`, { token });
+    const pending = await status(alice);
+    expect(pending.status).toBe(200);
+    const pendingJob = ((await pending.json()) as { job: Record<string, unknown> }).job;
+    expect(pendingJob.status).toBe('SCHEDULED');
+    expect(pendingJob).not.toHaveProperty('body');
+    expect(pendingJob).not.toHaveProperty('attachments');
+    const bob = await signup(url, 'bobby');
+    expect((await status(bob)).status).toBe(404);
     expect((await call(url, `/v1/mail/send/${jobId}/undo`, { token: alice, body: {} })).status).toBe(200);
+    expect(((await (await status(alice)).json()) as { job: { status: string } }).job.status).toBe('CANCELLED');
     const again = await call(url, `/v1/mail/send/${jobId}/undo`, { token: alice, body: {} });
     expect(again.status).toBe(409);
     expect(((await again.json()) as { error: { code: string } }).error.code).toBe('UNDO_WINDOW_CLOSED');

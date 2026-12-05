@@ -205,10 +205,10 @@ describe('mail extras', { timeout: 30_000 }, () => {
     const unread = await list(url, bob, '?unread=true');
     expect(subjects(unread.threads)).toEqual(['Ping', 'With file']);
     expect(unread.threads.every((t) => t.unread)).toBe(true);
-    // The sender's SENT copy keeps attachment metadata. (Locally delivered copies are parsed from
-    // raw MIME, whose parser does not extract attachments yet, so bob's copy has none.)
+    // The sender's SENT copy keeps attachment metadata, and the locally delivered copy gets it from
+    // the raw MIME parser, so both mailboxes filter the same way.
     expect((await list(url, alice, '?hasAttachments=true')).threads.map((t) => t.subject)).toEqual(['With file']);
-    expect(subjects((await list(url, bob, '?hasAttachments=true')).threads)).not.toContain('Plain one');
+    expect(subjects((await list(url, bob, '?hasAttachments=true')).threads)).toEqual(['With file']);
     expect((await list(url, bob, '?mentions=true')).threads.map((t) => t.subject)).toEqual(['Ping']);
   });
 

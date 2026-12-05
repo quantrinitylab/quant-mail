@@ -111,6 +111,16 @@ function paramValue(value: string): string {
   return /[:;,]/.test(clean) ? `"${clean}"` : clean;
 }
 
+/**
+ * For property values written without TEXT escaping (UID, URL, TZID, METHOD, mailto).
+ * A CR or LF in one of these would end the content line and let the value inject
+ * arbitrary properties (ATTENDEE, ORGANIZER, METHOD) into the calendar object.
+ */
+export function rawValue(value: string | number | undefined | null): string {
+  // eslint-disable-next-line no-control-regex
+  return String(value ?? '').replace(/[\u0000-\u001F\u007F]/g, '');
+}
+
 // ---------------------------------------------------------------------------
 // Date formatting
 // ---------------------------------------------------------------------------
@@ -159,7 +169,7 @@ function offsetText(ms: number): string {
 
 /** VTIMEZONE with one observance per offset change found in [fromMs, toMs]. */
 function vtimezone(tz: string, fromMs: number, toMs: number): string[] {
-  const lines = ['BEGIN:VTIMEZONE', `TZID:${tz}`];
+  const lines = ['BEGIN:VTIMEZONE', `TZID:${rawValue(tz)}`];
   const begin = Math.floor(fromMs / DAY_MS) * DAY_MS;
   const firstOffset = tzOffsetMs(begin, tz);
   const transitions: { at: number; from: number; to: number }[] = [];
@@ -280,7 +290,7 @@ function veventLines(
   form: TimeForm,
   recurrenceId: string | undefined,
 ): string[] {
-  const lines = ['BEGIN:VEVENT', `UID:${rec.uid}`, `DTSTAMP:${utcStamp(opts.now.getTime())}`];
+  const lines = ['BEGIN:VEVENT', `UID:${rawValue(rec.uid)}`, `DTSTAMP:${utcStamp(opts.now.getTime())}`];
   if (recurrenceId !== undefined) lines.push(timeProp('RECURRENCE-ID', Date.parse(recurrenceId), form));
   lines.push(timeProp('DTSTART', view.startMs, form), timeProp('DTEND', view.endMs, form));
   if (recurrenceId === undefined && rec.recurrence) {
@@ -295,7 +305,7 @@ function veventLines(
   );
   if (view.location) lines.push(`LOCATION:${escapeText(view.location)}`);
   if (view.description) lines.push(`DESCRIPTION:${escapeText(view.description)}`);
-  if (view.onlineMeetingUrl) lines.push(`URL:${view.onlineMeetingUrl}`);
+  if (view.onlineMeetingUrl) lines.push(`URL:${rawValue(view.onlineMeetingUrl)}`);
   const org = rec.organizer;
   lines.push(`ORGANIZER${org.name ? `;CN=${paramValue(org.name)}` : ''}:mailto:${org.email}`);
   for (const a of view.attendees) {
@@ -305,7 +315,7 @@ function veventLines(
       `PARTSTAT=${PARTSTAT[a.response]}`,
       `RSVP=${a.response === 'none' ? 'TRUE' : 'FALSE'}`,
     ].filter((p) => p !== '');
-    lines.push(`ATTENDEE;${params.join(';')}:mailto:${a.email}`);
+    lines.push(`ATTENDEE;${params.join(';')}:mailto:${rawValue(a.email)}`);
   }
   const cancelled = opts.method === 'CANCEL' || view.status === 'cancelled';
   lines.push(
@@ -323,7 +333,7 @@ function veventLines(
 
 /** Builds a VCALENDAR document for series records (masters plus override instances). */
 export function buildIcs(records: CalendarEventRecord[], opts: BuildIcsOptions): string {
-  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//QuantMail//Calendar//EN', 'CALSCALE:GREGORIAN', `METHOD:${opts.method}`];
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//QuantMail//Calendar//EN', 'CALSCALE:GREGORIAN', `METHOD:${rawValue(opts.method)}`];
   if (opts.calendarName) lines.push(`X-WR-CALNAME:${escapeText(opts.calendarName)}`);
 
   const zones = new Map<string, { from: number; to: number }>();
@@ -373,13 +383,13 @@ export function buildReplyIcs(rec: CalendarEventRecord, input: ReplyIcsInput): s
   const view = only !== undefined && rec.recurrence ? instanceView(rec, only) : masterView(rec);
   const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//QuantMail//Calendar//EN', 'CALSCALE:GREGORIAN', 'METHOD:REPLY'];
   if (form.kind === 'tz') lines.push(...vtimezone(form.tz, view.startMs - DAY_MS, view.endMs + DAY_MS));
-  lines.push('BEGIN:VEVENT', `UID:${rec.uid}`, `DTSTAMP:${utcStamp(input.now.getTime())}`);
+  lines.push('BEGIN:VEVENT', `UID:${rawValue(rec.uid)}`, `DTSTAMP:${utcStamp(input.now.getTime())}`);
   if (only !== undefined && rec.recurrence) lines.push(timeProp('RECURRENCE-ID', Date.parse(only), form));
   lines.push(timeProp('DTSTART', view.startMs, form), timeProp('DTEND', view.endMs, form), `SEQUENCE:${rec.sequence}`);
   const org = rec.organizer;
   lines.push(`ORGANIZER${org.name ? `;CN=${paramValue(org.name)}` : ''}:mailto:${org.email}`);
   const cn = input.attendeeName ? `CN=${paramValue(input.attendeeName)};` : '';
-  lines.push(`ATTENDEE;${cn}PARTSTAT=${PARTSTAT[input.response]}:mailto:${input.attendeeEmail}`);
+  lines.push(`ATTENDEE;${cn}PARTSTAT=${PARTSTAT[input.response]}:mailto:${rawValue(input.attendeeEmail)}`);
   lines.push(`SUMMARY:${escapeText(view.title)}`);
   if (input.comment) lines.push(`COMMENT:${escapeText(input.comment)}`);
   lines.push('END:VEVENT', 'END:VCALENDAR');
@@ -582,8 +592,17 @@ function convert(raw: RawEvent): Converted | null {
     return v.length > 0 ? v : undefined;
   };
 
+  // UID and URL are identifiers; an escaped `\n` in an imported invite must not survive
+  // into a stored value that is later written back out unescaped.
+  const identifier = (name: string): string | undefined => {
+    const v = text(name);
+    if (v === undefined) return undefined;
+    const clean = rawValue(v).trim();
+    return clean.length > 0 ? clean : undefined;
+  };
+
   const event: ParsedIcsEvent = {
-    uid: text('UID') ?? `${randomUUID()}@quantmail.in`,
+    uid: identifier('UID') ?? `${randomUUID()}@quantmail.in`,
     start: new Date(start.ms).toISOString(),
     end: new Date(endMs).toISOString(),
     timeZone: start.tz ?? 'UTC',
@@ -600,7 +619,7 @@ function convert(raw: RawEvent): Converted | null {
   if (location) event.location = location.slice(0, 500);
   const description = text('DESCRIPTION');
   if (description) event.description = description.slice(0, 20_000);
-  const url = text('URL');
+  const url = identifier('URL');
   if (url && /^https:\/\//i.test(url)) event.onlineMeetingUrl = url;
 
   const seq = Number.parseInt(text('SEQUENCE') ?? '0', 10);

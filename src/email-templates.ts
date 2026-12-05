@@ -156,6 +156,12 @@ export function substituteVariables(
   return result;
 }
 
+/** Folds control characters (CR/LF included) to a space so a subject stays one header line. */
+export function stripSubjectControls(subject: string): string {
+  // eslint-disable-next-line no-control-regex
+  return subject.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
+}
+
 // Pre-built responsive HTML templates with inline styles (React Email inspiration)
 const BASE_STYLE = `
   body { margin: 0; padding: 0; background-color: #090A0E; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #F3F4F6; }
@@ -437,8 +443,9 @@ export class EmailTemplateEngine {
       const renderedText = tpl.text
         ? substituteVariables(tpl.text, variables)
         : htmlToPlainText(renderedHtml);
+      // The subject becomes a header: variable values must not be able to break the line.
       const renderedSubject = tpl.subject
-        ? substituteVariables(tpl.subject, variables)
+        ? stripSubjectControls(substituteVariables(tpl.subject, variables))
         : undefined;
 
       return {

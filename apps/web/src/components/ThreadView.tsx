@@ -35,6 +35,7 @@ import {
 } from '@/lib/api';
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
+import { sanitizeMailHtml } from '@/lib/html-sanitizer';
 
 export type NotifyKind = 'info' | 'ok' | 'error';
 
@@ -92,7 +93,14 @@ function formatBytes(bytes: number): string {
   return `${value >= 10 || exponent === 0 ? Math.round(value) : value.toFixed(1)} ${units[exponent]}`;
 }
 
-const DOC_WRAPPER = (inner: string): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
+/**
+ * The CSP is defense in depth behind sanitizeMailHtml and the sandbox: no scripts, frames,
+ * forms or fetches, and remote images only once the reader chose to show them.
+ */
+const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src cid: data:${allowRemoteImages ? ' https: http:' : ''}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'" />
+<meta name="referrer" content="no-referrer" />
+<base target="_blank" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
   html { margin: 0; padding: 0; background: #ffffff; }
@@ -112,12 +120,37 @@ const DOC_WRAPPER = (inner: string): string => `<!DOCTYPE html><html><head><meta
   blockquote { margin: 0 0 0 12px; padding-left: 12px; border-left: 2px solid #d5d9dd; color: #5b6169; }
 </style></head><body>${inner}</body></html>`;
 
-function bodyFor(message: StoredMailMessage): { mode: 'html' | 'text'; content: string } {
+interface RenderedBody {
+  mode: 'html' | 'text';
+  content: string;
+  /** Remote images and tracking pixels held back from this render. */
+  blockedImages: number;
+}
+
+function bodyFor(message: StoredMailMessage, allowRemoteImages: boolean): RenderedBody {
   if (message.htmlBody && message.htmlBody.trim()) {
-    return { mode: 'html', content: DOC_WRAPPER(message.htmlBody) };
+    const { safeHtml, blockedTrackersCount } = sanitizeMailHtml(message.htmlBody, {
+      blockRemoteImages: !allowRemoteImages,
+    });
+    return {
+      mode: 'html',
+      content: DOC_WRAPPER(safeHtml, allowRemoteImages),
+      blockedImages: blockedTrackersCount,
+    };
   }
   const text = message.body?.trim() ? message.body : '(empty message body)';
-  return { mode: 'text', content: text };
+  return { mode: 'text', content: text, blockedImages: 0 };
+}
+
+/** Types a browser could render or run if a download were opened in place. */
+const ACTIVE_CONTENT_TYPE_RE = /html|xml|javascript|ecmascript|svg|x-shockwave|pdf/i;
+const MIME_TYPE_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i;
+
+/** Sender-supplied content types are untrusted: downloads only ever carry an inert type. */
+function safeDownloadType(contentType: string | undefined): string {
+  const base = (contentType ?? '').split(';')[0]?.trim() ?? '';
+  if (!MIME_TYPE_RE.test(base) || ACTIVE_CONTENT_TYPE_RE.test(base)) return 'application/octet-stream';
+  return base.toLowerCase();
 }
 
 function isPainted(color: string | undefined): color is string {
@@ -259,6 +292,7 @@ export default function ThreadView({
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
   const replyRef = useRef<HTMLTextAreaElement | null>(null);
   const threadId = thread?.threadId ?? null;
   const lastSender = thread?.messages?.[thread.messages.length - 1]?.from?.address;
@@ -269,7 +303,12 @@ export default function ThreadView({
     setSuggestions([]);
     setSummary(null);
     setSnoozeOpen(false);
+    setImagesAllowedFor(new Set());
   }, [threadId]);
+
+  const allowImages = useCallback((messageId: string) => {
+    setImagesAllowedFor((prev) => new Set(prev).add(messageId));
+  }, []);
 
   useEffect(() => {
     if (!threadId || smartRepliesOff) {
@@ -339,7 +378,7 @@ export default function ThreadView({
     (attachment: MailAttachment) => {
       if (attachment.contentBase64) {
         const anchor = document.createElement('a');
-        anchor.href = `data:${attachment.contentType || 'application/octet-stream'};base64,${attachment.contentBase64}`;
+        anchor.href = `data:${safeDownloadType(attachment.contentType)};base64,${attachment.contentBase64}`;
         anchor.download = attachment.filename;
         document.body.appendChild(anchor);
         anchor.click();
@@ -348,7 +387,9 @@ export default function ThreadView({
       }
       if (primaryMessage && attachment.id) {
         void fetchAttachmentBlob(primaryMessage.id, attachment)
-          .then((blob) => {
+          .then((fetched) => {
+            // Re-wrap so the object URL never carries the sender's (possibly active) type.
+            const blob = new Blob([fetched], { type: safeDownloadType(fetched.type || attachment.contentType) });
             const url = URL.createObjectURL(blob);
             const anchor = document.createElement('a');
             anchor.href = url;
@@ -649,7 +690,8 @@ export default function ThreadView({
 
         <div className="msg-list">
           {messages.map((message) => {
-            const rendered = bodyFor(message);
+            const imagesAllowed = imagesAllowedFor.has(message.id);
+            const rendered = bodyFor(message, imagesAllowed);
             const attachmentCount = message.attachments?.length ?? 0;
             const senderName = message.from.name?.trim() || '';
             const senderLabel = senderName || message.from.address;
@@ -678,9 +720,27 @@ export default function ThreadView({
                   <span className="msg-date">{formatStamp(message.date)}</span>
                 </div>
                 {rendered.mode === 'html' ? (
-                  <div className="msg-body-html frame-wrap">
-                    <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} />
-                  </div>
+                  <>
+                    {!imagesAllowed && rendered.blockedImages > 0 ? (
+                      <div
+                        className="msg-images-blocked"
+                        role="status"
+                        style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0', fontSize: 12, color: 'var(--text)' }}
+                      >
+                        <ShieldCheck size={12} aria-hidden />
+                        <span>
+                          QuantMail blocked {rendered.blockedImages} remote{' '}
+                          {rendered.blockedImages === 1 ? 'image' : 'images'} to protect your privacy.
+                        </span>
+                        <button type="button" className="btn ghost sm" onClick={() => allowImages(message.id)}>
+                          Show images
+                        </button>
+                      </div>
+                    ) : null}
+                    <div className="msg-body-html frame-wrap">
+                      <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} />
+                    </div>
+                  </>
                 ) : (
                   <div className="msg-body">{rendered.content}</div>
                 )}

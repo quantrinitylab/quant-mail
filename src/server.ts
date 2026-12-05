@@ -260,6 +260,14 @@ export interface QuantMailServerInstance {
 }
 
 const DEFAULT_PORT = 4200;
+
+/**
+ * Fallback signing secret used when QUANTMAIL_AUTH_SECRET is unset. It is random per process,
+ * so tokens never verify against a value an attacker can read from the source, and they stop
+ * working after a restart. Set QUANTMAIL_AUTH_SECRET for sessions that survive restarts.
+ */
+const PROCESS_AUTH_SECRET = randomBytes(32).toString('base64url');
+let warnedMissingAuthSecret = false;
 const MAX_BODY_BYTES = 2_097_152; // 2 MiB (accommodates raw RFC 5322 emails)
 const MAX_MAIL_BODY_BYTES = 31_457_280; // 30 MiB for send / draft bodies carrying attachments
 /** Folders a client may move a thread into via POST /v1/mail/threads/:id/move. */
@@ -291,6 +299,16 @@ function sendHtml(res: ServerResponse, statusCode: number, html: string): void {
   });
   res.write(html);
   res.end();
+}
+
+/** Escapes untrusted text for an HTML text node or a quoted attribute value. */
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 /**
@@ -1503,7 +1521,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     try {
       let rows = sqliteStore.listAccounts(ownerId);
       if (rows.length === 0) {
-        rows = sqliteStore.listAllAccounts().filter((r) => r.email.toLowerCase() === email);
+        // Only restore a row that belongs to the recipient. Any caller can register an
+        // account under its own owner with any email, so an email match alone must never
+        // route someone else's mail into that account.
+        const allowedOwners = new Set([ownerId, ...(user ? [user.id] : [])]);
+        rows = sqliteStore
+          .listAllAccounts()
+          .filter((r) => r.email.toLowerCase() === email && allowedOwners.has(r.ownerId));
       }
       const row = rows.find((r) => r.email.toLowerCase() === email) ?? rows[0];
       if (row) return restoreAccountFromRecord(row);
@@ -1527,13 +1551,50 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
   const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
   const authSecret = deps.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'];
-  const jwtSecret = authSecret ?? 'qm-default-secret';
+  if (!authSecret && !warnedMissingAuthSecret) {
+    warnedMissingAuthSecret = true;
+    console.warn(
+      '[quant-mail] QUANTMAIL_AUTH_SECRET is not set; using a random per-process signing secret (sessions end on restart).',
+    );
+  }
+  const jwtSecret = authSecret ?? PROCESS_AUTH_SECRET;
+  // Fixed-window limiter for the unauthenticated handle-availability probe (limits handle enumeration).
+  const HANDLE_CHECK_LIMIT = 120;
+  const HANDLE_CHECK_WINDOW_MS = 60_000;
+  const handleCheckWindows = new Map<string, { windowStart: number; count: number }>();
+  const allowHandleCheck = (clientKey: string): boolean => {
+    const now = Date.now();
+    if (handleCheckWindows.size > 10_000) {
+      for (const [key, entry] of handleCheckWindows) {
+        if (now - entry.windowStart >= HANDLE_CHECK_WINDOW_MS) handleCheckWindows.delete(key);
+      }
+    }
+    const entry = handleCheckWindows.get(clientKey);
+    if (!entry || now - entry.windowStart >= HANDLE_CHECK_WINDOW_MS) {
+      handleCheckWindows.set(clientKey, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= HANDLE_CHECK_LIMIT;
+  };
+  // In production the socket peer is the local reverse proxy, so every caller would share one
+  // window. Only then use the last X-Forwarded-For hop, which is the address the proxy itself
+  // saw. CF-Connecting-IP is not used: the origin is reachable directly, so a client could forge it.
+  const handleCheckClientKey = (req: IncomingMessage): string => {
+    const peer = req.socket.remoteAddress ?? 'unknown';
+    if (!/^(127\.|::1$|::ffff:127\.)/.test(peer)) return peer;
+    const xff = req.headers['x-forwarded-for'];
+    const hops = (Array.isArray(xff) ? xff.join(',') : xff ?? '').split(',').map((hop) => hop.trim()).filter(Boolean);
+    return hops[hops.length - 1] ?? peer;
+  };
   const requireAuth = deps.requireAuth ?? process.env['NODE_ENV'] === 'production';
   const developerApi =
     deps.developerApi ??
     new DeveloperApiEngine({
       sqliteStore,
-      authSecret: authSecret ?? 'qm-default-secret',
+      // Unsubscribe signing: QUANTMAIL_UNSUBSCRIBE_SECRET, then the auth secret, then the
+      // engine's own per-process random value. Never the session-signing fallback.
+      authSecret: process.env['QUANTMAIL_UNSUBSCRIBE_SECRET'] ?? authSecret,
     });
 
   const templates = developerApi.getTemplateEngine();
@@ -2206,7 +2267,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // RFC 8058 One-Click Unsubscribe (GET & POST)
       const unsubMatch = /^\/v1\/unsubscribe\/([^/]+)$/.exec(pathname);
       if (unsubMatch) {
-        const token = decodeURIComponent(unsubMatch[1] ?? '');
+        let token: string;
+        try {
+          token = decodeURIComponent(unsubMatch[1] ?? '');
+        } catch {
+          sendJson(res, 400, {
+            error: { code: 'INVALID_TOKEN', message: 'Invalid or expired unsubscribe token' },
+          });
+          return;
+        }
         const verified = developerApi.verifyUnsubscribeToken(token);
         if (!verified.valid || !verified.ownerId || !verified.email) {
           sendJson(res, 400, {
@@ -2236,7 +2305,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         sendHtml(
           res,
           200,
-          `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Unsubscribed</title><style>body{background:#090A0E;color:#F3F4F6;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}.box{background:#111318;border:1px solid #1C1F26;padding:32px;border-radius:12px;text-align:center;max-width:400px;}</style></head><body><div class="box"><h2 style="color:#FF7A00;">Unsubscribed</h2><p><b>${verified.email}</b> has been successfully removed from mailing lists for ${verified.domain ?? 'quantmail.in'}.</p></div></body></html>`,
+          `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Unsubscribed</title><style>body{background:#090A0E;color:#F3F4F6;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}.box{background:#111318;border:1px solid #1C1F26;padding:32px;border-radius:12px;text-align:center;max-width:400px;}</style></head><body><div class="box"><h2 style="color:#FF7A00;">Unsubscribed</h2><p><b>${escapeHtmlText(verified.email)}</b> has been successfully removed from mailing lists for ${escapeHtmlText(verified.domain ?? 'quantmail.in')}.</p></div></body></html>`,
         );
         return;
       }
@@ -2299,7 +2368,6 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           pathname === '/' ||
           pathname === '/index.html' ||
           pathname === '/mcp' ||
-          pathname === '/mcp/invoke' ||
           pathname === '/v1/webhooks/mox' ||
           pathname === '/v1/webhooks/mox/outgoing' ||
           pathname.startsWith('/v1/unsubscribe/') ||
@@ -2331,6 +2399,27 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!isPublic) {
           sendJson(res, 401, {
             error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
+          });
+          return;
+        }
+      }
+
+      // MCP tools act on arguments.ownerId. An anonymous caller has no owner to pin that to,
+      // so /mcp/invoke needs a session or API key in every mode (the /mcp manifest stays public).
+      if (pathname === '/mcp/invoke' && !authenticatedOwnerId) {
+        sendJson(res, 401, {
+          error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
+        });
+        return;
+      }
+
+      // A sending_access API key may only send mail. Key, domain, webhook and mailbox
+      // management all need a full_access key or a user session.
+      if (authenticatedApiKey && authenticatedApiKey.permission === 'sending_access') {
+        const isSendRoute = method === 'POST' && (pathname === '/v1/emails' || pathname === '/v1/emails/batch');
+        if (!isSendRoute) {
+          sendJson(res, 403, {
+            error: { code: 'INSUFFICIENT_PERMISSION', message: 'This API key only has sending_access' },
           });
           return;
         }
@@ -2439,6 +2528,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       // GET /v1/auth/check-handle
       if (method === 'GET' && pathname === '/v1/auth/check-handle') {
+        if (!allowHandleCheck(handleCheckClientKey(req))) {
+          sendJson(res, 429, { error: { code: 'RATE_LIMITED', message: 'Too many handle checks; try again later' } });
+          return;
+        }
         const handleParam = parsedUrl.searchParams.get('handle') ?? '';
         const available = isHandleAvailable(handleParam);
         sendJson(res, 200, { available, handle: handleParam });
@@ -3314,6 +3407,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
                 phishingVerdict: st.phishingVerdict as any,
                 messageCount: st.messageCount,
                 lastMessageAt: st.lastMessageAt,
+                hasAttachments: st.hasAttachments === true,
                 messages: [],
               }));
               total = threads.length;

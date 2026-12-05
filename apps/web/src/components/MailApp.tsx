@@ -59,6 +59,7 @@ import {
   apiErrorMessage,
   createLabel,
   createView,
+  deleteThreadPermanently,
   getPrefs,
   labelColorVar,
   listLabels,
@@ -89,6 +90,9 @@ import {
   undoPendingSend,
   waitForSendJob,
 } from '@/lib/api-compose';
+import { moveTargetFor, undoFolderFor } from '@/lib/mail-undo';
+import { useDialogFocus } from '@/lib/use-dialog-focus';
+import ConfirmDialog from './ConfirmDialog';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
 import CommandPalette from './CommandPalette';
 import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
@@ -322,8 +326,24 @@ export default function MailApp() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
   const listSeq = useRef(0);
+  // Bumped on every thread open; a response from an older open is ignored.
+  const threadSeq = useRef(0);
+  const toastTimers = useRef(new Map<number, number>());
+
+  useEffect(() => {
+    const timers = toastTimers.current;
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   const dismissToast = useCallback((id: number) => {
+    const timer = toastTimers.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimers.current.delete(id);
+    }
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
@@ -332,7 +352,7 @@ export default function MailApp() {
       toastSeq.current += 1;
       const id = toastSeq.current;
       setToasts((current) => [...current.slice(-2), { id, message, kind, action }]);
-      window.setTimeout(() => dismissToast(id), ttlMs);
+      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), ttlMs));
     },
     [dismissToast],
   );
@@ -347,8 +367,11 @@ export default function MailApp() {
     setDrafts([]);
     setLabels([]);
     setViews([]);
+    threadSeq.current += 1;
     setSelectedId(null);
     setThread(null);
+    setThreadError(null);
+    setThreadLoading(false);
     setReaderOpen(false);
     setAccountMenuOpen(false);
     setSettingsOpen(false);
@@ -569,7 +592,7 @@ export default function MailApp() {
         })
         .catch((cause: unknown) => {
           if (seq !== listSeq.current) return;
-          setListError(cause instanceof Error ? cause.message : 'Could not load drafts');
+          setListError(apiErrorMessage(cause, 'Load drafts'));
           setDrafts([]);
         })
         .finally(() => {
@@ -699,29 +722,41 @@ export default function MailApp() {
         return;
       }
 
+      const seq = ++threadSeq.current;
       setSelectedId(item.threadId);
       setReaderOpen(true);
       setThread(null);
       setThreadLoading(true);
       setThreadError(null);
+      let loaded: MailThreadSummary | null;
       try {
-        const loaded = await getThread(item.threadId);
-        setThread(loaded);
-        if (item.unread) {
-          await patchThreadState(item.threadId, { unread: false });
-          setThreads((current) =>
-            current.map((entry) =>
-              entry.threadId === item.threadId ? { ...entry, unread: false } : entry,
-            ),
-          );
-          setThread((current) => (current ? { ...current, unread: false } : current));
-          void refreshCounts();
-        }
+        loaded = await getThread(item.threadId);
       } catch (cause) {
-        setThreadError(cause instanceof Error ? cause.message : 'Could not load thread');
-      } finally {
-        setThreadLoading(false);
+        if (seq === threadSeq.current) {
+          setThreadError(apiErrorMessage(cause, 'Load conversation'));
+          setThreadLoading(false);
+        }
+        return;
       }
+      if (seq !== threadSeq.current) return;
+      setThread(loaded);
+      setThreadLoading(false);
+      if (!item.unread) return;
+      // Marking read is best effort: a failure must not hide a thread that loaded fine.
+      try {
+        await patchThreadState(item.threadId, { unread: false });
+      } catch {
+        return;
+      }
+      setThreads((current) =>
+        current.map((entry) => (entry.threadId === item.threadId ? { ...entry, unread: false } : entry)),
+      );
+      if (seq === threadSeq.current) {
+        setThread((current) =>
+          current && current.threadId === item.threadId ? { ...current, unread: false } : current,
+        );
+      }
+      void refreshCounts();
     },
     [drafts, folderKey, refreshCounts],
   );
@@ -731,56 +766,86 @@ export default function MailApp() {
       const match = threads.find((entry) => entry.threadId === threadId);
       if (match) {
         await openThread(match);
-      } else {
-        setSelectedId(threadId);
-        setReaderOpen(true);
-        setThread(null);
-        setThreadLoading(true);
-        setThreadError(null);
-        try {
-          const loaded = await getThread(threadId);
-          setThread(loaded);
-        } catch (cause) {
-          setThreadError(cause instanceof Error ? cause.message : 'Could not load thread');
-        } finally {
-          setThreadLoading(false);
-        }
+        return;
+      }
+      const seq = ++threadSeq.current;
+      setSelectedId(threadId);
+      setReaderOpen(true);
+      setThread(null);
+      setThreadLoading(true);
+      setThreadError(null);
+      try {
+        const loaded = await getThread(threadId);
+        if (seq === threadSeq.current) setThread(loaded);
+      } catch (cause) {
+        if (seq === threadSeq.current) setThreadError(apiErrorMessage(cause, 'Load conversation'));
+      } finally {
+        if (seq === threadSeq.current) setThreadLoading(false);
       }
     },
     [threads, openThread],
   );
 
   const closeReader = useCallback(() => {
+    threadSeq.current += 1;
     setReaderOpen(false);
     setSelectedId(null);
     setThread(null);
+    setThreadLoading(false);
   }, []);
 
   const refreshThread = useCallback(async () => {
     if (!selectedId) return;
+    const seq = threadSeq.current;
     try {
       const loaded = await getThread(selectedId);
-      setThread(loaded);
+      if (seq === threadSeq.current) setThread(loaded);
     } catch {
-      setThread(null);
+      // Keep showing the copy already on screen; the next open retries.
     }
   }, [selectedId]);
 
+  // Guards reader actions against double clicks while a request is in flight.
+  const mutatingRef = useRef(false);
+
   const mutateThread = useCallback(
     async (patch: { unread?: boolean; flagged?: boolean; pinned?: boolean; folder?: MailFolder }, message: string) => {
-      if (!thread) return;
+      if (!thread || mutatingRef.current) return;
+      mutatingRef.current = true;
+      const threadId = thread.threadId;
+      const previousFolder = thread.folder;
       try {
         const { folder: nextFolder, ...state } = patch;
+        let target: MoveFolder | null = null;
         if (nextFolder) {
-          const target: MoveFolder =
-            nextFolder === 'ARCHIVE' || nextFolder === 'TRASH' || nextFolder === 'SPAM' ? nextFolder : 'INBOX';
-          await moveThread(thread.threadId, target);
+          target = moveTargetFor(nextFolder);
+          await moveThread(threadId, target);
         }
         if (state.unread !== undefined || state.flagged !== undefined || state.pinned !== undefined) {
-          await patchThreadState(thread.threadId, state);
+          await patchThreadState(threadId, state);
         }
-        notify(message, 'ok');
+        const undoFolder = undoFolderFor(previousFolder, target);
+        notify(
+          message,
+          'ok',
+          undoFolder
+            ? {
+                label: 'Undo',
+                run: async () => {
+                  try {
+                    await moveThread(threadId, undoFolder);
+                    notify('Move undone', 'ok');
+                    reloadAll();
+                  } catch (cause) {
+                    notify(apiErrorMessage(cause, 'Undo'), 'error');
+                  }
+                },
+              }
+            : undefined,
+          undoFolder ? 6000 : undefined,
+        );
         if (nextFolder) {
+          threadSeq.current += 1;
           setSelectedId(null);
           setThread(null);
           setReaderOpen(false);
@@ -790,6 +855,8 @@ export default function MailApp() {
         reloadAll();
       } catch (cause) {
         notify(apiErrorMessage(cause, message), 'error');
+      } finally {
+        mutatingRef.current = false;
       }
     },
     [notify, reloadAll, refreshThread, thread],
@@ -799,9 +866,36 @@ export default function MailApp() {
     void mutateThread({ folder: 'ARCHIVE' }, 'Archived');
   }, [mutateThread]);
 
+  // A thread already in Trash is deleted for good, after confirmation.
+  const [purgeTarget, setPurgeTarget] = useState<string | null>(null);
+
   const deleteCurrent = useCallback(() => {
+    if (thread?.folder === 'TRASH') {
+      setPurgeTarget(thread.threadId);
+      return;
+    }
     void mutateThread({ folder: 'TRASH' }, 'Moved to Trash');
-  }, [mutateThread]);
+  }, [mutateThread, thread]);
+
+  const purgeConfirmed = useCallback(async () => {
+    const threadId = purgeTarget;
+    if (!threadId || mutatingRef.current) return;
+    mutatingRef.current = true;
+    try {
+      await deleteThreadPermanently(threadId);
+      notify('Deleted permanently', 'ok');
+      threadSeq.current += 1;
+      setSelectedId(null);
+      setThread(null);
+      setReaderOpen(false);
+      reloadAll();
+    } catch (cause) {
+      notify(apiErrorMessage(cause, 'Delete'), 'error');
+    } finally {
+      mutatingRef.current = false;
+      setPurgeTarget(null);
+    }
+  }, [notify, purgeTarget, reloadAll]);
 
   const snoozeCurrent = useCallback(
     async (minutes: number) => {
@@ -838,7 +932,7 @@ export default function MailApp() {
         await refreshThread();
         reloadAll();
       } catch (cause) {
-        notify(cause instanceof Error ? cause.message : 'Category update failed', 'error');
+        notify(apiErrorMessage(cause, 'Category update'), 'error');
       }
     },
     [notify, reloadAll, refreshThread, thread],
@@ -1373,8 +1467,13 @@ export default function MailApp() {
       setActiveAccount(account.accountId);
       setActiveAccountId(account.accountId);
       setAccountMenuOpen(false);
+      // Drop the open conversation so an in-flight load from the old account cannot land.
+      threadSeq.current += 1;
       setSelectedId(null);
       setThread(null);
+      setThreadError(null);
+      setThreadLoading(false);
+      setReaderOpen(false);
       notify(`Switched to ${account.email}`, 'info');
     },
     [notify],
@@ -2132,6 +2231,17 @@ export default function MailApp() {
         />
       ) : null}
 
+      {purgeTarget ? (
+        <ConfirmDialog
+          title="Delete permanently?"
+          message="This conversation will be deleted forever. This cannot be undone."
+          confirmLabel="Delete forever"
+          danger
+          onConfirm={purgeConfirmed}
+          onCancel={() => setPurgeTarget(null)}
+        />
+      ) : null}
+
       <CommandPalette
         isOpen={paletteOpen}
         onClose={() => setPaletteOpen(false)}
@@ -2301,9 +2411,16 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
     }
   }, [busy, displayName, email, imapHost, notify, onConnected, password, provider, secretField, smtpHost, username]);
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  useDialogFocus(panelRef, () => {
+    if (!busyRef.current) onClose();
+  });
+
   return (
     <div className="overlay" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="modal narrow" role="dialog" aria-modal="true" aria-label="Connect mail account">
+      <div ref={panelRef} tabIndex={-1} className="modal narrow" role="dialog" aria-modal="true" aria-label="Connect mail account">
         <div className="modal-head">
           <h2 className="modal-title">Connect account</h2>
           <button type="button" className="act" onClick={onClose} aria-label="Close">
@@ -2534,9 +2651,16 @@ function CreateDialog({ kind, searchFilters, nextPosition, onClose, onCreated }:
     }
   };
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  useDialogFocus(panelRef, () => {
+    if (!busyRef.current) onClose();
+  });
+
   return (
-    <div className="overlay" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="modal narrow" role="dialog" aria-modal="true" aria-label={title}>
+    <div className="overlay" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && !busy && onClose()}>
+      <div ref={panelRef} tabIndex={-1} className="modal narrow" role="dialog" aria-modal="true" aria-label={title}>
         <div className="modal-head">
           <h2 className="modal-title">{title}</h2>
           <button type="button" className="btn ghost" onClick={onClose} aria-label="Close" disabled={busy}>

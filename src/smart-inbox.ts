@@ -501,6 +501,8 @@ export interface MailThreadSummary {
   phishingVerdict: PhishingScanReport['verdict'];
   /** User labels (trimmed, case-insensitively unique, max 64 chars each). Always populated by the engine. */
   labels?: string[];
+  /** True when any message in the thread carries attachment metadata. Set by the engine on every read. */
+  hasAttachments?: boolean;
   messages: StoredMailMessage[];
 }
 
@@ -2563,6 +2565,7 @@ export class SmartInboxEngine {
       accountIds: [...thread.accountIds],
       participants: [...thread.participants],
       labels: [...(thread.labels ?? [])],
+      hasAttachments: thread.messages.some((m) => (m.attachments?.length ?? 0) > 0),
       messages: thread.messages.map((m) => ({
         ...m,
         references: [...m.references],

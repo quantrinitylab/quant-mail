@@ -254,6 +254,11 @@ export async function moveThread(threadId: string, folder: MoveFolder): Promise<
   });
 }
 
+/** Permanently deletes a thread. The server only allows this from TRASH or SPAM (409 NOT_IN_TRASH). */
+export async function deleteThreadPermanently(threadId: string): Promise<void> {
+  await request(`/v1/mail/threads/${id(threadId)}`, { method: 'DELETE', ownerOverride: getOwnerId() });
+}
+
 export async function reportThread(threadId: string, reason: ReportReason, note?: string): Promise<void> {
   const body: Record<string, unknown> = { ownerId: getOwnerId(), reason };
   if (note && note.trim()) body.note = note.trim().slice(0, 1000);

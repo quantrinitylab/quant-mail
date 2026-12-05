@@ -627,6 +627,8 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     activeServers.push(app);
 
     const { url } = await app.listen(0, '127.0.0.1');
+    // /mcp/invoke requires an authenticated owner; the MCP calls below act as usr_founder.
+    const mcpAuth = `Bearer ${app.developerApi.createApiKey('usr_founder', { name: 'MCP test key' }).token}`;
 
     // 1. GET /health
     const healthRes = await fetch(`${url}/health`);
@@ -836,7 +838,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     // 8. POST /mcp/invoke — mail_search & mail_create_draft succeed
     const mcpSearchRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_search',
         arguments: { ownerId: 'usr_founder', q: 'H200' },
@@ -849,7 +851,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
 
     const mcpDraftRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_create_draft',
         arguments: {
@@ -868,7 +870,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     // 9. POST /mcp/invoke — destructive mail_send FAILS CLOSED (403 APPROVAL_REQUIRED) without grant!
     const blockedNoGrantRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_send',
         arguments: {
@@ -895,7 +897,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     // Forged grant MUST also fail closed with 403 APPROVAL_REQUIRED
     const blockedForgedRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_send',
         approvalGrantId: 'apr_forged_12345',
@@ -923,7 +925,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     clockNow += 5_000;
     const blockedExpiredRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_send',
         approvalGrantId: shortGrant.approvalGrantId,
@@ -949,7 +951,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     });
     const approvedSendRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_send',
         approvalGrantId: validGrant.approvalGrantId,
@@ -977,7 +979,7 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     // Replaying the consumed single-use grant MUST fail closed with 403 APPROVAL_REQUIRED!
     const replayRes = await fetch(`${url}/mcp/invoke`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', authorization: mcpAuth },
       body: JSON.stringify({
         tool: 'mail_send',
         approvalGrantId: validGrant.approvalGrantId,

@@ -13,8 +13,60 @@ import {
   type MoxClientPort,
   type MoxSendRequest,
 } from './mox-adapter.js';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { EmailTemplateEngine } from './email-templates.js';
+import { guardedLookup, isDisallowedHostLiteral } from './multi-account-sync.js';
 import type { SqliteMailStore } from './sqlite-store.js';
+
+/**
+ * POSTs a webhook body without following redirects. The socket lookup refuses private
+ * destinations, so a hostname that later resolves to an internal address is still blocked.
+ */
+function postWebhook(url: string, headers: Record<string, string>, body: string, timeoutMs: number): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    let target: URL;
+    try {
+      target = new URL(url);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if ((target.protocol !== 'https:' && target.protocol !== 'http:') || isDisallowedHostLiteral(target.hostname)) {
+      reject(new DeveloperApiError('INVALID_WEBHOOK_URL', 'Webhook destination is not allowed', 400));
+      return;
+    }
+    const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
+    const req = send(
+      target,
+      {
+        method: 'POST',
+        headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
+        lookup: guardedLookup,
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => {
+          clearTimeout(timer);
+          resolve(res.statusCode ?? 0);
+        });
+        res.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      },
+    );
+    const timer = setTimeout(() => req.destroy(new Error('Webhook delivery timed out')), timeoutMs);
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    req.end(body);
+  });
+}
+
+/** Per-process fallback for unsubscribe signing when no secret is configured. */
+const PROCESS_UNSUBSCRIBE_SECRET = randomBytes(32).toString('base64url');
 
 export class DeveloperApiError extends Error {
   readonly code: string;
@@ -195,7 +247,13 @@ export class DeveloperApiEngine {
   } = {}) {
     this.sqliteStore = options.sqliteStore;
     this.templates = options.templates ?? new EmailTemplateEngine();
-    this.authSecret = options.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'] ?? 'qm-secret-default-2026';
+    // Signs unsubscribe tokens. Never a hard-coded value: an attacker who knows the secret
+    // could forge unsubscribe links for any address.
+    this.authSecret =
+      options.authSecret ??
+      process.env['QUANTMAIL_UNSUBSCRIBE_SECRET'] ??
+      process.env['QUANTMAIL_AUTH_SECRET'] ??
+      PROCESS_UNSUBSCRIBE_SECRET;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -311,15 +369,17 @@ export class DeveloperApiEngine {
 
   revokeApiKey(ownerId: string, keyId: string): boolean {
     const record = this.apiKeys.get(keyId);
-    if (!record || record.ownerId !== ownerId) {
-      if (this.sqliteStore) {
-        return this.sqliteStore.revokeApiKey(keyId);
-      }
+    if (record && record.ownerId !== ownerId) {
+      // Another owner's key: report not found so key ids cannot be probed.
       return false;
+    }
+    if (!record) {
+      // Persisted-only key (e.g. after a restart): the owner filter runs in SQL.
+      return this.sqliteStore ? this.sqliteStore.revokeApiKey(keyId, undefined, ownerId) : false;
     }
     record.revokedAt = new Date(this.now()).toISOString();
     if (this.sqliteStore) {
-      this.sqliteStore.revokeApiKey(keyId, record.revokedAt);
+      this.sqliteStore.revokeApiKey(keyId, record.revokedAt, ownerId);
     }
     return true;
   }
@@ -738,6 +798,16 @@ export class DeveloperApiEngine {
     if (!url || (!url.startsWith('https://') && !url.startsWith('http://'))) {
       throw new DeveloperApiError('INVALID_WEBHOOK_URL', 'Valid HTTP(S) URL required', 400);
     }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      throw new DeveloperApiError('INVALID_WEBHOOK_URL', 'Valid HTTP(S) URL required', 400);
+    }
+    // Hostnames are re-checked against their resolved addresses at delivery time.
+    if (isDisallowedHostLiteral(parsedUrl.hostname)) {
+      throw new DeveloperApiError('INVALID_WEBHOOK_URL', 'Webhook URL must point to a public host', 400);
+    }
 
     const webhookId = `whk_${randomUUID()}`;
     const secret = input.secret ?? `whsec_${randomBytes(24).toString('base64url')}`;
@@ -821,18 +891,18 @@ export class DeveloperApiEngine {
       .digest('hex');
 
     try {
-      const res = await fetch(hook.url, {
-        method: 'POST',
-        headers: {
+      const status = await postWebhook(
+        hook.url,
+        {
           'content-type': 'application/json',
           'x-quantmail-signature': `t=${timestamp},v1=${signature}`,
           'user-agent': 'QuantMail-Webhook/3.0',
         },
-        body: bodyStr,
-        signal: AbortSignal.timeout(5000),
-      });
+        bodyStr,
+        5000,
+      );
 
-      if (!res.ok && attempt < 3) {
+      if ((status < 200 || status >= 300) && attempt < 3) {
         this.enqueueWebhookRetry(hook, event, payload, attempt + 1);
       }
     } catch {

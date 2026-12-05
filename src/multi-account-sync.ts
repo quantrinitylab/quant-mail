@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
-import { createConnection, type Socket } from 'node:net';
+import { lookup as dnsLookup, promises as dnsPromises, type LookupAddress } from 'node:dns';
+import { createConnection, isIP, type LookupFunction, type Socket } from 'node:net';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { hostname } from 'node:os';
 import {
@@ -25,6 +26,184 @@ export class MultiAccountSyncError extends Error {
     this.code = code;
     this.statusCode = statusCode;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound destination guard (SSRF): user-supplied IMAP/SMTP hosts, Mox base
+// URLs and webhook URLs must not reach loopback, private or link-local networks.
+// ---------------------------------------------------------------------------
+
+/** QUANTMAIL_ALLOW_PRIVATE_HOSTS=1 allows loopback/private destinations (local development and tests). */
+export function privateHostsAllowed(): boolean {
+  return process.env['QUANTMAIL_ALLOW_PRIVATE_HOSTS'] === '1';
+}
+
+function ipv4ToInt(address: string): number | null {
+  const parts = address.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    value = value * 256 + octet;
+  }
+  return value;
+}
+
+const BLOCKED_IPV4_RANGES: ReadonlyArray<readonly [number, number]> = (
+  [
+    ['0.0.0.0', 8],
+    ['10.0.0.0', 8],
+    ['100.64.0.0', 10],
+    ['127.0.0.0', 8],
+    ['169.254.0.0', 16],
+    ['172.16.0.0', 12],
+    ['192.0.0.0', 24],
+    ['192.0.2.0', 24],
+    ['192.168.0.0', 16],
+    ['198.18.0.0', 15],
+    ['198.51.100.0', 24],
+    ['203.0.113.0', 24],
+    ['224.0.0.0', 4],
+    ['240.0.0.0', 4],
+  ] as const
+).map(([base, prefix]) => [ipv4ToInt(base) ?? 0, prefix] as const);
+
+function isBlockedIpv4(value: number): boolean {
+  return BLOCKED_IPV4_RANGES.some(([base, prefix]) => value >= base && value < base + 2 ** (32 - prefix));
+}
+
+/** Expands an IPv6 literal (optionally with a dotted IPv4 tail or zone id) into eight 16-bit groups. */
+function parseIpv6(address: string): number[] | null {
+  let text = address.toLowerCase();
+  const zone = text.indexOf('%');
+  if (zone >= 0) text = text.slice(0, zone);
+  const lastColon = text.lastIndexOf(':');
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = ipv4ToInt(tail);
+    if (v4 === null) return null;
+    text = `${text.slice(0, lastColon + 1)}${Math.floor(v4 / 65536).toString(16)}:${(v4 % 65536).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const split = (part: string): string[] => (part === '' ? [] : part.split(':'));
+  const head = split(halves[0] ?? '');
+  const rest = halves.length === 2 ? split(halves[1] ?? '') : [];
+  if (halves.length === 2 && head.length + rest.length > 7) return null;
+  const groups = halves.length === 2 ? [...head, ...new Array<string>(8 - head.length - rest.length).fill('0'), ...rest] : head;
+  if (groups.length !== 8) return null;
+  const out: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    out.push(parseInt(group, 16));
+  }
+  return out;
+}
+
+/** True when an IP literal is loopback, private, link-local, reserved or otherwise not a public unicast address. */
+export function isPrivateNetworkAddress(address: string): boolean {
+  const bare = address.trim().replace(/^\[(.*)\]$/, '$1');
+  const family = isIP(bare.split('%')[0] ?? '');
+  if (family === 4) {
+    const value = ipv4ToInt(bare);
+    return value === null || isBlockedIpv4(value);
+  }
+  if (family !== 6) return true;
+  const h = parseIpv6(bare);
+  if (!h) return true;
+  const g = (index: number): number => h[index] ?? 0;
+  const zeroUpTo = (count: number): boolean => h.slice(0, count).every((group) => group === 0);
+  const embedded = (hi: number, lo: number): boolean => isBlockedIpv4(hi * 65536 + lo);
+  if (zeroUpTo(6)) return true; // ::, ::1 and IPv4-compatible addresses
+  if (zeroUpTo(5) && g(5) === 0xffff) return embedded(g(6), g(7)); // IPv4-mapped
+  if (g(0) === 0x64 && g(1) === 0xff9b) return g(2) || g(3) || g(4) || g(5) ? true : embedded(g(6), g(7)); // NAT64
+  if (g(0) === 0x2002) return embedded(g(1), g(2)); // 6to4
+  if (g(0) === 0x2001 && (g(1) === 0 || g(1) === 0xdb8)) return true; // Teredo, documentation
+  if (g(0) === 0x100 && g(1) === 0 && g(2) === 0 && g(3) === 0) return true; // discard prefix
+  if ((g(0) & 0xfe00) === 0xfc00) return true; // unique local
+  if ((g(0) & 0xffc0) === 0xfe80 || (g(0) & 0xffc0) === 0xfec0) return true; // link-local, site-local
+  if ((g(0) & 0xff00) === 0xff00) return true; // multicast
+  return false;
+}
+
+function hostNotAllowedError(): MultiAccountSyncError {
+  return new MultiAccountSyncError('HOST_NOT_ALLOWED', 'Destination host is not allowed', 400);
+}
+
+/** Synchronous check for hosts that never need DNS to be rejected: localhost names and private IP literals. */
+export function isDisallowedHostLiteral(host: string): boolean {
+  if (privateHostsAllowed()) return false;
+  const bare = host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  if (!bare || bare === 'localhost' || bare.endsWith('.localhost')) return true;
+  return isIP(bare.split('%')[0] ?? '') !== 0 && isPrivateNetworkAddress(bare);
+}
+
+export function assertAllowedHost(host: string): void {
+  if (isDisallowedHostLiteral(host)) throw hostNotAllowedError();
+}
+
+/**
+ * DNS lookup for sockets that refuses private destinations. Passing it as the socket `lookup`
+ * checks the address actually connected to, so DNS rebinding cannot swap in a private address.
+ */
+export const guardedLookup: LookupFunction = (hostname, options, callback) => {
+  dnsLookup(hostname, { ...options, all: true as const }, (err, result) => {
+    if (err) {
+      callback(err, '');
+      return;
+    }
+    const addresses: LookupAddress[] = Array.isArray(result) ? result : [];
+    if (
+      !privateHostsAllowed() &&
+      (addresses.length === 0 || addresses.some((entry) => isPrivateNetworkAddress(entry.address)))
+    ) {
+      callback(hostNotAllowedError(), '');
+      return;
+    }
+    if (options.all) {
+      callback(null, addresses);
+      return;
+    }
+    const first = addresses[0];
+    callback(null, first?.address ?? '', first?.family);
+  });
+};
+
+/** Resolves a host and rejects it when any address is private. Used where the socket lookup cannot be hooked. */
+export async function assertHostResolvesPublic(host: string): Promise<void> {
+  if (privateHostsAllowed()) return;
+  assertAllowedHost(host);
+  const bare = host.trim().replace(/^\[(.*)\]$/, '$1');
+  if (isIP(bare.split('%')[0] ?? '') !== 0) return;
+  let addresses: LookupAddress[];
+  try {
+    addresses = await dnsPromises.lookup(bare, { all: true });
+  } catch {
+    throw new MultiAccountSyncError('PROVIDER_NETWORK_ERROR', 'Provider host could not be resolved', 502);
+  }
+  if (addresses.length === 0 || addresses.some((entry) => isPrivateNetworkAddress(entry.address))) {
+    throw hostNotAllowedError();
+  }
+}
+
+/** Wraps a fetch implementation so requests to private hosts are refused and redirects are not followed. */
+function guardFetch(fetchImpl: typeof fetch): typeof fetch {
+  return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    let target: URL;
+    try {
+      target = new URL(href);
+    } catch {
+      throw new MultiAccountSyncError('INVALID_MOX_CONFIG', 'Invalid Mox base URL', 400);
+    }
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+      throw new MultiAccountSyncError('INVALID_MOX_CONFIG', 'Mox base URL must use HTTP(S)', 400);
+    }
+    await assertHostResolvesPublic(target.hostname);
+    return fetchImpl(input, { ...init, redirect: 'manual' });
+  }) as typeof fetch;
 }
 
 export type MailProviderType = 'QUANT_MOX' | 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH' | 'CUSTOM_IMAP';
@@ -900,6 +1079,8 @@ export class ImapTlsClient implements ImapClientLike {
   }
 
   async connect(): Promise<void> {
+    // Literal IPs skip the socket lookup, so they are checked here; hostnames are checked by guardedLookup.
+    assertAllowedHost(this.host);
     const implicit = this.implicitTls;
     const socket = implicit
       ? tlsConnect({
@@ -907,8 +1088,9 @@ export class ImapTlsClient implements ImapClientLike {
           port: this.port,
           servername: this.servername,
           rejectUnauthorized: this.rejectUnauthorized,
+          lookup: guardedLookup,
         })
-      : createConnection({ host: this.host, port: this.port });
+      : createConnection({ host: this.host, port: this.port, lookup: guardedLookup });
 
     socket.setNoDelay(true);
     this.socket = socket;
@@ -922,7 +1104,7 @@ export class ImapTlsClient implements ImapClientLike {
       }),
       this.timeoutMs,
       'IMAP_CONNECT_FAILED',
-      `Unable to connect to IMAP server ${this.host}:${this.port}`,
+      'Unable to connect to the IMAP server',
     );
 
     const greeting = await this.readFrame();
@@ -1270,14 +1452,17 @@ export class SmtpTlsClient implements SmtpClientLike {
   }
 
   private async open(): Promise<void> {
+    // Literal IPs skip the socket lookup, so they are checked here; hostnames are checked by guardedLookup.
+    assertAllowedHost(this.host);
     const socket = this.implicitTls
       ? tlsConnect({
           host: this.host,
           port: this.port,
           servername: this.servername,
           rejectUnauthorized: this.rejectUnauthorized,
+          lookup: guardedLookup,
         })
-      : createConnection({ host: this.host, port: this.port });
+      : createConnection({ host: this.host, port: this.port, lookup: guardedLookup });
     socket.setNoDelay(true);
     this.socket = socket;
     this.reader.attach(socket);
@@ -1289,7 +1474,7 @@ export class SmtpTlsClient implements SmtpClientLike {
       }),
       this.timeoutMs,
       'SMTP_CONNECT_FAILED',
-      `Unable to connect to SMTP server ${this.host}:${this.port}`,
+      'Unable to connect to the SMTP server',
     );
   }
 
@@ -1465,6 +1650,7 @@ const CONNECTION_LOST_CODES = new Set(['ECONNRESET', 'EPIPE', 'ECONNABORTED']);
 function mapProbeError(prefix: 'IMAP' | 'SMTP', stage: 'connect' | 'login', err: unknown): string {
   if (err instanceof MultiAccountSyncError) {
     const { code, statusCode } = err;
+    if (code === 'HOST_NOT_ALLOWED') return code;
     if (code === `${prefix}_AUTH_FAILED`) return code;
     if (code.endsWith('_TIMEOUT')) return statusCode === 504 ? `${prefix}_TIMEOUT` : `${prefix}_CONNECTION_LOST`;
     if (code === `${prefix}_CONNECT_FAILED`) return statusCode === 504 ? `${prefix}_TIMEOUT` : code;
@@ -2264,7 +2450,7 @@ export class MultiAccountSyncEngine {
       if (!response.ok) {
         throw new MultiAccountSyncError(
           'GRAPH_SEND_FAILED',
-          `Microsoft Graph sendMail failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+          `Microsoft Graph sendMail failed with HTTP ${response.status}`,
           502,
         );
       }
@@ -2622,7 +2808,7 @@ export class MultiAccountSyncEngine {
       } else if (!response.ok) {
         throw new MultiAccountSyncError(
           'GMAIL_HISTORY_SYNC_FAILED',
-          `Gmail history.list failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+          `Gmail history.list failed with HTTP ${response.status}`,
           502,
         );
       } else {
@@ -2650,7 +2836,7 @@ export class MultiAccountSyncEngine {
       if (!response.ok) {
         throw new MultiAccountSyncError(
           'GMAIL_LIST_FAILED',
-          `Gmail messages.list failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+          `Gmail messages.list failed with HTTP ${response.status}`,
           502,
         );
       }
@@ -2735,7 +2921,7 @@ export class MultiAccountSyncEngine {
         if (!response.ok) {
           throw new MultiAccountSyncError(
             'GRAPH_DELTA_SYNC_FAILED',
-            `Microsoft Graph delta failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+            `Microsoft Graph delta failed with HTTP ${response.status}`,
             502,
           );
         }
@@ -2883,10 +3069,12 @@ export class MultiAccountSyncEngine {
       try {
         const health = await this.createMoxClient(credentials).healthCheck();
         if (!health.reachable) {
-          warnings.push(`Mox WebAPI at ${health.baseUrl} is unreachable; using the internal ingest cursor`);
+          warnings.push('Mox WebAPI is unreachable; using the internal ingest cursor');
         }
       } catch (err) {
-        warnings.push(`Mox WebAPI probe failed: ${err instanceof Error ? err.message : String(err)}`);
+        warnings.push(
+          `Mox WebAPI probe failed${err instanceof MultiAccountSyncError ? ` (${err.code})` : ''}; using the internal ingest cursor`,
+        );
       }
     }
 
@@ -2974,7 +3162,7 @@ export class MultiAccountSyncEngine {
       baseUrl: credentials.moxBaseUrl,
       username,
       password,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: guardFetch(this.fetchImpl),
     });
   }
 
@@ -3055,7 +3243,7 @@ export class MultiAccountSyncEngine {
     if (!response.ok) {
       throw new MultiAccountSyncError(
         'OAUTH_REFRESH_FAILED',
-        `OAuth token refresh failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
+        `OAuth token refresh failed with HTTP ${response.status}`,
         401,
       );
     }
@@ -3111,11 +3299,7 @@ export class MultiAccountSyncEngine {
   ): Promise<T> {
     const response = await this.requestText(url, init, options);
     if (!response.ok) {
-      throw new MultiAccountSyncError(
-        'PROVIDER_HTTP_ERROR',
-        `${label} failed with HTTP ${response.status}: ${response.text.slice(0, 300)}`,
-        502,
-      );
+      throw new MultiAccountSyncError('PROVIDER_HTTP_ERROR', `${label} failed with HTTP ${response.status}`, 502);
     }
     return this.parseJson<T>(response.text, label);
   }
@@ -3136,17 +3320,10 @@ export class MultiAccountSyncEngine {
       return { ok: response.ok, status: response.status, text, headers: response.headers };
     } catch (err) {
       if (err instanceof MultiAccountSyncError) throw err;
-      let host = url;
-      try {
-        host = new URL(url).host;
-      } catch {
-        // keep the raw url
+      if (isAbortError(err)) {
+        throw new MultiAccountSyncError('PROVIDER_TIMEOUT', 'Mail provider request timed out', 504);
       }
-      throw new MultiAccountSyncError(
-        'PROVIDER_NETWORK_ERROR',
-        `Request to ${host} failed: ${err instanceof Error ? err.message : String(err)}`,
-        502,
-      );
+      throw new MultiAccountSyncError('PROVIDER_NETWORK_ERROR', 'Mail provider request failed', 502);
     }
   }
 
@@ -3156,7 +3333,7 @@ export class MultiAccountSyncEngine {
       throw new MultiAccountSyncError('ACCOUNT_NOT_FOUND', `Account '${accountId}' not found`, 404);
     }
     if (record.ownerId !== ownerId) {
-      throw new MultiAccountSyncError('OWNER_MISMATCH', `Account '${accountId}' does not belong to owner '${ownerId}'`, 403);
+      throw new MultiAccountSyncError('OWNER_MISMATCH', `Account '${accountId}' does not belong to this owner`, 403);
     }
     return record;
   }

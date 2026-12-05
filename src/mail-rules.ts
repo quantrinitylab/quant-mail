@@ -477,12 +477,23 @@ function methodNotAllowed(allowed: string): RouteError {
   return new RouteError('METHOD_NOT_ALLOWED', 405, `Method not allowed; use ${allowed}`);
 }
 
+/**
+ * Sender-controlled values (subject, display names, attachment metadata) are copied into
+ * forward headers and the quoted header block. Control characters, CR/LF in particular,
+ * would let them start a new header line or fake extra quoted headers, so fold them to a space.
+ */
+export function stripHeaderControls(value: string | undefined | null): string {
+  return (value ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
+}
+
 function formatAddress(a: { name?: string; address: string }): string {
-  return a.name ? `${a.name} <${a.address}>` : a.address;
+  const name = stripHeaderControls(a.name);
+  const address = stripHeaderControls(a.address);
+  return name ? `${name} <${address}>` : address;
 }
 
 function forwardSubject(subject: string): string {
-  const s = subject.trim();
+  const s = stripHeaderControls(subject);
   return /^fwd?:/i.test(s) ? s : `Fwd: ${s}`;
 }
 
@@ -490,8 +501,8 @@ function forwardBody(message: StoredMailMessage): string {
   const lines = [
     '---------- Forwarded message ---------',
     `From: ${formatAddress(message.from)}`,
-    `Date: ${message.date}`,
-    `Subject: ${message.subject}`,
+    `Date: ${stripHeaderControls(message.date)}`,
+    `Subject: ${stripHeaderControls(message.subject)}`,
     `To: ${message.to.map(formatAddress).join(', ')}`,
   ];
   if (message.cc.length > 0) lines.push(`Cc: ${message.cc.map(formatAddress).join(', ')}`);
@@ -548,7 +559,12 @@ export function createMailRulesRoutes(options: MailRulesRoutesOptions): MailRule
     if (to.length === 0) return;
     const attachments: MailAttachmentInput[] = (message.attachments ?? [])
       .filter((a) => typeof a.contentBase64 === 'string' && a.contentBase64.length > 0)
-      .map((a) => ({ filename: a.filename, contentType: a.contentType, sizeBytes: a.sizeBytes, contentBase64: a.contentBase64 as string }));
+      .map((a) => ({
+        filename: stripHeaderControls(a.filename) || 'attachment',
+        contentType: stripHeaderControls(a.contentType) || 'application/octet-stream',
+        sizeBytes: a.sizeBytes,
+        contentBase64: a.contentBase64 as string,
+      }));
     const input: RuleForwardInput = {
       ownerId,
       to,

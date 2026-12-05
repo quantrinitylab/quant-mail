@@ -108,6 +108,8 @@ export interface SqliteThreadRecord {
   pinned?: boolean;
   /** Highest importance of any message in the thread: 'low' | 'normal' | 'high'. */
   importance?: string | null;
+  /** Read-only: true when any stored message has attachments. Only populated by listThreads. */
+  hasAttachments?: boolean;
 }
 
 export interface SqliteThreadQueryFilters {
@@ -954,7 +956,9 @@ export class SqliteMailStore {
     const { where, params } = this.buildThreadWhere(filters);
     const limit = clamp(filters.limit, 1, 1_000, 50);
     const offset = clamp(filters.offset, 0, 1_000_000, 0);
-    const sql = `SELECT * FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY pinned DESC, last_message_at DESC LIMIT ? OFFSET ?`;
+    const hasAttachmentsColumn = `EXISTS (SELECT 1 FROM messages ma WHERE ma.thread_id = threads.thread_id
+           AND (CASE WHEN json_valid(ma.attachments_json) THEN json_array_length(ma.attachments_json) ELSE 0 END) > 0) AS has_attachments`;
+    const sql = `SELECT threads.*, ${hasAttachmentsColumn} FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY pinned DESC, last_message_at DESC LIMIT ? OFFSET ?`;
     const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
     return rows.map(rowToThread);
   }
@@ -1569,8 +1573,14 @@ export class SqliteMailStore {
     return rows.map(rowToApiKey);
   }
 
-  revokeApiKey(keyId: string, revokedAt = nowIso()): boolean {
-    const result = this.db.prepare('UPDATE api_keys SET revoked_at = ? WHERE key_id = ?').run(revokedAt, keyId);
+  /** Revokes a key. When `ownerId` is given, only that owner's key can match. */
+  revokeApiKey(keyId: string, revokedAt = nowIso(), ownerId?: string): boolean {
+    const result =
+      ownerId === undefined
+        ? this.db.prepare('UPDATE api_keys SET revoked_at = ? WHERE key_id = ?').run(revokedAt, keyId)
+        : this.db
+            .prepare('UPDATE api_keys SET revoked_at = ? WHERE key_id = ? AND owner_id = ?')
+            .run(revokedAt, keyId, ownerId);
     return Number(result.changes) > 0;
   }
 
@@ -2398,6 +2408,7 @@ function rowToThread(row: Row): SqliteThreadRecord {
     labels: normalizeLabels(parseJson<unknown>(row.labels_json, [])),
     pinned: toBoolean(row.pinned),
     importance: toOptionalText(row.importance),
+    ...(row.has_attachments !== undefined ? { hasAttachments: toBoolean(row.has_attachments) } : {}),
   };
 }
 

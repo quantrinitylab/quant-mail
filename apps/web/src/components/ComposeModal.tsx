@@ -469,6 +469,8 @@ export default function ComposeModal({
   const undoSecondsRef = useRef<number | null>(null);
   const savedRange = useRef<Range | null>(null);
   const sendRef = useRef<() => void>(() => undefined);
+  /** Synchronous guard so a second Send/Save before re-render is ignored. */
+  const inFlightRef = useRef(false);
   const uid = useMemo(() => `qc-${Math.random().toString(36).slice(2, 8)}`, []);
 
   const touch = useCallback(() => {
@@ -673,7 +675,8 @@ export default function ComposeModal({
   );
 
   const handleSend = useCallback(async () => {
-    if (sending) return;
+    // The ref closes the gap before `sending` re-renders (e.g. Ctrl+Enter pressed twice quickly).
+    if (sending || inFlightRef.current) return;
     const payload = buildPayload();
     if (payload.to.length === 0 && (payload.cc?.length ?? 0) === 0 && (payload.bcc?.length ?? 0) === 0) {
       setError('Add at least one recipient.');
@@ -688,6 +691,7 @@ export default function ComposeModal({
       setError('Pick a send time in the future.');
       return;
     }
+    inFlightRef.current = true;
     setSending(true);
     setError(null);
     try {
@@ -735,6 +739,7 @@ export default function ComposeModal({
     } catch (cause) {
       setError(composeErrorMessage(cause, 'Send failed'));
     } finally {
+      inFlightRef.current = false;
       setSending(false);
     }
   }, [buildPayload, onClose, onSent, prefill?.threadId, sending]);
@@ -744,8 +749,9 @@ export default function ComposeModal({
   };
 
   const handleDraft = useCallback(async () => {
-    if (sending) return;
+    if (sending || inFlightRef.current) return;
     const payload = buildPayload();
+    inFlightRef.current = true;
     setSending(true);
     setError(null);
     try {
@@ -755,6 +761,7 @@ export default function ComposeModal({
     } catch (cause) {
       setError(composeErrorMessage(cause, 'Draft save failed'));
     } finally {
+      inFlightRef.current = false;
       setSending(false);
     }
   }, [buildPayload, onClose, onSent, sending]);
